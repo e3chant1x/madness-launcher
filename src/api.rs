@@ -126,14 +126,34 @@ pub fn client(proxy_url: &str) -> Result<reqwest::blocking::Client, String> {
 }
 
 pub fn fetch_versions(proxy_url: &str) -> Result<Vec<McVersionEntry>, String> {
-    let url = format!(
-        "{}://{}/mc/game/version_manifest_v2.json",
-        "https",
-        MOJANG_META_HOST.to_owned()
-    );
+    let cache_dir = base_dir().join("cache");
+    let _ = fs::create_dir_all(&cache_dir);
+    let cache_file = cache_dir.join("version_manifest_v2.json");
+
+    if let Ok(meta) = fs::metadata(&cache_file) {
+        if let Ok(modified) = meta.modified() {
+            if modified.elapsed().map(|d| d.as_secs() < 86_400).unwrap_or(false) {
+                if let Ok(raw) = fs::read_to_string(&cache_file) {
+                    if let Ok(manifest) = serde_json::from_str::<McManifest>(&raw) {
+                        return Ok(manifest.versions);
+                    }
+                }
+            }
+        }
+    }
+
+    let url = format!("{}://{}/mc/game/version_manifest_v2.json", "https", MOJANG_META_HOST);
     let c = client(proxy_url)?;
-    let m: McManifest = c.get(&url).send().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?.json().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
-    Ok(m.versions)
+    let raw = c
+        .get(&url)
+        .send()
+        .map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?
+        .text()
+        .map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+    let manifest: McManifest = serde_json::from_str(&raw)
+        .map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+    let _ = fs::write(&cache_file, &raw);
+    Ok(manifest.versions)
 }
 
 pub fn fetch_fabric_loaders(game_ver: &str, proxy_url: &str) -> Result<Vec<FabricLoaderEntry>, String> {

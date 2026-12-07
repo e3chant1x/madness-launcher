@@ -1,3 +1,5 @@
+static PACK_INSTALL_LOCK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 use crate::api::{client, download_client_by_id, install_fabric_profile, ModLoader, ModProject};
 use crate::instances::{slugify, Instance};
 use crate::runner::LaunchProgress;
@@ -73,7 +75,17 @@ pub fn install_modpack_async(
     proxy_url: String,
     prog: Arc<Mutex<LaunchProgress>>,
 ) {
+    if PACK_INSTALL_LOCK.swap(true, Ordering::SeqCst) {
+        if let Ok(mut p) = prog.lock() {
+            p.active = false;
+            p.message = "⏳ Другая сборка уже устанавливается. Дождись завершения.".to_owned();
+        }
+        return;
+    }
     thread::spawn(move || {
+        struct LockGuard;
+        impl Drop for LockGuard { fn drop(&mut self) { PACK_INSTALL_LOCK.store(false, Ordering::SeqCst); } }
+        let _guard = LockGuard;
         let res = run_install(&api_host, &project, game_ver.as_deref(), loader, preferred_ver_id.as_deref(), &proxy_url, &prog);
         if let Ok(mut p) = prog.lock() {
             p.active = false;
@@ -196,7 +208,7 @@ fn run_install(
     let counter = Arc::new(AtomicUsize::new(0));
     let mut handles = Vec::new();
 
-    for _ in 0..8 {
+    for _ in 0..4 {
         let q = Arc::clone(&queue);
         let cnt = Arc::clone(&counter);
         let pr = Arc::clone(prog);
