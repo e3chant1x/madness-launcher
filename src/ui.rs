@@ -68,7 +68,7 @@ impl MadnessLauncher {
                                     p.total = 0;
                                     p.message = format!("Запуск сборки «{}»...", inst.name);
                                 }
-                                runner::launch_game_async(inst.mc_version.clone(), inst.mod_loader(), inst.fabric_version.clone(), self.account.clone(), ram, inst.jvm_args.clone(), self.proxy_url.clone(), self.java_path.clone(), inst.dir(), Arc::clone(&self.progress));
+                                runner::launch_game_async(inst.mc_version.clone(), inst.mod_loader(), inst.fabric_version.clone(), self.account.clone(), ram, inst.jvm_args.clone(), self.proxy_url.clone(), self.java_path.clone(), inst.dir(), Arc::clone(&self.progress), Arc::clone(&self.logs));
                             }
                         });
                     });

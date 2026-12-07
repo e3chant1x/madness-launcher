@@ -1,3 +1,4 @@
+mod logs;
 mod catalog_async;
 mod ui_catalog;
 mod config;
@@ -28,6 +29,7 @@ pub enum Tab {
     ResourcePacks,
     Shaders,
     InstMods,
+    Logs,
     Settings,
 }
 
@@ -62,6 +64,7 @@ pub struct MadnessLauncher {
     pub shader_results: Vec<ModProject>,
     pub selected_catalog_ver: HashMap<String, usize>,
     pub progress: Arc<Mutex<LaunchProgress>>,
+    pub logs: logs::SharedLogs,
     pub instances: Vec<Instance>,
     pub selected_instance: usize,
     pub editing_instance: Option<usize>,
@@ -125,6 +128,7 @@ impl Default for MadnessLauncher {
             shader_results: Vec::new(),
             selected_catalog_ver: HashMap::new(),
             progress: Arc::new(Mutex::new(LaunchProgress::default())),
+            logs: Arc::new(Mutex::new(logs::LogStore::default())),
             instances: instances::list_instances(),
             selected_instance: 0,
             editing_instance: None,
@@ -206,6 +210,7 @@ impl eframe::App for MadnessLauncher {
                     (Tab::ResourcePacks, "🎨  Ресурспаки"),
                     (Tab::Shaders, "✨  Шейдеры"),
                     (Tab::InstMods, "🧩  Моды сборки"),
+                    (Tab::Logs, "📜  Логи"),
                     (Tab::Settings, "⚙  Настройки"),
                 ];
                 for (t, label) in items {
@@ -283,6 +288,7 @@ impl eframe::App for MadnessLauncher {
             Tab::ResourcePacks => self.render_catalog(ui, "resourcepack"),
             Tab::Shaders => self.render_catalog(ui, "shader"),
             Tab::InstMods => self.render_inst_mods(ui),
+            Tab::Logs => crate::logs::render_logs_tab(ui, &self.logs, &mut self.status),
             Tab::Settings => self.render_settings(ui),
         });
     }

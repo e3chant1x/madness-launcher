@@ -3,7 +3,8 @@ use crate::auth::Account;
 use serde::Deserialize;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::io::{BufRead, BufReader};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -280,9 +281,10 @@ pub fn launch_game_async(
     java_custom: String,
     game_dir: PathBuf,
     prog: Arc<Mutex<LaunchProgress>>,
+    logs: crate::logs::SharedLogs,
 ) {
     thread::spawn(move || {
-        let res = run_pipeline(&mc_ver, loader, fabric_ver.as_deref(), &account, ram_gb, &jvm_args, &proxy_url, &java_custom, &game_dir, &prog);
+        let res = run_pipeline(&mc_ver, loader, fabric_ver.as_deref(), &account, ram_gb, &jvm_args, &proxy_url, &java_custom, &game_dir, &prog, &logs);
         if let Ok(mut p) = prog.lock() {
             p.active = false;
             p.message = match res {
@@ -343,6 +345,7 @@ fn run_pipeline(
     java_custom: &str,
     game_dir: &Path,
     prog: &Arc<Mutex<LaunchProgress>>,
+    logs: &crate::logs::SharedLogs,
 ) -> Result<String, String> {
     let java_bin = resolve_java_bin(java_custom, mc_ver)?;
     let root = base_dir();
@@ -419,7 +422,7 @@ fn run_pipeline(
     for extra in jvm_args.split_whitespace() {
         cmd.arg(extra);
     }
-    cmd
+    let mut child = cmd
         .arg(format!("-Djava.library.path={}", natives_dir.display()))
         .arg("-cp")
         .arg(&cp_str)
@@ -432,8 +435,47 @@ fn run_pipeline(
         .arg("--uuid").arg(&account.uuid)
         .arg("--accessToken").arg(&account.access_token)
         .arg("--userType").arg(if account.is_microsoft { "msa" } else { "legacy" })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("Ошибка запуска ({}): {}", java_bin, e))?;
+
+    if let Ok(mut lg) = logs.lock() {
+        lg.clear();
+        lg.push_line(format!("=== Запуск Minecraft {} ({}) | Java: {} ===", mc_ver, loader.label(), java_bin), false);
+    }
+
+    if let Some(out) = child.stdout.take() {
+        let lg_out = Arc::clone(logs);
+        thread::spawn(move || {
+            for line in BufReader::new(out).lines().map_while(Result::ok) {
+                if let Ok(mut lg) = lg_out.lock() {
+                    lg.push_line(line, false);
+                }
+            }
+        });
+    }
+    if let Some(err) = child.stderr.take() {
+        let lg_err = Arc::clone(logs);
+        thread::spawn(move || {
+            for line in BufReader::new(err).lines().map_while(Result::ok) {
+                if let Ok(mut lg) = lg_err.lock() {
+                    lg.push_line(line, true);
+                }
+            }
+        });
+    }
+    let lg_wait = Arc::clone(logs);
+    thread::spawn(move || {
+        let code_msg = match child.wait() {
+            Ok(st) => format!("=== Процесс игры завершён (код: {}) ===", st),
+            Err(e) => format!("=== Ошибка ожидания процесса игры: {} ===", e),
+        };
+        if let Ok(mut lg) = lg_wait.lock() {
+            lg.push_line(code_msg, false);
+            lg.flush();
+        }
+    });
 
     Ok(format!("🚀 Minecraft {} ({}) запущен для {}!", mc_ver, loader.label(), &account.username))
 }
