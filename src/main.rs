@@ -26,6 +26,7 @@ use std::sync::{Arc, Mutex};
 
 #[derive(PartialEq, Clone, Copy)]
 pub enum Tab {
+ UnofficialPorts,
     Instances,
  Play,
  Mods,
@@ -46,6 +47,8 @@ pub struct MadnessLauncher {
  pub auth_flow: Arc<Mutex<AuthFlowState>>,
  pub ram_gb: u32,
  pub nvidia_offload: bool,
+ pub allow_unofficial_ports: bool,
+ pub port_query: String,
  pub java_path: String,
  pub api_host: String,
  pub ms_client_id: String,
@@ -104,6 +107,8 @@ impl Default for MadnessLauncher {
  let cfg = config::LauncherConfig::load();
 
  let mut app = Self {
+ allow_unofficial_ports: cfg.allow_unofficial_ports,
+ port_query: String::new(),
  error_modal: None,
  nav_pill_y: 0.0,
  last_err_shown: String::new(),
@@ -227,16 +232,20 @@ impl eframe::App for MadnessLauncher {
  if self.menu_open {
  egui::Panel::left("burger_menu").resizable(false).default_size(175.0).show(ui, |ui| {
  ui.add_space(10.0);
- let items = [
- (Tab::Play, "Играть"),
- (Tab::Mods, "Моды"),
- (Tab::Modpacks, "Модпаки"),
- (Tab::ResourcePacks, "Ресурспаки"),
- (Tab::Shaders, "Шейдеры"),
- (Tab::InstMods, "Моды сборки"),
- (Tab::Logs, "Логи"),
- (Tab::Settings, "Настройки"),
- ];
+ let mut items = vec![
+                    (Tab::Play, "Главная"),
+                    (Tab::Instances, "Сборки"),
+                    (Tab::Mods, "Моды"),
+                    (Tab::Modpacks, "Модпаки"),
+                    (Tab::ResourcePacks, "Ресурспаки"),
+                    (Tab::Shaders, "Шейдеры"),
+                    (Tab::InstMods, "Моды сборки"),
+                ];
+                if self.allow_unofficial_ports {
+                    items.push((Tab::UnofficialPorts, "Порты (Риск)"));
+                }
+                items.push((Tab::Logs, "Логи"));
+                items.push((Tab::Settings, "Настройки"));
  let mut item_rects = Vec::with_capacity(items.len());
  let mut target_y = None;
  for (t, label) in items {
@@ -391,6 +400,7 @@ impl eframe::App for MadnessLauncher {
  Tab::Shaders => self.render_catalog(ui, "shader"),
  Tab::InstMods => self.render_inst_mods(ui),
  Tab::Logs => crate::logs::render_logs_tab(ui, &self.logs, &mut self.status),
+ Tab::UnofficialPorts => self.render_unofficial_ports(ui),
  Tab::Settings => self.render_settings(ui),
  });
  }

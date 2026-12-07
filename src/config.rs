@@ -11,6 +11,8 @@ pub const DEFAULT_JVM_DIR: &str = "/usr/lib/jvm";
 pub struct LauncherConfig {
     pub ram_gb: u32,
     pub nvidia_offload: bool,
+    #[serde(default)]
+    pub allow_unofficial_ports: bool,
     pub java_path: String,
     pub jvm_dir: String,
     pub proxy_url: String,
@@ -27,6 +29,7 @@ impl Default for LauncherConfig {
         Self {
             ram_gb: 4,
             nvidia_offload: false,
+            allow_unofficial_ports: false,
             java_path: String::new(),
             jvm_dir: DEFAULT_JVM_DIR.to_owned(),
             proxy_url: env_proxy,

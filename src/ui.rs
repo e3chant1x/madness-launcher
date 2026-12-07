@@ -416,13 +416,16 @@ impl MadnessLauncher {
  });
  ui.add_space(10.0);
  ui.add(egui::Slider::new(&mut self.ram_gb, 2..=12).text("ОЗУ по умолчанию (ГБ)"));
- crate::ios_toggle(ui, &mut self.nvidia_offload, "Дискретная NVIDIA (PRIME Offload + X11 GLX)").on_hover_text("Включает рендер на дискретной видеокарте NVIDIA через PRIME Offload и XWayland/X11. Выключите на AMD/Intel.");
+ crate::ios_toggle(ui, &mut self.allow_unofficial_ports, "Показывать вкладку неофициальных портов (на свой страх и риск)").on_hover_text("Открывает раздел поиска по сторонним каталогам (ru-minecraft, minecraft-inside, metamods) через браузер.");
+            ui.add_space(6.0);
+            crate::ios_toggle(ui, &mut self.nvidia_offload, "Дискретная NVIDIA (PRIME Offload + X11 GLX)").on_hover_text("Включает рендер на дискретной видеокарте NVIDIA через PRIME Offload и XWayland/X11. Выключите на AMD/Intel.");
  ui.horizontal(|ui| { ui.label("Java:"); ui.add(egui::TextEdit::singleline(&mut self.java_path).hint_text("авто").desired_width(240.0)); });
  ui.horizontal(|ui| { ui.label("Прокси:"); ui.add(egui::TextEdit::singleline(&mut self.proxy_url).hint_text("socks5://127.0.0.1:10808").desired_width(220.0)); });
 
  ui.add_space(6.0);
  if ui.add(egui::Button::new(egui::RichText::new("Сохранить настройки").strong()).fill(egui::Color32::from_rgb(27, 217, 106))).clicked() {
  let cfg = crate::config::LauncherConfig {
+                allow_unofficial_ports: self.allow_unofficial_ports,
  ram_gb: self.ram_gb,
  nvidia_offload: self.nvidia_offload,
  java_path: self.java_path.clone(),
@@ -438,4 +441,60 @@ impl MadnessLauncher {
  };
  }
  }
+
+    pub fn render_unofficial_ports(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Неофициальные порты и сторонние каталоги");
+        ui.add_space(8.0);
+        egui::Frame::group(ui.style())
+            .fill(egui::Color32::from_rgba_unmultiplied(180, 35, 35, 45))
+            .stroke(egui::Stroke::new(1.5, egui::Color32::from_rgb(235, 75, 75)))
+            .corner_radius(egui::CornerRadius::same(10))
+            .show(ui, |ui| {
+                ui.colored_label(egui::Color32::from_rgb(255, 110, 110), egui::RichText::new("ВНИМАНИЕ: Это неофициальные порты и непроверенные источники.").strong());
+                ui.label("Лаунчер не скачивает файлы с этих сайтов напрямую. Авторы Madness Launcher не несут ответственности за возможный вред, вирусы или краши сборки. Скачивайте в браузере и переносите в папку mods на свой страх и риск.");
+            });
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            ui.label("Название мода:");
+            ui.add(egui::TextEdit::singleline(&mut self.port_query).desired_width(240.0).hint_text("Например: Create, JEI, Twilight Forest..."));
+            if let Some(inst) = self.active_instance() {
+                if ui.button("Открыть папку mods сборки").clicked() {
+                    let mdir = inst.dir().join("mods");
+                    let _ = std::fs::create_dir_all(&mdir);
+                    let _ = open::that(mdir);
+                }
+            }
+        });
+        ui.add_space(12.0);
+        let q_enc: String = self.port_query.trim().bytes().map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' => (b as char).to_string(),
+            b' ' => "+".to_owned(),
+            _ => format!("%{:02X}", b),
+        }).collect();
+        let sites = [
+            ("ru-minecraft.ru (Каталог Fabric)", "Русскоязычный архив модов. Часто выкладывает сборки с задержкой.",
+             if q_enc.is_empty() { "https://ru-minecraft.ru".to_owned() } else { format!("https://ru-minecraft.ru{}", q_enc) }),
+            ("minecraft-inside.ru (Каталог модов)", "Крупный каталог с фильтрами по версиям и загрузчикам (Fabric / Forge / NeoForge).",
+             if q_enc.is_empty() { "https://minecraft-inside.ru".to_owned() } else { format!("https://minecraft-inside.ru{}", q_enc) }),
+            ("metamods.net (Агрегатор портов — повышенный риск)", "Неофициальные порты модов между загрузчиками. Тщательно проверяйте файлы перед запуском.",
+             if q_enc.is_empty() { "https://metamods.net".to_owned() } else { format!("https://metamods.net{}", q_enc) }),
+        ];
+        for (title, desc, url) in sites {
+            egui::Frame::group(ui.style()).corner_radius(egui::CornerRadius::same(10)).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.strong(title);
+                        ui.label(egui::RichText::new(desc).weak().small());
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Открыть в браузере").clicked() {
+                            let _ = open::that(&url);
+                            self.status = format!("Открыт внешний каталог: {}", title);
+                        }
+                    });
+                });
+            });
+            ui.add_space(6.0);
+        }
+    }
 }
