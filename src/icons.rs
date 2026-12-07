@@ -47,6 +47,36 @@ pub struct IconCache {
 }
 
 impl IconCache {
+    pub fn invalidate_local(&self, ctx: &egui::Context, path: &std::path::Path) {
+        let key = format!("file://{}", path.display());
+        let mut guard = self.loaded.lock().unwrap_or_else(|e| e.into_inner());
+        guard.map.remove(&key);
+        if let Some(pos) = guard.order.iter().position(|u| u == &key) {
+            guard.order.remove(pos);
+        }
+        let uri = format!("bytes://{}", Self::hash_name(&key));
+        ctx.forget_image(&uri);
+        let _ = fs::remove_file(path.with_extension("png.color.json"));
+    }
+
+    pub fn local_icon_and_color(&self, ctx: &egui::Context, path: &std::path::Path) -> Option<(egui::ImageSource<'static>, Option<egui::Color32>)> {
+        if !path.is_file() {
+            return None;
+        }
+        let key = format!("file://{}", path.display());
+        if let Some((bytes, col)) = self.loaded.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+            let uri = format!("bytes://{}", Self::hash_name(&key));
+            return Some((egui::ImageSource::Bytes { uri: uri.into(), bytes: bytes.into() }, col));
+        }
+        let raw = fs::read(path).ok()?;
+        let color_path = path.with_extension("png.color.json");
+        let col = Self::load_or_compute_color(&raw, &color_path);
+        let arc_bytes: Arc<[u8]> = Arc::from(raw);
+        let uri = format!("bytes://{}", Self::hash_name(&key));
+        self.loaded.lock().unwrap_or_else(|e| e.into_inner()).insert(key, Arc::clone(&arc_bytes), col, ctx);
+        Some((egui::ImageSource::Bytes { uri: uri.into(), bytes: arc_bytes.into() }, col))
+    }
+
     pub fn dominant_color(&self, url: &str) -> Option<egui::Color32> {
         self.loaded
             .lock()

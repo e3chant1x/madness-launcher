@@ -44,9 +44,28 @@ impl MadnessLauncher {
  egui::ScrollArea::vertical().max_height(310.0).show(ui, |ui| {
  for (idx, inst) in list_snap.iter().enumerate() {
  let is_sel = idx == self.selected_instance;
- let stroke = if is_sel { egui::Stroke::new(2.0, egui::Color32::from_rgb(27, 217, 106)) } else { ui.style().visuals.widgets.noninteractive.bg_stroke };
- egui::Frame::group(ui.style()).stroke(stroke).corner_radius(egui::CornerRadius::same(10)).show(ui, |ui| {
+ let icon_info = self.icons.local_icon_and_color(ui.ctx(), &inst.icon_path());
+ let dom_col = icon_info.as_ref().and_then(|(_, c)| *c);
+ let mut card_frame = egui::Frame::group(ui.style()).corner_radius(egui::CornerRadius::same(10));
+ if let Some(c) = dom_col {
+     let width = if is_sel { 2.2 } else { 1.5 };
+     card_frame = card_frame
+         .stroke(egui::Stroke::new(width, c))
+         .fill(egui::Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), if is_sel { 24 } else { 14 }));
+ } else if is_sel {
+     card_frame = card_frame.stroke(egui::Stroke::new(2.0, egui::Color32::from_rgb(27, 217, 106)));
+ }
+ card_frame.show(ui, |ui| {
  ui.horizontal(|ui| {
+ if let Some((src, _)) = icon_info {
+     ui.add(egui::Image::new(src).fit_to_exact_size(egui::vec2(36.0, 36.0)).corner_radius(8.0));
+ } else {
+     let (ph_rect, _) = ui.allocate_exact_size(egui::vec2(36.0, 36.0), egui::Sense::hover());
+     ui.painter().rect_filled(ph_rect, 8.0, egui::Color32::from_rgb(38, 44, 56));
+     let ch = inst.name.chars().next().unwrap_or('M').to_uppercase().to_string();
+     ui.painter().text(ph_rect.center(), egui::Align2::CENTER_CENTER, ch, egui::FontId::proportional(16.0), egui::Color32::from_rgb(160, 175, 195));
+ }
+ ui.add_space(4.0);
  if ui.selectable_label(is_sel, egui::RichText::new(&inst.name).size(16.0).strong()).clicked() {
  self.selected_instance = idx;
  }
@@ -104,8 +123,24 @@ impl MadnessLauncher {
  egui::ScrollArea::vertical().max_height(210.0).show(ui, |ui| {
  for (idx, inst) in list_snap.iter().enumerate() {
  let is_sel = idx == self.selected_instance;
- egui::Frame::group(ui.style()).corner_radius(egui::CornerRadius::same(10)).show(ui, |ui| {
+ let icon_info = self.icons.local_icon_and_color(ui.ctx(), &inst.icon_path());
+ let dom_col = icon_info.as_ref().and_then(|(_, c)| *c);
+ let mut card_frame = egui::Frame::group(ui.style()).corner_radius(egui::CornerRadius::same(10));
+ if let Some(c) = dom_col {
+     card_frame = card_frame
+         .stroke(egui::Stroke::new(1.5, c))
+         .fill(egui::Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 14));
+ }
+ card_frame.show(ui, |ui| {
  ui.horizontal(|ui| {
+ if let Some((src, _)) = icon_info {
+     ui.add(egui::Image::new(src).fit_to_exact_size(egui::vec2(32.0, 32.0)).corner_radius(7.0));
+ } else {
+     let (ph_rect, _) = ui.allocate_exact_size(egui::vec2(32.0, 32.0), egui::Sense::hover());
+     ui.painter().rect_filled(ph_rect, 7.0, egui::Color32::from_rgb(38, 44, 56));
+     let ch = inst.name.chars().next().unwrap_or('M').to_uppercase().to_string();
+     ui.painter().text(ph_rect.center(), egui::Align2::CENTER_CENTER, ch, egui::FontId::proportional(14.0), egui::Color32::from_rgb(160, 175, 195));
+ }
  if ui.selectable_label(is_sel, egui::RichText::new(&inst.name).size(15.0).strong()).clicked() { self.selected_instance = idx; }
  ui.label(format!("• MC {} • {}", inst.mc_version, inst.loader_name));
  ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -187,6 +222,28 @@ impl MadnessLauncher {
  ui.add(egui::TextEdit::singleline(&mut inst.name).desired_width(240.0));
  if ui.button("Открыть папку").clicked() {
  let _ = open::that(inst.dir());
+ }
+ });
+ ui.add_space(6.0);
+ ui.horizontal(|ui| {
+ ui.label("Иконка сборки (путь PNG/JPG/WEBP):");
+ ui.add(egui::TextEdit::singleline(&mut self.inst_icon_input).hint_text("/home/.../icon.png").desired_width(220.0));
+ if ui.button("Установить").clicked() {
+     let src_p = std::path::Path::new(self.inst_icon_input.trim());
+     if src_p.is_file() {
+         let _ = std::fs::create_dir_all(inst.dir());
+         if std::fs::copy(src_p, inst.icon_path()).is_ok() {
+             self.icons.invalidate_local(ui.ctx(), &inst.icon_path());
+             self.status = "Иконка сборки обновлена.".to_owned();
+         }
+     } else {
+         self.status = "Ошибка: файл картинки не найден по указанному пути.".to_owned();
+     }
+ }
+ if inst.icon_path().is_file() && ui.button("Сбросить").clicked() {
+     let _ = std::fs::remove_file(inst.icon_path());
+     self.icons.invalidate_local(ui.ctx(), &inst.icon_path());
+     self.status = "Иконка сборки сброшена.".to_owned();
  }
  });
  ui.add_space(6.0);

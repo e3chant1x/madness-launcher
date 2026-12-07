@@ -49,6 +49,7 @@ pub struct MadnessLauncher {
  pub nvidia_offload: bool,
  pub allow_unofficial_ports: bool,
  pub port_query: String,
+ pub inst_icon_input: String,
  pub java_path: String,
  pub api_host: String,
  pub ms_client_id: String,
@@ -109,6 +110,7 @@ impl Default for MadnessLauncher {
  let mut app = Self {
  allow_unofficial_ports: cfg.allow_unofficial_ports,
  port_query: String::new(),
+ inst_icon_input: String::new(),
  error_modal: None,
  nav_pill_y: 0.0,
  last_err_shown: String::new(),

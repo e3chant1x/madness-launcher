@@ -21,6 +21,10 @@ impl Instance {
         base_dir().join("instances").join(&self.id)
     }
 
+    pub fn icon_path(&self) -> PathBuf {
+        self.dir().join("icon.png")
+    }
+
     pub fn mod_loader(&self) -> ModLoader {
         match self.loader_name.as_str() {
             "Fabric" => ModLoader::Fabric,
