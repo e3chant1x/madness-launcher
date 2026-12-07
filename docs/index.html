@@ -1,0 +1,134 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Madness Launcher v1.0.0 — Нативный Minecraft-лаунчер на Rust</title>
+  <style>
+    :root {
+      --bg: #0f1117;
+      --card: #171b24;
+      --border: #262d3d;
+      --accent: #1bd96a;
+      --accent-dark: #0c1410;
+      --text: #e6ebf5;
+      --muted: #93a0b8;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      background: radial-gradient(circle at top center, #182334 0%, var(--bg) 55%);
+      color: var(--text);
+      line-height: 1.6;
+    }
+    .wrap { max-width: 1080px; margin: 0 auto; padding: 48px 20px 80px; }
+    header { text-align: center; margin-bottom: 56px; }
+    .badge {
+      display: inline-block;
+      padding: 6px 14px;
+      border-radius: 999px;
+      background: rgba(27, 217, 106, 0.14);
+      border: 1px solid rgba(27, 217, 106, 0.45);
+      color: var(--accent);
+      font-weight: 700;
+      font-size: 13px;
+      margin-bottom: 18px;
+    }
+    h1 { font-size: clamp(32px, 5vw, 52px); letter-spacing: -0.02em; margin-bottom: 14px; }
+    .sub { max-width: 680px; margin: 0 auto 30px; color: var(--muted); font-size: 18px; }
+    .btns { display: flex; flex-wrap: wrap; gap: 14px; justify-content: center; }
+    .btn {
+      display: inline-flex; align-items: center; gap: 8px;
+      padding: 13px 24px; border-radius: 12px; font-weight: 700; text-decoration: none;
+      transition: transform .15s ease, opacity .15s ease;
+    }
+    .btn:hover { transform: translateY(-2px); opacity: .95; }
+    .btn-primary { background: var(--accent); color: var(--accent-dark); }
+    .btn-sec { background: var(--card); color: var(--text); border: 1px solid var(--border); }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+      gap: 18px;
+      margin-bottom: 48px;
+    }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 24px;
+    }
+    .card h3 { font-size: 18px; margin-bottom: 8px; color: #fff; }
+    .card p { color: var(--muted); font-size: 14.5px; }
+    .tag {
+      display: inline-block; font-size: 11px; font-weight: 700; text-transform: uppercase;
+      color: var(--accent); margin-bottom: 8px; letter-spacing: .06em;
+    }
+    .code-box {
+      background: #0b0d12; border: 1px solid var(--border); border-radius: 14px;
+      padding: 20px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 13.5px; color: #b9f6ca; overflow-x: auto;
+    }
+    footer { text-align: center; margin-top: 56px; color: var(--muted); font-size: 14px; }
+    footer a { color: var(--accent); text-decoration: none; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div class="badge">RELEASE v1.0.0 • RUST + EGUI</div>
+      <h1>Madness Launcher</h1>
+      <p class="sub">
+        Сверхбыстрый нативный Minecraft-лаунчер для Linux и Windows с CAS-дедупликацией модов,
+        графом конфликтов Tarjan SCC, нативным NeoForge и умным Crash Analyzer.
+      </p>
+      <div class="btns">
+        <a class="btn btn-primary" href="https://https://github.come3chant1x/madness-launcher/releases/latest">Скачать v1.0.0 (Linux &amp; Windows)</a>
+        <a class="btn btn-sec" href="https://https://github.come3chant1x/madness-launcher">Исходный код на GitHub</a>
+      </div>
+    </header>
+
+    <section class="grid">
+      <div class="card">
+        <div class="tag">Storage Engine</div>
+        <h3>CAS-дедупликация на жёстких ссылках</h3>
+        <p>Все .jar файлы хранятся в едином SHA-512 хранилище и подключаются в сборки через <code>hard_link</code> с рефкаунт-сборкой мусора и счётчиком сэкономленных гигабайт.</p>
+      </div>
+      <div class="card">
+        <div class="tag">Dependency Graph</div>
+        <h3>Умный резолвер конфликтов</h3>
+        <p>Инспекция <code>fabric.mod.json</code>, вложенных <code>Jar-in-Jar</code> и <code>mods.toml</code>, строгий SemVer/Maven парсер и поиск циклов алгоритмом Тарьяна с фиксами в 1 клик.</p>
+      </div>
+      <div class="card">
+        <div class="tag">Diagnostics</div>
+        <h3>Автоматический Crash Analyzer</h3>
+        <p>При падении JVM лаунчер сам парсит <code>crash-reports</code> и живой лог, находит виновный мод, нехватку ОЗУ или конфликт Mixin и предлагает решение в один клик.</p>
+      </div>
+      <div class="card">
+        <div class="tag">Loaders &amp; Java</div>
+        <h3>Vanilla, Fabric, NeoForge + Temurin</h3>
+        <p>Нативная установка профилей NeoForge, проверка SHA-1 всех ассетов Mojang, автозагрузка портативной Adoptium Temurin JDK 17/21 и режим NVIDIA PRIME Offload.</p>
+      </div>
+      <div class="card">
+        <div class="tag">Modpacks &amp; Batch</div>
+        <h3>Импорт / экспорт .mrpack и автообновление</h3>
+        <p>Упаковка сборок в стандартный формат Modrinth <code>.mrpack</code> для друзей, рекурсивный BFS-загрузчик зависимостей и батч-обновление всех модов сборки одной кнопкой.</p>
+      </div>
+      <div class="card">
+        <div class="tag">Auth &amp; Speed</div>
+        <h3>Microsoft refresh_token и ⚡ Быстрый старт</h3>
+        <p>Вход через Microsoft Device Flow с молчаливым автообновлением токена, оффлайн-профили RFC 4122 и мгновенный запуск окна без блокировки сети.</p>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="tag">Quick Build</div>
+      <h3 style="margin-bottom: 12px;">Сборка из исходников на Linux</h3>
+      <div class="code-box">git clone https://https://github.come3chant1x/madness-launcher.git &amp;&amp; cd madness-launcher &amp;&amp; cargo build --release</div>
+    </section>
+
+    <footer>
+      Madness Launcher v1.0.0 • Open Source (MIT) • <a href="https://https://github.come3chant1x/madness-launcher">GitHub Repository</a>
+    </footer>
+  </div>
+</body>
+</html>
