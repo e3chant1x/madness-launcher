@@ -118,7 +118,8 @@ fn resolve_java_bin(custom: &str, mc_ver: &str) -> Result<String, String> {
 
     let needs_modern_java = mc_ver.split('.').next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(1) >= 26;
 
-    if let Ok(entries) = fs::read_dir("/usr/lib/jvm") {
+    let jvm_root = crate::config::LauncherConfig::load().jvm_dir;
+    if let Ok(entries) = fs::read_dir(&jvm_root) {
         let mut found: Vec<(u32, PathBuf)> = entries
             .flatten()
             .filter_map(|e| {
@@ -248,7 +249,7 @@ fn download_assets_parallel(
             let Ok(http) = client(&proxy) else { return };
             loop {
                 let task = {
-                    let mut guard = q.lock().unwrap();
+                    let mut guard = q.lock().unwrap_or_else(|e| e.into_inner());
                     guard.pop()
                 };
                 let Some((url, dest)) = task else { break };

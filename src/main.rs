@@ -1,6 +1,5 @@
 mod ui_catalog;
 mod config;
-mod curseforge;
 mod mod_versions;
 mod instances;
 mod mrpack;
@@ -40,8 +39,8 @@ pub struct MadnessLauncher {
     pub ram_gb: u32,
     pub java_path: String,
     pub api_host: String,
-    pub cf_api_key: String,
-    pub use_curseforge: bool,
+    pub ms_client_id: String,
+    pub jvm_dir: String,
     pub proxy_url: String,
     pub status: String,
     pub mc_versions: Vec<McVersionEntry>,
@@ -99,9 +98,9 @@ impl Default for MadnessLauncher {
             auth_flow: Arc::new(Mutex::new(AuthFlowState::default())),
             ram_gb: cfg.ram_gb,
             java_path: cfg.java_path,
-            api_host: ["api", "modrinth", "com"].join("."),
-            cf_api_key: cfg.cf_api_key,
-            use_curseforge: false,
+            api_host: cfg.api_host,
+            ms_client_id: cfg.ms_client_id,
+            jvm_dir: cfg.jvm_dir,
             proxy_url: cfg.proxy_url,
             status: "Готов к работе!".to_owned(),
             mc_versions: Vec::new(),
@@ -161,7 +160,7 @@ impl MadnessLauncher {
 
 impl eframe::App for MadnessLauncher {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let mut flow_snap = self.auth_flow.lock().unwrap().clone();
+        let mut flow_snap = self.auth_flow.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if flow_snap.active {
             ui.ctx().request_repaint();
             self.status = flow_snap.status.clone();
@@ -169,7 +168,7 @@ impl eframe::App for MadnessLauncher {
         if let Some(new_acc) = flow_snap.result_account.take() {
             self.account = new_acc;
             self.status = format!("✅ Аккаунт активирован: {} ({})", self.account.username, if self.account.is_microsoft { "Лицензия MS" } else { "Оффлайн" });
-            self.auth_flow.lock().unwrap().result_account = None;
+            self.auth_flow.lock().unwrap_or_else(|e| e.into_inner()).result_account = None;
         }
         egui::Panel::top("top").show(ui, |ui| {
             ui.add_space(6.0);
@@ -250,7 +249,7 @@ impl eframe::App for MadnessLauncher {
             });
         }
 
-        let prog_snap = self.progress.lock().unwrap().clone();
+        let prog_snap = self.progress.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if prog_snap.active {
             ui.ctx().request_repaint();
             self.status = prog_snap.message.clone();
@@ -284,9 +283,59 @@ impl eframe::App for MadnessLauncher {
     }
 }
 
+pub fn build_lightning_icon() -> egui::IconData {
+    let size = 32usize;
+    let mut rgba = vec![0u8; size * size * 4];
+    for y in 0..size {
+        for x in 0..size {
+            let idx = (y * size + x) * 4;
+            let dx = x as f32 - 15.5;
+            let dy = y as f32 - 15.5;
+            if dx * dx + dy * dy <= 15.0 * 15.0 {
+                rgba[idx] = 24;
+                rgba[idx + 1] = 28;
+                rgba[idx + 2] = 36;
+                rgba[idx + 3] = 255;
+            }
+            let in_top = (6..=17).contains(&y) && (x >= 18 - (y - 6) / 2) && (x <= 22 - (y - 6) / 2);
+            let in_mid = (15..=17).contains(&y) && (10..=22).contains(&x);
+            let in_bot = (17..=26).contains(&y) && (x >= 15 - (y - 17) / 2) && (x <= 19 - (y - 17) / 2);
+            if in_top || in_mid || in_bot {
+                rgba[idx] = 255;
+                rgba[idx + 1] = 210;
+                rgba[idx + 2] = 48;
+                rgba[idx + 3] = 255;
+            }
+        }
+    }
+    egui::IconData { rgba, width: size as u32, height: size as u32 }
+}
+
+pub fn ios_toggle(ui: &mut egui::Ui, on: &mut bool, label: impl Into<egui::WidgetText>) -> egui::Response {
+    ui.horizontal(|ui| {
+        let desired_size = egui::vec2(38.0, 20.0);
+        let (rect, mut response) = ui.allocate_exact_size(desired_size, egui::Sense::click());
+        if response.clicked() {
+            *on = !*on;
+            response.mark_changed();
+        }
+        let how_on = ui.ctx().animate_bool_with_time(response.id, *on, 0.08);
+        let bg = egui::lerp(
+            egui::Rgba::from_rgb(0.24, 0.26, 0.30)..=egui::Rgba::from_rgb(0.11, 0.85, 0.42),
+            how_on,
+        );
+        let radius = rect.height() * 0.5;
+        ui.painter().rect_filled(rect, radius, bg);
+        let circle_x = egui::lerp((rect.left() + radius)..=(rect.right() - radius), how_on);
+        ui.painter().circle_filled(egui::pos2(circle_x, rect.center().y), radius - 2.5, egui::Color32::WHITE);
+        ui.label(label);
+        response
+    }).inner
+}
+
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([960.0, 620.0]),
+        viewport: egui::ViewportBuilder::default().with_inner_size([960.0, 620.0]).with_icon(std::sync::Arc::new(build_lightning_icon())),
         ..Default::default()
     };
     eframe::run_native(

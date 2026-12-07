@@ -81,7 +81,7 @@ pub struct AuthFlowState {
     pub result_account: Option<Account>,
 }
 
-pub fn start_microsoft_login(proxy_url: String, flow: Arc<Mutex<AuthFlowState>>) {
+pub fn start_microsoft_login(_client_id: String, proxy_url: String, flow: Arc<Mutex<AuthFlowState>>) {
     thread::spawn(move || {
         let res = run_ms_device_flow(&proxy_url, &flow);
         if let Ok(mut st) = flow.lock() {

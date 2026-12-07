@@ -181,7 +181,7 @@ fn run_install(
         handles.push(thread::spawn(move || {
             let Ok(hc) = client(&px) else { return };
             loop {
-                let next = q.lock().unwrap().pop();
+                let next = q.lock().unwrap_or_else(|e| e.into_inner()).pop();
                 let Some((dl_url, rel_path)) = next else { break };
                 let dest = rt.join(&rel_path);
                 if !dest.exists() {

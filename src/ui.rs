@@ -1,7 +1,7 @@
 use crate::api::{self, download_client_by_id, install_fabric_profile, McVersionEntry, ModLoader};
 use crate::auth::{self, Account};
 use crate::instances::{self, slugify, Instance};
-use crate::{mrpack, runner, MadnessLauncher, Tab};
+use crate::{runner, MadnessLauncher, Tab};
 use eframe::egui;
 use std::sync::Arc;
 
@@ -19,7 +19,7 @@ impl MadnessLauncher {
             self.editing_instance = None;
         }
 
-        let is_busy = self.progress.lock().unwrap().active;
+        let is_busy = self.progress.lock().unwrap_or_else(|e| e.into_inner()).active;
         ui.horizontal(|ui| {
             ui.heading("Мои сборки (Инстансы)");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -62,7 +62,7 @@ impl MadnessLauncher {
                                 self.selected_instance = idx;
                                 let ram = inst.ram_gb.unwrap_or(self.ram_gb);
                                 {
-                                    let mut p = self.progress.lock().unwrap();
+                                    let mut p = self.progress.lock().unwrap_or_else(|e| e.into_inner());
                                     p.active = true;
                                     p.done = 0;
                                     p.total = 0;
@@ -83,7 +83,7 @@ impl MadnessLauncher {
         ui.horizontal(|ui| {
             ui.label("Название:");
             ui.add(egui::TextEdit::singleline(&mut self.new_inst_name).desired_width(180.0));
-            if ui.checkbox(&mut self.only_releases, "Только релизы").changed() {
+            if crate::ios_toggle(ui, &mut self.only_releases, "Только релизы").changed() {
                 self.selected_idx = 0;
                 self.refresh_fabric();
             }
@@ -153,7 +153,7 @@ impl MadnessLauncher {
             ui.add_space(8.0);
 
             let mut use_custom_ram = inst.ram_gb.is_some();
-            if ui.checkbox(&mut use_custom_ram, "Индивидуальная память ОЗУ для этой сборки").changed() {
+            if crate::ios_toggle(ui, &mut use_custom_ram, "Индивидуальная память ОЗУ для этой сборки").changed() {
                 inst.ram_gb = if use_custom_ram { Some(self.ram_gb) } else { None };
             }
             if let Some(ref mut r) = inst.ram_gb {
@@ -340,7 +340,7 @@ impl MadnessLauncher {
     }
 
     pub fn render_settings(&mut self, ui: &mut egui::Ui) {
-        let flow_snap = self.auth_flow.lock().unwrap().clone();
+        let flow_snap = self.auth_flow.lock().unwrap_or_else(|e| e.into_inner()).clone();
         ui.heading("Управление аккаунтами");
         ui.columns(2, |cols| {
             egui::Frame::group(cols[0].style()).corner_radius(egui::CornerRadius::same(10)).show(&mut cols[0], |ui| {
@@ -351,8 +351,8 @@ impl MadnessLauncher {
                     if ui.button(format!("✅ Активировать {}", saved_ms.username)).clicked() { self.account = saved_ms; self.account.save(); }
                 }
                 if ui.add_enabled(!flow_snap.active, egui::Button::new("Войти через Microsoft OAuth2")).clicked() {
-                    { let mut st = self.auth_flow.lock().unwrap(); st.active = true; st.user_code.clear(); st.status = "Запрос кода...".to_owned(); }
-                    auth::start_microsoft_login(self.proxy_url.clone(), Arc::clone(&self.auth_flow));
+                    { let mut st = self.auth_flow.lock().unwrap_or_else(|e| e.into_inner()); st.active = true; st.user_code.clear(); st.status = "Запрос кода...".to_owned(); }
+                    auth::start_microsoft_login(self.ms_client_id.clone(), self.proxy_url.clone(), Arc::clone(&self.auth_flow));
                 }
                 if !flow_snap.user_code.is_empty() { ui.colored_label(egui::Color32::from_rgb(27, 217, 106), format!("Код: {}", flow_snap.user_code)); }
             });
@@ -366,29 +366,20 @@ impl MadnessLauncher {
         ui.add(egui::Slider::new(&mut self.ram_gb, 2..=12).text("ОЗУ по умолчанию (ГБ)"));
         ui.horizontal(|ui| { ui.label("Java:"); ui.add(egui::TextEdit::singleline(&mut self.java_path).hint_text("авто").desired_width(240.0)); });
         ui.horizontal(|ui| { ui.label("Прокси:"); ui.add(egui::TextEdit::singleline(&mut self.proxy_url).hint_text("socks5://127.0.0.1:10808").desired_width(220.0)); });
-        ui.horizontal(|ui| {
-            ui.label("CurseForge API Key:");
-            let resp = ui.add(egui::TextEdit::singleline(&mut self.cf_api_key).password(true).hint_text("вставь ключ с https://curseforge.com").desired_width(260.0));
-            if resp.changed() {
-                let _ = crate::config::LauncherConfig {
-                    ram_gb: self.ram_gb,
-                    java_path: self.java_path.clone(),
-                    proxy_url: self.proxy_url.clone(),
-                    cf_api_key: self.cf_api_key.clone(),
-                }.save();
-            }
-        });
-        ui.label(egui::RichText::new("Ключ хранится локально в ~/.config/madness-launcher/config.json (права 0600; для максимальной защиты можно использовать системный keyring).").small().weak());
+
         ui.add_space(6.0);
         if ui.add(egui::Button::new(egui::RichText::new("💾 Сохранить настройки").strong()).fill(egui::Color32::from_rgb(27, 217, 106))).clicked() {
             let cfg = crate::config::LauncherConfig {
                 ram_gb: self.ram_gb,
                 java_path: self.java_path.clone(),
+                jvm_dir: self.jvm_dir.clone(),
                 proxy_url: self.proxy_url.clone(),
-                cf_api_key: self.cf_api_key.clone(),
+                ms_client_id: self.ms_client_id.clone(),
+                default_offline_nick: self.offline_input.clone(),
+                api_host: self.api_host.clone(),
             };
             self.status = match cfg.save() {
-                Ok(_) => "✅ Настройки и CurseForge API Key сохранены в ~/.config/madness-launcher/config.json".to_owned(),
+                Ok(_) => "✅ Настройки сохранены в ~/.config/madness-launcher/config.json".to_owned(),
                 Err(e) => format!("❌ Ошибка сохранения конфига: {}", e),
             };
         }

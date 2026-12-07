@@ -13,7 +13,7 @@ pub struct IconCache {
 
 impl IconCache {
     pub fn get_or_fetch(&self, ctx: &egui::Context, url: &str, proxy_url: &str) -> Option<egui::ImageSource<'static>> {
-        if let Some(bytes) = self.loaded.lock().unwrap().get(url).cloned() {
+        if let Some(bytes) = self.loaded.lock().unwrap_or_else(|e| e.into_inner()).get(url).cloned() {
             let uri = format!("bytes://{}", Self::hash_name(url));
             return Some(egui::ImageSource::Bytes {
                 uri: uri.into(),
@@ -21,7 +21,7 @@ impl IconCache {
             });
         }
 
-        let mut pend = self.pending.lock().unwrap();
+        let mut pend = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         if pend.contains(url) {
             return None;
         }
@@ -69,10 +69,10 @@ impl IconCache {
             };
 
             if let Some(bytes) = data {
-                loaded_ref.lock().unwrap().insert(url_owned.clone(), Arc::from(bytes));
+                loaded_ref.lock().unwrap_or_else(|e| e.into_inner()).insert(url_owned.clone(), Arc::from(bytes));
                 ctx_clone.request_repaint();
             }
-            pending_ref.lock().unwrap().remove(&url_owned);
+            pending_ref.lock().unwrap_or_else(|e| e.into_inner()).remove(&url_owned);
         });
 
         None

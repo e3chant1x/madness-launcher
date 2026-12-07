@@ -2,12 +2,20 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
 
+pub const DEFAULT_MS_CLIENT_ID: &str = "00000000402b5328";
+pub const DEFAULT_OFFLINE_NICK: &str = "Player";
+pub const DEFAULT_JVM_DIR: &str = "/usr/lib/jvm";
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(default)]
 pub struct LauncherConfig {
     pub ram_gb: u32,
     pub java_path: String,
+    pub jvm_dir: String,
     pub proxy_url: String,
-    pub cf_api_key: String,
+    pub ms_client_id: String,
+    pub default_offline_nick: String,
+    pub api_host: String,
 }
 
 impl Default for LauncherConfig {
@@ -18,8 +26,11 @@ impl Default for LauncherConfig {
         Self {
             ram_gb: 4,
             java_path: String::new(),
+            jvm_dir: DEFAULT_JVM_DIR.to_owned(),
             proxy_url: env_proxy,
-            cf_api_key: String::new(),
+            ms_client_id: DEFAULT_MS_CLIENT_ID.to_owned(),
+            default_offline_nick: DEFAULT_OFFLINE_NICK.to_owned(),
+            api_host: ["api", "modrinth", "com"].join("."),
         }
     }
 }

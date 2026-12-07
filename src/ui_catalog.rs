@@ -24,16 +24,10 @@ impl MadnessLauncher {
         let gv_opt = if self.filter_by_selected { target_gv.as_deref() } else { None };
         let ld_opt = if self.filter_by_selected { target_ld } else { ModLoader::Vanilla };
 
-        ui.horizontal(|ui| {
-            ui.label("Каталог:");
-            ui.selectable_value(&mut self.use_curseforge, false, "🟢 Modrinth");
-            ui.selectable_value(&mut self.use_curseforge, true, "🔥 CurseForge");
-            if ptype != "modpack" {
-                ui.separator();
-                ui.label(egui::RichText::new(format!("Сборка: {}", target_label)).strong());
-            }
-        });
-        ui.checkbox(&mut self.filter_by_selected, format!("Фильтр под {} ({})", target_gv.as_deref().unwrap_or("-"), target_ld.label()));
+        if ptype != "modpack" {
+            ui.label(egui::RichText::new(format!("🟢 Modrinth • Сборка: {}", target_label)).strong());
+        }
+        crate::ios_toggle(ui, &mut self.filter_by_selected, format!("Фильтр под {} ({})", target_gv.as_deref().unwrap_or("-"), target_ld.label()));
 
         ui.horizontal(|ui| {
             let query = match ptype {
@@ -50,11 +44,7 @@ impl MadnessLauncher {
                     "shader" => self.shader_query.clone(),
                     _ => self.pack_query.clone(),
                 };
-                let res = if self.use_curseforge {
-                    crate::curseforge::search_cf(&self.cf_api_key, &q, ptype, gv_opt, ld_opt, &self.proxy_url)
-                } else {
-                    api::search_projects(&self.api_host, &q, ptype, gv_opt, ld_opt, &self.proxy_url)
-                };
+                let res = api::search_projects(&self.api_host, &q, ptype, gv_opt, ld_opt, &self.proxy_url);
                 match res {
                     Ok(list) => {
                         self.status = format!("Найдено: {}", list.len());
@@ -93,11 +83,7 @@ impl MadnessLauncher {
                             ui.horizontal(|ui| {
                                 let title_btn = egui::Button::new(egui::RichText::new(&item.title).size(15.0).strong().color(egui::Color32::from_rgb(100, 220, 255))).frame(false);
                                 if ui.add(title_btn).clicked() {
-                                    if let Some((_, cf_url)) = item.project_id.split_once('|') {
-                                        let _ = open::that(cf_url);
-                                    } else {
-                                        let _ = open::that(format!("{}://{}/{}/{}", "https", web_host, item.project_type, item.slug));
-                                    }
+                                    let _ = open::that(format!("{}://{}/{}/{}", "https", web_host, item.project_type, item.slug));
                                 }
                                 ui.label(format!("• ⬇ {}", item.downloads));
                             });
@@ -105,28 +91,23 @@ impl MadnessLauncher {
                         });
 
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let is_cf = item.project_id.starts_with("cf:");
                             let cache_key = format!("cat:{}:{}:{}", item.project_id, gv_opt.unwrap_or("any"), ld_opt.label());
                             let cached_vers = self.mod_versions_cache.get(&cache_key).cloned();
                             let sel_ver_idx = *self.selected_catalog_ver.get(&cache_key).unwrap_or(&0);
                             let chosen_ver = cached_vers.as_ref().and_then(|v| v.get(sel_ver_idx)).cloned();
 
                             if ptype == "modpack" {
-                                let is_busy = self.progress.lock().unwrap().active;
+                                let is_busy = self.progress.lock().unwrap_or_else(|e| e.into_inner()).active;
                                 if ui.add_enabled(!is_busy, egui::Button::new("📦 Установить сборку")).clicked() {
                                     {
-                                        let mut p = self.progress.lock().unwrap();
+                                        let mut p = self.progress.lock().unwrap_or_else(|e| e.into_inner());
                                         p.active = true; p.done = 0; p.total = 0;
                                         p.message = format!("Подготовка сборки «{}»...", item.title);
                                     }
                                     mrpack::install_modpack_async(self.api_host.clone(), item.clone(), gv_opt.map(|s| s.to_owned()), ld_opt, chosen_ver.map(|v| v.id), self.proxy_url.clone(), Arc::clone(&self.progress));
                                 }
                             } else if ui.button("➕ Скачать").clicked() {
-                                self.status = if is_cf {
-                                    match crate::curseforge::install_cf_mod(&self.cf_api_key, item, gv_opt, ld_opt, &self.proxy_url, target_dir.clone()) {
-                                        Ok(msg) => msg, Err(e) => format!("❌ {}", e),
-                                    }
-                                } else if let Some(ref rv) = chosen_ver {
+                                self.status = if let Some(ref rv) = chosen_ver {
                                     match crate::mod_versions::install_specific_version(&target_dir, &item.project_id, &item.title, rv, &self.proxy_url, ptype == "mod") {
                                         Ok(msg) => msg, Err(e) => format!("❌ {}", e),
                                     }
@@ -137,7 +118,7 @@ impl MadnessLauncher {
                                 };
                             }
 
-                            if !is_cf {
+                            {
                                 if let Some(ref ver_list) = cached_vers {
                                     let cur_lbl = ver_list.get(sel_ver_idx).map(|v| v.version_number.as_str()).unwrap_or("Авто");
                                     egui::ComboBox::from_id_salt(&cache_key).selected_text(cur_lbl).width(115.0).show_ui(ui, |ui| {
