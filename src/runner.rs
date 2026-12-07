@@ -293,6 +293,45 @@ pub fn launch_game_async(
     });
 }
 
+fn extract_legacy_natives(raw_json: &str, libs_dir: &Path, natives_dir: &Path, proxy_url: &str) {
+    let Ok(ver_val) = serde_json::from_str::<serde_json::Value>(raw_json) else { return };
+    let Some(libs) = ver_val.get("libraries").and_then(|v| v.as_array()) else { return };
+    let Ok(hc) = crate::api::client(proxy_url) else { return };
+    for lib in libs {
+        let Some(nat_key) = lib.get("natives").and_then(|n| n.get("linux")).and_then(|v| v.as_str()) else { continue };
+        let Some(cls) = lib.get("downloads").and_then(|d| d.get("classifiers")).and_then(|c| c.get(nat_key)) else { continue };
+        let (Some(path_rel), Some(url)) = (cls.get("path").and_then(|v| v.as_str()), cls.get("url").and_then(|v| v.as_str())) else { continue };
+        let jar_dest = libs_dir.join(path_rel);
+        if !jar_dest.exists() {
+            if let Some(p) = jar_dest.parent() { let _ = fs::create_dir_all(p); }
+            if let Ok(resp) = hc.get(url).send() {
+                if let Ok(b) = resp.bytes() { let _ = fs::write(&jar_dest, &b); }
+            }
+        }
+        if let Ok(file) = fs::File::open(&jar_dest) {
+            if let Ok(mut zip) = zip::ZipArchive::new(file) {
+                for i in 0..zip.len() {
+                    if let Ok(mut entry) = zip.by_index(i) {
+                        let Ok(ename_cow) = entry.name() else { continue };
+                        let ename = ename_cow.as_ref();
+                        if ename.ends_with(".so") {
+                            if let Some(fname) = Path::new(ename).file_name() {
+                                let out_so = natives_dir.join(fname);
+                                if !out_so.exists() {
+                                    let mut buf = Vec::new();
+                                    if std::io::Read::read_to_end(&mut entry, &mut buf).is_ok() {
+                                        let _ = fs::write(out_so, buf);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn run_pipeline(
     mc_ver: &str,
     loader: ModLoader,
@@ -357,6 +396,7 @@ fn run_pipeline(
     let cp_str = cp.iter().map(|p| p.to_string_lossy().into_owned()).collect::<Vec<_>>().join(":");
     let natives_dir = root.join("natives").join(mc_ver);
     fs::create_dir_all(&natives_dir).map_err(|e| e.to_string())?;
+    extract_legacy_natives(&raw_v, &libs_dir, &natives_dir, proxy_url);
 
     let use_nv = crate::config::LauncherConfig::load().nvidia_offload;
     let mut cmd = Command::new(&java_bin);
