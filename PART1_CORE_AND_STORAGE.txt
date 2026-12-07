@@ -1,7 +1,7 @@
-=== PART1_CORE_AND_STORAGE.txt ===
+=== MADNESS LAUNCHER v1.0.0 — PART1_CORE_AND_STORAGE.txt ===
 
 
-// ==================== FILE: Cargo.toml (23 lines) ====================
+// ==================== FILE: Cargo.toml (24 lines) ====================
 [package]
 name = "madness-launcher"
 version = "1.0.0"
@@ -19,6 +19,7 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 sha1 = "0.11.0"
 sha2 = "0.11.3"
+toml = "0.8"
 zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
 
 [profile.release]
@@ -252,14 +253,16 @@ pub fn humanize_error_text(raw: &str) -> String {
     LauncherError::from_raw(clean).to_user_string()
 }
 
-// ==================== FILE: src/auth.rs (231 lines) ====================
+// ==================== FILE: src/auth.rs (299 lines) ====================
 use crate::api::{base_dir, client};
 use md5::{Digest, Md5};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const DEFAULT_MS_CLIENT_ID: &str = "c36a9fb6-4f2a-41ff-90bd-ae7cc92031eb";
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Account {
@@ -268,16 +271,19 @@ pub struct Account {
     pub access_token: String,
     pub is_microsoft: bool,
     pub skin_url: Option<String>,
+    #[serde(default)]
+    pub refresh_token: Option<String>,
+    #[serde(default)]
+    pub expires_at: u64,
+}
+
+fn now_unix() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
 impl Account {
     pub fn offline(nickname: &str) -> Self {
-        let filtered: String = nickname
-            .trim()
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
-            .take(16)
-            .collect();
+        let filtered: String = nickname.trim().chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').take(16).collect();
         let name = if filtered.len() < 3 { "Player" } else { filtered.as_str() };
         Self {
             username: name.to_owned(),
@@ -285,6 +291,8 @@ impl Account {
             access_token: "0".to_owned(),
             is_microsoft: false,
             skin_url: None,
+            refresh_token: None,
+            expires_at: 0,
         }
     }
 
@@ -302,21 +310,13 @@ impl Account {
         let dir = base_dir();
         let _ = fs::create_dir_all(&dir);
         if let Ok(json) = serde_json::to_string_pretty(self) {
-            let p1 = dir.join("account.json");
-            if fs::write(&p1, &json).is_ok() {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = fs::set_permissions(&p1, fs::Permissions::from_mode(0o600));
-                }
-            }
-            if self.is_microsoft {
-                let p2 = dir.join("ms_account.json");
-                if fs::write(&p2, &json).is_ok() {
+            for fname in if self.is_microsoft { vec!["account.json", "ms_account.json"] } else { vec!["account.json"] } {
+                let p = dir.join(fname);
+                if fs::write(&p, &json).is_ok() {
                     #[cfg(unix)]
                     {
                         use std::os::unix::fs::PermissionsExt;
-                        let _ = fs::set_permissions(&p2, fs::Permissions::from_mode(0o600));
+                        let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o600));
                     }
                 }
             }
@@ -324,10 +324,48 @@ impl Account {
     }
 
     pub fn load_saved_ms() -> Option<Account> {
-        let path = base_dir().join("ms_account.json");
-        let raw = fs::read_to_string(path).ok()?;
+        let raw = fs::read_to_string(base_dir().join("ms_account.json")).ok()?;
         let acc = serde_json::from_str::<Account>(&raw).ok()?;
         if acc.is_microsoft { Some(acc) } else { None }
+    }
+
+    pub fn refresh_if_needed(&mut self, client_id_cfg: &str, proxy_url: &str) -> Result<bool, String> {
+        if !self.is_microsoft {
+            return Ok(false);
+        }
+        // Обновляем за 5 минут до истечения (или всегда, если expires_at == 0)
+        if self.expires_at > now_unix() + 300 {
+            return Ok(false);
+        }
+        let Some(ref rt) = self.refresh_token.clone() else {
+            return Ok(false);
+        };
+        let http = client(proxy_url)?;
+        let client_id = if client_id_cfg.trim().is_empty() { DEFAULT_MS_CLIENT_ID } else { client_id_cfg.trim() };
+        let token_url = format!("{}://{}/consumers/oauth2/v2.0/token", "https", ["login", "microsoftonline", "com"].join("."));
+        let tr: serde_json::Value = http
+            .post(&token_url)
+            .form(&[
+                ("grant_type", "refresh_token"),
+                ("client_id", client_id),
+                ("refresh_token", rt.as_str()),
+                ("scope", "XboxLive.signin offline_access"),
+            ])
+            .send()
+            .map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?
+            .json()
+            .map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+
+        if let Some(err) = tr["error"].as_str() {
+            return Err(format!("Не удалось обновить сессию Microsoft ({}). Войдите заново.", err));
+        }
+        let ms_access = tr["access_token"].as_str().ok_or("Пустой access_token при обновлении")?.to_owned();
+        let next_rt = tr["refresh_token"].as_str().map(str::to_owned).or_else(|| self.refresh_token.clone());
+
+        let updated = exchange_ms_token_for_mc_account(&http, &ms_access, next_rt)?;
+        *self = updated;
+        self.save();
+        Ok(true)
     }
 }
 
@@ -335,15 +373,12 @@ pub fn offline_uuid(nickname: &str) -> String {
     let mut hasher = Md5::new();
     hasher.update(format!("OfflinePlayer:{}", nickname).as_bytes());
     let mut bytes = hasher.finalize();
-    bytes[6] = (bytes[6] & 0x0f) | 0x30; // Version 3
-    bytes[8] = (bytes[8] & 0x3f) | 0x80; // Variant RFC 4122
+    bytes[6] = (bytes[6] & 0x0f) | 0x30;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
     format!(
         "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-        bytes[0], bytes[1], bytes[2], bytes[3],
-        bytes[4], bytes[5],
-        bytes[6], bytes[7],
-        bytes[8], bytes[9],
-        bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]
     )
 }
 
@@ -364,10 +399,13 @@ pub fn start_microsoft_login(client_id: String, proxy_url: String, flow: Arc<Mut
             match res {
                 Ok(acc) => {
                     acc.save();
-                    st.status = format!("✅ Успешный вход: {} (Microsoft)", acc.username);
+                    st.status = format!("Успешный вход: {} (Microsoft)", acc.username);
                     st.result_account = Some(acc);
                 }
-                Err(e) => { eprintln!("[AUTH ERROR]: {}", e); st.status = format!("❌ Ошибка входа MS: {}", e); }
+                Err(e) => {
+                    eprintln!("[AUTH ERROR]: {}", e);
+                    st.status = format!("Ошибка входа MS: {}", e);
+                }
             }
         }
     });
@@ -375,8 +413,7 @@ pub fn start_microsoft_login(client_id: String, proxy_url: String, flow: Arc<Mut
 
 fn run_ms_device_flow(client_id_cfg: &str, proxy_url: &str, flow: &Arc<Mutex<AuthFlowState>>) -> Result<Account, String> {
     let http = client(proxy_url)?;
-    // Публичный Client ID для Minecraft Java Edition (Xbox Live Device Flow)
-    let client_id = if client_id_cfg.trim().is_empty() { "c36a9fb6-4f2a-41ff-90bd-ae7cc92031eb" } else { client_id_cfg.trim() };
+    let client_id = if client_id_cfg.trim().is_empty() { DEFAULT_MS_CLIENT_ID } else { client_id_cfg.trim() };
     let scope = "XboxLive.signin offline_access";
 
     let dc_url = format!("{}://{}/consumers/oauth2/v2.0/devicecode", "https", ["login", "microsoftonline", "com"].join("."));
@@ -388,7 +425,6 @@ fn run_ms_device_flow(client_id_cfg: &str, proxy_url: &str, flow: &Arc<Mutex<Aut
         .json()
         .map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
 
-    println!("[AUTH MS] Device code response: {}", dc_resp);
     if let Some(err_desc) = dc_resp["error_description"].as_str() {
         return Err(err_desc.to_owned());
     }
@@ -405,7 +441,7 @@ fn run_ms_device_flow(client_id_cfg: &str, proxy_url: &str, flow: &Arc<Mutex<Aut
     }
 
     let token_url = format!("{}://{}/consumers/oauth2/v2.0/token", "https", ["login", "microsoftonline", "com"].join("."));
-    let ms_access_token = loop {
+    let (ms_access_token, ms_refresh_token) = loop {
         thread::sleep(Duration::from_secs(interval));
         let tr: serde_json::Value = http
             .post(&token_url)
@@ -420,7 +456,8 @@ fn run_ms_device_flow(client_id_cfg: &str, proxy_url: &str, flow: &Arc<Mutex<Aut
             .map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
 
         if let Some(tok) = tr["access_token"].as_str() {
-            break tok.to_owned();
+            let rt = tr["refresh_token"].as_str().map(str::to_owned);
+            break (tok.to_owned(), rt);
         }
         if let Some(err) = tr["error"].as_str() {
             if err != "authorization_pending" {
@@ -429,7 +466,14 @@ fn run_ms_device_flow(client_id_cfg: &str, proxy_url: &str, flow: &Arc<Mutex<Aut
         }
     };
 
-    // 1. Xbox Live Token
+    exchange_ms_token_for_mc_account(&http, &ms_access_token, ms_refresh_token)
+}
+
+fn exchange_ms_token_for_mc_account(
+    http: &reqwest::blocking::Client,
+    ms_access_token: &str,
+    ms_refresh_token: Option<String>,
+) -> Result<Account, String> {
     let xbl_url = format!("{}://{}/user/authenticate", "https", ["user", "auth", "xboxlive", "com"].join("."));
     let xbl_site = ["user", "auth", "xboxlive", "com"].join(".");
     let xbl_rp = format!("{}://{}", "http", ["auth", "xboxlive", "com"].join("."));
@@ -438,15 +482,18 @@ fn run_ms_device_flow(client_id_cfg: &str, proxy_url: &str, flow: &Arc<Mutex<Aut
         "RelyingParty": xbl_rp,
         "TokenType": "JWT"
     });
-    let xbl_raw = http.post(&xbl_url).header("Accept", "application/json").header("x-xbl-contract-version", "1").json(&xbl_body).send().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
-    let xbl_status = xbl_raw.status();
-    let xbl_text = xbl_raw.text().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
-    println!("[AUTH 1/4 XBL {}]: {}", xbl_status, xbl_text);
-    let xbl: serde_json::Value = serde_json::from_str(&xbl_text).map_err(|e| format!("XBL ({}): {}", xbl_status, e))?;
+    let xbl: serde_json::Value = http
+        .post(&xbl_url)
+        .header("Accept", "application/json")
+        .header("x-xbl-contract-version", "1")
+        .json(&xbl_body)
+        .send()
+        .map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?
+        .json()
+        .map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
     let xbl_token = xbl["Token"].as_str().ok_or("Не получен XBL Token")?;
     let uhs = xbl["DisplayClaims"]["xui"][0]["uhs"].as_str().ok_or("Не получен UHS")?;
 
-    // 2. XSTS Token
     let xsts_url = format!("{}://{}/xsts/authorize", "https", ["xsts", "auth", "xboxlive", "com"].join("."));
     let xsts_rp = format!("rp://{}/", ["api", "minecraftservices", "com"].join("."));
     let xsts_body = serde_json::json!({
@@ -454,21 +501,38 @@ fn run_ms_device_flow(client_id_cfg: &str, proxy_url: &str, flow: &Arc<Mutex<Aut
         "RelyingParty": xsts_rp,
         "TokenType": "JWT"
     });
-    let xsts: serde_json::Value = http.post(&xsts_url).header("Accept", "application/json").header("x-xbl-contract-version", "1").json(&xsts_body).send().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?.json().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
-    println!("[AUTH 2/4 XSTS]: {}", xsts);
-    let xsts_token = xsts["Token"].as_str().ok_or("Не получен XSTS Token (проверь аккаунт Xbox)")?;
+    let xsts: serde_json::Value = http
+        .post(&xsts_url)
+        .header("Accept", "application/json")
+        .header("x-xbl-contract-version", "1")
+        .json(&xsts_body)
+        .send()
+        .map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?
+        .json()
+        .map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+    let xsts_token = xsts["Token"].as_str().ok_or("Не получен XSTS Token")?;
 
-    // 3. Minecraft Access Token
     let mc_auth_url = format!("{}://{}/authentication/login_with_xbox", "https", ["api", "minecraftservices", "com"].join("."));
     let mc_auth_body = serde_json::json!({ "identityToken": format!("XBL3.0 x={};{}", uhs, xsts_token) });
-    let mc_auth: serde_json::Value = http.post(&mc_auth_url).header("Accept", "application/json").json(&mc_auth_body).send().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?.json().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
-    println!("[AUTH 3/4 MC]: {}", mc_auth);
+    let mc_auth: serde_json::Value = http
+        .post(&mc_auth_url)
+        .header("Accept", "application/json")
+        .json(&mc_auth_body)
+        .send()
+        .map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?
+        .json()
+        .map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
     let mc_token = mc_auth["access_token"].as_str().ok_or("Не получен Minecraft Token")?;
+    let expires_in = mc_auth["expires_in"].as_u64().unwrap_or(86400);
 
-    // 4. Профиль игрока
     let prof_url = format!("{}://{}/minecraft/profile", "https", ["api", "minecraftservices", "com"].join("."));
-    let prof: serde_json::Value = http.get(&prof_url).bearer_auth(mc_token).send().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?.json().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
-    println!("[AUTH 4/4 PROF]: {}", prof);
+    let prof: serde_json::Value = http
+        .get(&prof_url)
+        .bearer_auth(mc_token)
+        .send()
+        .map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?
+        .json()
+        .map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
     let username = prof["name"].as_str().ok_or("На этом аккаунте не куплен Minecraft Java Edition")?.to_owned();
     let raw_id = prof["id"].as_str().ok_or("Нет UUID профиля")?;
     let uuid = if raw_id.len() == 32 {
@@ -476,12 +540,17 @@ fn run_ms_device_flow(client_id_cfg: &str, proxy_url: &str, flow: &Arc<Mutex<Aut
     } else {
         raw_id.to_owned()
     };
+    let skin_url = prof["skins"][0]["url"].as_str().map(|u| u.replace("http://", "https://"));
 
-    let skin_url = prof["skins"][0]["url"]
-        .as_str()
-        .map(|u| u.replace("http://", "https://"));
-
-    Ok(Account { username, uuid, access_token: mc_token.to_owned(), is_microsoft: true, skin_url })
+    Ok(Account {
+        username,
+        uuid,
+        access_token: mc_token.to_owned(),
+        is_microsoft: true,
+        skin_url,
+        refresh_token: ms_refresh_token,
+        expires_at: now_unix() + expires_in,
+    })
 }
 
 // ==================== FILE: src/api.rs (314 lines) ====================
@@ -799,7 +868,7 @@ pub fn install_mod(
     }
 }
 
-// ==================== FILE: src/cas.rs (195 lines) ====================
+// ==================== FILE: src/cas.rs (229 lines) ====================
 use crate::api::{base_dir, client};
 use sha1::{Digest, Sha1};
 use sha2::Sha512;
@@ -995,6 +1064,40 @@ fn is_orphan_in_cas(path: &Path, threshold: u64) -> bool {
     }
 }
 
+pub fn cas_dedup_stats() -> (usize, u64) {
+    let mut saved_links = 0usize;
+    let mut saved_bytes = 0u64;
+    if let Ok(shards) = fs::read_dir(objects_dir()) {
+        for shard in shards.flatten() {
+            if let Ok(files) = fs::read_dir(shard.path()) {
+                for f in files.flatten() {
+                    #[cfg(unix)]
+                    if let Ok(meta) = f.metadata() {
+                        use std::os::unix::fs::MetadataExt;
+                        let links = meta.nlink();
+                        if links > 1 {
+                            let extra = (links - 1) as usize;
+                            saved_links += extra;
+                            saved_bytes += (links - 1) * meta.len();
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (saved_links, saved_bytes)
+}
+
+pub fn format_bytes_human(bytes: u64) -> String {
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    if bytes as f64 >= GB {
+        format!("{:.2} ГБ", bytes as f64 / GB)
+    } else {
+        format!("{:.1} МБ", bytes as f64 / MB)
+    }
+}
+
 // ==================== FILE: src/java_installer.rs (110 lines) ====================
 use crate::api::{base_dir, client};
 use std::fs::{self, File};
@@ -1106,7 +1209,149 @@ fn install_temurin_blocking(major: u32, proxy_url: &str) -> Result<PathBuf, Stri
     find_portable_java(major).ok_or_else(|| "Не найден исполняемый файл java после распаковки".to_owned())
 }
 
-// ==================== FILE: src/runner.rs (510 lines) ====================
+// ==================== FILE: src/neoforge.rs (141 lines) ====================
+use crate::api::{base_dir, client};
+use serde::Deserialize;
+use serde_json::Value;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+#[derive(Deserialize)]
+struct MavenVersionsResp {
+    versions: Vec<String>,
+}
+
+pub struct NeoForgeProfile {
+    pub main_class: String,
+    pub extra_jvm_args: Vec<String>,
+    pub extra_game_args: Vec<String>,
+    pub lib_jars: Vec<PathBuf>,
+}
+
+pub fn latest_neoforge_for_mc(mc_ver: &str, proxy_url: &str) -> Result<String, String> {
+    let prefix = mc_ver
+        .strip_prefix("1.")
+        .map(|s| format!("{}.", s))
+        .ok_or_else(|| format!("NeoForge не поддерживает версию MC {}", mc_ver))?;
+
+    let host = "maven".to_owned() + ".neoforged" + ".net";
+    let url = format!("https://{}/api/maven/versions/releases/net/neoforged/neoforge", host);
+    let http = client(proxy_url)?;
+    let resp: MavenVersionsResp = http
+        .get(&url)
+        .send()
+        .map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?
+        .json()
+        .map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+
+    resp.versions
+        .into_iter()
+        .rev()
+        .find(|v| v.starts_with(&prefix) && !v.contains("beta"))
+        .or_else(|| None)
+        .ok_or_else(|| format!("Не найдена стабильная версия NeoForge для MC {}", mc_ver))
+}
+
+pub fn ensure_neoforge_profile(mc_ver: &str, java_bin: &str, proxy_url: &str) -> Result<NeoForgeProfile, String> {
+    let root = base_dir();
+    let nf_ver = latest_neoforge_for_mc(mc_ver, proxy_url)?;
+    let version_id = format!("neoforge-{}", nf_ver);
+    let ver_json = root.join("versions").join(&version_id).join(format!("{}.json", version_id));
+
+    if !ver_json.is_file() {
+        let lp = root.join("launcher_profiles.json");
+        if !lp.is_file() {
+            let _ = fs::write(&lp, r#"{"profiles":{}}"#);
+        }
+        let cache_dir = root.join("cache").join("neoforge");
+        fs::create_dir_all(&cache_dir).map_err(|e| e.to_string())?;
+        let installer_jar = cache_dir.join(format!("neoforge-{}-installer.jar", nf_ver));
+
+        if !installer_jar.is_file() {
+            let host = "maven".to_owned() + ".neoforged" + ".net";
+            let url = format!(
+                "https://{}/releases/net/neoforged/neoforge/{}/neoforge-{}-installer.jar",
+                host, nf_ver, nf_ver
+            );
+            let http = client(proxy_url)?;
+            let bytes = http
+                .get(&url)
+                .send()
+                .map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?
+                .bytes()
+                .map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+            fs::write(&installer_jar, &bytes).map_err(|e| e.to_string())?;
+        }
+
+        let out = Command::new(java_bin)
+            .arg("-jar")
+            .arg(&installer_jar)
+            .arg("--installClient")
+            .arg(&root)
+            .output()
+            .map_err(|e| format!("Не удалось запустить установщик NeoForge: {}", e))?;
+        if !out.status.success() || !ver_json.is_file() {
+            let err_txt = String::from_utf8_lossy(&out.stderr);
+            return Err(format!("Ошибка установки NeoForge {}: {}", nf_ver, err_txt.chars().take(200).collect::<String>()));
+        }
+    }
+
+    parse_neoforge_json(&ver_json, &root.join("libraries"), &version_id)
+}
+
+fn parse_neoforge_json(ver_json: &Path, libs_dir: &Path, version_id: &str) -> Result<NeoForgeProfile, String> {
+    let raw = fs::read_to_string(ver_json).map_err(|e| e.to_string())?;
+    let val: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+    let main_class = val["mainClass"].as_str().unwrap_or("cpw.mods.bootstraplauncher.BootstrapLauncher").to_owned();
+
+    let cp_sep = if cfg!(windows) { ";" } else { ":" };
+    let libs_str = libs_dir.to_string_lossy();
+    let subst = |s: &str| -> String {
+        s.replace("${library_directory}", &libs_str)
+            .replace("${classpath_separator}", cp_sep)
+            .replace("${version_name}", version_id)
+    };
+
+    let mut extra_jvm_args = Vec::new();
+    if let Some(arr) = val["arguments"]["jvm"].as_array() {
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                extra_jvm_args.push(subst(s));
+            }
+        }
+    }
+
+    let mut extra_game_args = Vec::new();
+    if let Some(arr) = val["arguments"]["game"].as_array() {
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                extra_game_args.push(subst(s));
+            }
+        }
+    }
+
+    let mut lib_jars = Vec::new();
+    if let Some(libs) = val["libraries"].as_array() {
+        for lib in libs {
+            if let Some(rel) = lib["downloads"]["artifact"]["path"].as_str() {
+                let p = libs_dir.join(rel);
+                if p.is_file() {
+                    lib_jars.push(p);
+                }
+            }
+        }
+    }
+
+    Ok(NeoForgeProfile {
+        main_class,
+        extra_jvm_args,
+        extra_game_args,
+        lib_jars,
+    })
+}
+
+// ==================== FILE: src/runner.rs (569 lines) ====================
 use crate::api::{base_dir, client, ModLoader};
 use crate::auth::Account;
 use serde::Deserialize;
@@ -1200,9 +1445,25 @@ fn maven_to_path_and_url(coord: &str, base_url: &str) -> Option<(String, String)
     Some((rel, url))
 }
 
-fn ensure_file(http: &reqwest::blocking::Client, url: &str, dest: &Path) -> Result<(), String> {
-    if dest.exists() {
-        return Ok(());
+fn verify_file_sha1(path: &Path, expected_sha1: &str) -> bool {
+    use sha1::{Digest, Sha1};
+    let Ok(bytes) = fs::read(path) else { return false; };
+    let mut h = Sha1::new();
+    h.update(&bytes);
+    let actual: String = h.finalize().iter().map(|b| format!("{:02x}", b)).collect();
+    actual.eq_ignore_ascii_case(expected_sha1)
+}
+
+fn ensure_file_sha1(http: &reqwest::blocking::Client, url: &str, dest: &Path, expected_sha1: Option<&str>) -> Result<(), String> {
+    if dest.is_file() {
+        if let Some(exp) = expected_sha1 {
+            if verify_file_sha1(dest, exp) {
+                return Ok(());
+            }
+            let _ = fs::remove_file(dest);
+        } else {
+            return Ok(());
+        }
     }
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
@@ -1213,7 +1474,22 @@ fn ensure_file(http: &reqwest::blocking::Client, url: &str, dest: &Path) -> Resu
         .map_err(|e| format!("Ошибка сети ({}): {}", url, e))?
         .bytes()
         .map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
-    fs::write(dest, &bytes).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())
+    if let Some(exp) = expected_sha1 {
+        use sha1::{Digest, Sha1};
+        let mut h = Sha1::new();
+        h.update(&bytes);
+        let actual: String = h.finalize().iter().map(|b| format!("{:02x}", b)).collect();
+        if !actual.eq_ignore_ascii_case(exp) {
+            return Err(format!("Хэш SHA-1 не совпал для {}", dest.display()));
+        }
+    }
+    let tmp = dest.with_extension("part.tmp");
+    fs::write(&tmp, &bytes).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+    fs::rename(&tmp, dest).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())
+}
+
+fn ensure_file(http: &reqwest::blocking::Client, url: &str, dest: &Path) -> Result<(), String> {
+    ensure_file_sha1(http, url, dest, None)
 }
 
 fn resolve_java_bin(custom: &str, mc_ver: &str) -> Result<String, String> {
@@ -1350,7 +1626,7 @@ fn download_assets_parallel(
             }
             let prefix = &hash[0..2];
             let dest = objects_dir.join(prefix).join(hash);
-            if !dest.exists() {
+            if !dest.is_file() || !verify_file_sha1(&dest, hash) {
                 let url = format!("{}://{}/{}/{}", "https", host, prefix, hash);
                 missing.push((url, dest));
             }
@@ -1386,7 +1662,8 @@ fn download_assets_parallel(
                     guard.pop()
                 };
                 let Some((url, dest)) = task else { break };
-                let _ = ensure_file(&http, &url, &dest);
+                let sha1_opt = dest.file_name().and_then(|s| s.to_str()).map(str::to_owned);
+                let _ = ensure_file_sha1(&http, &url, &dest, sha1_opt.as_deref());
                 let finished = cnt.fetch_add(1, Ordering::Relaxed) + 1;
                 if let Ok(mut p) = pr.lock() {
                     p.done = finished;
@@ -1416,7 +1693,14 @@ pub fn launch_game_async(
     logs: crate::logs::SharedLogs,
 ) {
     thread::spawn(move || {
-        let res = run_pipeline(&mc_ver, loader, fabric_ver.as_deref(), &account, ram_gb, &jvm_args, &proxy_url, &java_custom, &game_dir, &prog, &logs);
+        let mut acc = account;
+        let cid = crate::config::LauncherConfig::load().ms_client_id;
+        if let Ok(true) = acc.refresh_if_needed(&cid, &proxy_url) {
+            if let Ok(mut lg) = logs.lock() {
+                lg.push_line("Сессия Microsoft автоматически обновлена через refresh_token.".to_owned(), false);
+            }
+        }
+        let res = run_pipeline(&mc_ver, loader, fabric_ver.as_deref(), &acc, ram_gb, &jvm_args, &proxy_url, &java_custom, &game_dir, &prog, &logs);
         if let Ok(mut p) = prog.lock() {
             p.active = false;
             p.message = match res {
@@ -1502,8 +1786,24 @@ fn run_pipeline(
     let mut cp: Vec<PathBuf> = Vec::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut main_class = vanilla.main_class.clone();
+    let mut loader_jvm_args: Vec<String> = Vec::new();
+    let mut loader_game_args: Vec<String> = Vec::new();
 
-    if loader == ModLoader::Fabric {
+    if loader == ModLoader::NeoForge {
+        if let Ok(mut p) = prog.lock() {
+            p.message = format!("Установка и подготовка NeoForge для MC {}...", mc_ver);
+        }
+        let nf = crate::neoforge::ensure_neoforge_profile(mc_ver, &java_bin, proxy_url)?;
+        main_class = nf.main_class;
+        loader_jvm_args = nf.extra_jvm_args;
+        loader_game_args = nf.extra_game_args;
+        for jar in nf.lib_jars {
+            let key = jar.to_string_lossy().into_owned();
+            if seen.insert(key) {
+                cp.push(jar);
+            }
+        }
+    } else if loader == ModLoader::Fabric {
         let fver = fabric_ver.ok_or("Не выбрана версия Fabric Loader")?;
         let pid = format!("fabric-loader-{}-{}", fver, mc_ver);
         let fjson = root.join("versions").join(&pid).join(format!("{}.json", pid));
@@ -1552,6 +1852,9 @@ fn run_pipeline(
         .arg("-XX:G1ReservePercent=20")
         .arg("-XX:MaxGCPauseMillis=50")
         .arg("-XX:G1HeapRegionSize=32M");
+    for arg in &loader_jvm_args {
+        cmd.arg(arg);
+    }
     for extra in jvm_args.split_whitespace() {
         cmd.arg(extra);
     }
@@ -1568,6 +1871,7 @@ fn run_pipeline(
         .arg("--uuid").arg(&account.uuid)
         .arg("--accessToken").arg(&account.access_token)
         .arg("--userType").arg(if account.is_microsoft { "msa" } else { "legacy" })
+        .args(&loader_game_args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()

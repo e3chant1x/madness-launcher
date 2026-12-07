@@ -1,4 +1,4 @@
-=== PART3_UI_AND_APP.txt ===
+=== MADNESS LAUNCHER v1.0.0 — PART3_UI_AND_APP.txt ===
 
 
 // ==================== FILE: src/icons.rs (197 lines) ====================
@@ -723,7 +723,7 @@ impl MadnessLauncher {
  }
 }
 
-// ==================== FILE: src/ui.rs (806 lines) ====================
+// ==================== FILE: src/ui.rs (820 lines) ====================
 use crate::api::{self, download_client_by_id, install_fabric_profile, McVersionEntry, ModLoader};
 use crate::auth::{self, Account};
 use crate::instances::{self, slugify, Instance};
@@ -744,6 +744,8 @@ impl MadnessLauncher {
  if ui.button("+ Новая сборка").clicked() {
  self.tab = Tab::Instances;
  }
+ ui.colored_label(egui::Color32::from_rgb(130, 255, 180), egui::RichText::new(&self.cas_saved_label).small().strong())
+ .on_hover_text("Жёсткие ссылки Content-Addressable Storage: общие моды хранятся на диске в одном экземпляре.");
  });
  });
  ui.add_space(10.0);
@@ -816,13 +818,25 @@ impl MadnessLauncher {
  .corner_radius(egui::CornerRadius::same(10))
  .fill(egui::Color32::from_rgb(27, 217, 106));
 
- ui.vertical_centered(|ui| {
+ ui.horizontal(|ui| {
  if ui.add_enabled(!is_busy, play_btn).clicked() {
  let ram = inst.ram_gb.unwrap_or(self.ram_gb);
  {
  let mut p = self.progress.lock().unwrap_or_else(|e| e.into_inner());
  p.active = true; p.done = 0; p.total = 0;
  p.message = format!("Запуск сборки «{}»...", inst.name);
+ }
+ runner::launch_game_async(inst.mc_version.clone(), inst.mod_loader(), inst.fabric_version.clone(), self.account.clone(), ram, inst.jvm_args.clone(), self.proxy_url.clone(), self.java_path.clone(), inst.dir(), Arc::clone(&self.progress), Arc::clone(&self.logs));
+ }
+ let quick_btn = egui::Button::new(egui::RichText::new("⚡ Быстрый старт").size(15.0).strong())
+ .min_size(egui::vec2(165.0, 44.0))
+ .corner_radius(egui::CornerRadius::same(10));
+ if ui.add_enabled(!is_busy, quick_btn).on_hover_text("Мгновенный запуск последней активной сборки в 1 клик").clicked() {
+ let ram = inst.ram_gb.unwrap_or(self.ram_gb);
+ {
+ let mut p = self.progress.lock().unwrap_or_else(|e| e.into_inner());
+ p.active = true; p.done = 0; p.total = 0;
+ p.message = format!("⚡ Быстрый старт «{}»...", inst.name);
  }
  runner::launch_game_async(inst.mc_version.clone(), inst.mod_loader(), inst.fabric_version.clone(), self.account.clone(), ram, inst.jvm_args.clone(), self.proxy_url.clone(), self.java_path.clone(), inst.dir(), Arc::clone(&self.progress), Arc::clone(&self.logs));
  }
@@ -1530,7 +1544,7 @@ impl MadnessLauncher {
  }
 }
 
-// ==================== FILE: src/main.rs (507 lines) ====================
+// ==================== FILE: src/main.rs (539 lines) ====================
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod cas;
@@ -1547,6 +1561,7 @@ mod mod_versions;
 mod instances;
 mod mrpack;
 mod mrpack_export;
+mod neoforge;
 mod auth;
 mod icons;
 mod java_installer;
@@ -1578,6 +1593,14 @@ pub enum Tab {
  Settings,
 }
 
+#[derive(Default)]
+pub struct AsyncBootState {
+    pub versions: Option<Vec<McVersionEntry>>,
+    pub fabric: Option<Vec<FabricLoaderEntry>>,
+    pub instances: Option<Vec<Instance>>,
+    pub status: Option<String>,
+}
+
 pub struct MadnessLauncher {
  pub tab: Tab,
  pub menu_open: bool,
@@ -1598,6 +1621,8 @@ pub struct MadnessLauncher {
  pub inst_conflicts_key: String,
  pub mod_updater: Arc<Mutex<mod_updater::ModUpdaterState>>,
  pub java_installer: Arc<Mutex<java_installer::JavaInstallState>>,
+ pub boot_state: Arc<Mutex<AsyncBootState>>,
+ pub cas_saved_label: String,
  pub java_path: String,
  pub api_host: String,
  pub ms_client_id: String,
@@ -1655,7 +1680,7 @@ impl Default for MadnessLauncher {
  fn default() -> Self {
  let cfg = config::LauncherConfig::load();
 
- let mut app = Self {
+ let app = Self {
  allow_unofficial_ports: cfg.allow_unofficial_ports,
  port_query: String::new(),
  inst_icon_input: String::new(),
@@ -1702,18 +1727,39 @@ impl Default for MadnessLauncher {
  selected_catalog_ver: HashMap::new(),
  progress: Arc::new(Mutex::new(LaunchProgress::default())),
  logs: Arc::new(Mutex::new(logs::LogStore::default())),
- instances: instances::list_instances(),
+ instances: Vec::new(),
  selected_instance: 0,
  editing_instance: None,
  mod_versions_cache: HashMap::new(),
  new_inst_name: "My Fabric Pack".to_owned(),
  icons: IconCache::default(),
+ boot_state: Arc::new(Mutex::new(AsyncBootState::default())),
+ cas_saved_label: {
+     let (cnt, b) = cas::cas_dedup_stats();
+     format!("CAS: сэкономлено {} ({} дубл.)", cas::format_bytes_human(b), cnt)
+ },
  };
- if let Ok(v) = api::fetch_versions(&app.proxy_url) {
- app.status = format!("Загружено версий Minecraft: {}", v.len());
- app.mc_versions = v;
- }
- app.refresh_fabric();
+ let boot_ref = Arc::clone(&app.boot_state);
+ let proxy_bg = app.proxy_url.clone();
+ std::thread::spawn(move || {
+     let insts = instances::list_instances();
+     if let Ok(mut st) = boot_ref.lock() {
+         st.instances = Some(insts);
+     }
+     let vers = api::fetch_versions(&proxy_bg).unwrap_or_else(|_| vec![
+         McVersionEntry { id: "1.21.4".to_owned(), ver_type: "release".to_owned(), url: String::new() },
+         McVersionEntry { id: "1.21.1".to_owned(), ver_type: "release".to_owned(), url: String::new() },
+         McVersionEntry { id: "1.20.4".to_owned(), ver_type: "release".to_owned(), url: String::new() },
+         McVersionEntry { id: "1.20.1".to_owned(), ver_type: "release".to_owned(), url: String::new() },
+     ]);
+     let first_rel = vers.iter().find(|v| v.ver_type == "release").map(|v| v.id.clone()).unwrap_or_else(|| "1.21.4".to_owned());
+     let fab = api::fetch_fabric_loaders(&first_rel, &proxy_bg).unwrap_or_default();
+     if let Ok(mut st) = boot_ref.lock() {
+         st.status = Some(format!("Готово • версий MC: {}", vers.len()));
+         st.versions = Some(vers);
+         st.fabric = Some(fab);
+     }
+ });
  app
  }
 }
