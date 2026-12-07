@@ -459,8 +459,10 @@ impl MadnessLauncher {
  ui.add_space(6.0);
 
  egui::ScrollArea::vertical().show(ui, |ui| {
+ // Ряд 1: 2 блока (Лицензия Microsoft | Оффлайн-режим)
  ui.columns(2, |cols| {
  egui::Frame::group(cols[0].style()).corner_radius(egui::CornerRadius::same(10)).show(&mut cols[0], |ui| {
+ ui.set_min_height(130.0);
  ui.heading("Лицензия Microsoft");
  ui.add_space(4.0);
  if self.account.is_microsoft {
@@ -486,13 +488,14 @@ impl MadnessLauncher {
  });
 
  egui::Frame::group(cols[1].style()).corner_radius(egui::CornerRadius::same(10)).show(&mut cols[1], |ui| {
+ ui.set_min_height(130.0);
  ui.heading("Оффлайн-режим");
  ui.add_space(4.0);
  ui.horizontal(|ui| {
  ui.label("Никнейм:");
  ui.add(egui::TextEdit::singleline(&mut self.offline_input).desired_width(150.0));
  });
- ui.add_space(4.0);
+ ui.add_space(6.0);
  if ui.button("Включить оффлайн-профиль").clicked() {
  self.account = Account::offline(&self.offline_input);
  self.account.save();
@@ -502,42 +505,41 @@ impl MadnessLauncher {
  });
 
  ui.add_space(8.0);
- egui::Frame::group(ui.style()).corner_radius(egui::CornerRadius::same(10)).show(ui, |ui| {
- ui.strong("Производительность и графика");
+
+ // Ряд 2: 2 блока (Производительность и графика | Система, сеть и кэш)
+ ui.columns(2, |cols| {
+ egui::Frame::group(cols[0].style()).corner_radius(egui::CornerRadius::same(10)).show(&mut cols[0], |ui| {
+ ui.set_min_height(165.0);
+ ui.heading("Производительность");
  ui.add_space(6.0);
- ui.add(egui::Slider::new(&mut self.ram_gb, 2..=16).text("ОЗУ по умолчанию (ГБ)"));
+ ui.add(egui::Slider::new(&mut self.ram_gb, 2..=16).text("ОЗУ (ГБ)"));
  ui.add_space(6.0);
- crate::ios_toggle(ui, &mut self.nvidia_offload, "Дискретная NVIDIA (PRIME Offload + X11 GLX)")
- .on_hover_text("Включает рендер на дискретной видеокарте NVIDIA через PRIME Offload и XWayland/X11. Выключите на AMD/Intel.");
+ crate::ios_toggle(ui, &mut self.nvidia_offload, "Дискретная NVIDIA (PRIME)")
+ .on_hover_text("Включает рендер на дискретной видеокарте NVIDIA через PRIME Offload и X11. Выключите на AMD/Intel.");
  ui.add_space(6.0);
- crate::ios_toggle(ui, &mut self.allow_unofficial_ports, "Показывать вкладку неофициальных портов (на свой страх и риск)")
- .on_hover_text("Открывает раздел поиска по сторонним каталогам (ru-minecraft, minecraft-inside, metamods) через браузер.");
+ crate::ios_toggle(ui, &mut self.allow_unofficial_ports, "Неофициальные порты")
+ .on_hover_text("Показывать вкладку поиска по сторонним каталогам (на свой страх и риск).");
  });
 
- ui.add_space(8.0);
- egui::Frame::group(ui.style()).corner_radius(egui::CornerRadius::same(10)).show(ui, |ui| {
- ui.strong("Java и сеть");
+ egui::Frame::group(cols[1].style()).corner_radius(egui::CornerRadius::same(10)).show(&mut cols[1], |ui| {
+ ui.set_min_height(165.0);
+ ui.heading("Сеть, Java и кэш");
  ui.add_space(6.0);
  ui.horizontal(|ui| {
- ui.label("Путь к Java:");
- ui.add(egui::TextEdit::singleline(&mut self.java_path).hint_text("авто (Java 21 / Java 27)").desired_width(300.0));
+ ui.label("Java:");
+ ui.add(egui::TextEdit::singleline(&mut self.java_path).hint_text("авто (21 / 27)").desired_width(180.0));
  });
  ui.add_space(4.0);
  ui.horizontal(|ui| {
  ui.label("Прокси:");
- ui.add(egui::TextEdit::singleline(&mut self.proxy_url).hint_text("socks5h://127.0.0.1:10808").desired_width(300.0));
+ ui.add(egui::TextEdit::singleline(&mut self.proxy_url).hint_text("socks5h://127.0.0.1:10808").desired_width(180.0));
  });
- });
-
  ui.add_space(8.0);
- egui::Frame::group(ui.style()).corner_radius(egui::CornerRadius::same(10)).show(ui, |ui| {
- ui.strong("Данные и кэш");
- ui.add_space(6.0);
  ui.horizontal(|ui| {
- if ui.button("Открыть папку лаунчера").clicked() {
+ if ui.button("Папка данных").clicked() {
  let _ = open::that(crate::api::base_dir());
  }
- if ui.button("Очистить кэш иконок и манифестов").clicked() {
+ if ui.button("Очистить кэш").clicked() {
  let cdir = crate::api::base_dir().join("cache");
  let _ = std::fs::remove_dir_all(&cdir);
  let _ = std::fs::create_dir_all(&cdir);
@@ -545,11 +547,13 @@ impl MadnessLauncher {
  }
  });
  });
+ });
 
- ui.add_space(10.0);
+ ui.add_space(12.0);
+ ui.vertical_centered(|ui| {
  if ui.add(
  egui::Button::new(egui::RichText::new("Сохранить настройки").size(15.0).strong().color(egui::Color32::from_rgb(12, 16, 20)))
- .min_size(egui::vec2(210.0, 36.0))
+ .min_size(egui::vec2(220.0, 38.0))
  .corner_radius(egui::CornerRadius::same(9))
  .fill(egui::Color32::from_rgb(27, 217, 106)),
  ).clicked() {
@@ -569,6 +573,7 @@ impl MadnessLauncher {
  Err(e) => format!("Ошибка: {}", e),
  };
  }
+ });
  });
  }
 

@@ -100,7 +100,8 @@ impl MadnessLauncher {
  std::collections::HashSet::new()
  };
 
- egui::ScrollArea::vertical().show(ui, |ui| {
+ let list_h = (ui.available_height() - 42.0).max(160.0);
+ egui::ScrollArea::vertical().max_height(list_h).show(ui, |ui| {
  for item in &items {
  let dom_col = item.icon_url.as_deref().and_then(|u| self.icons.dominant_color(u));
  let mut card_frame = egui::Frame::group(ui.style()).corner_radius(egui::CornerRadius::same(10));
