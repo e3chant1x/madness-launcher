@@ -69,5 +69,7 @@ pub fn list_instances() -> Vec<Instance> {
 }
 
 pub fn delete_instance(inst: &Instance) -> Result<(), String> {
-    fs::remove_dir_all(inst.dir()).map_err(|e| e.to_string())
+    let res = fs::remove_dir_all(inst.dir()).map_err(|e| e.to_string());
+    let _ = crate::cas::gc_unreferenced_blobs();
+    res
 }

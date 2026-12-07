@@ -94,41 +94,15 @@ pub fn switch_mod_version(
         .or(target_ver.files.first())
         .ok_or("В выбранной версии нет .jar файла")?;
 
-    let http = client(proxy_url)?;
-    let bytes = http
-        .get(&file.url)
-        .send()
-        .map_err(|e| format!("Сеть упала при скачивании: {}", e))?
-        .bytes()
-        .map_err(|e| format!("Ошибка чтения потока файла: {}", e))?;
-
-    if let Some(expected_sha512) = file.hashes.get("sha512") {
-        let mut hasher = Sha512::new();
-        hasher.update(&bytes);
-        let actual_sha512 = hasher.finalize().iter().map(|b| format!("{:02x}", b)).collect::<String>();
-        if &actual_sha512 != expected_sha512 {
-            return Err(format!("Хэш SHA-512 не совпал! Ожидался {}, получен {}", expected_sha512, actual_sha512));
-        }
-    } else if let Some(expected_sha1) = file.hashes.get("sha1") {
-        let mut hasher = Sha1::new();
-        hasher.update(&bytes);
-        let actual_sha1 = hasher.finalize().iter().map(|b| format!("{:02x}", b)).collect::<String>();
-        if &actual_sha1 != expected_sha1 {
-            return Err(format!("Хэш SHA-1 не совпал! Ожидался {}, получен {}", expected_sha1, actual_sha1));
-        }
-    }
-
     let mods_dir = inst.dir().join("mods");
-    fs::create_dir_all(&mods_dir).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
-    let tmp_path = mods_dir.join(format!("{}.tmp", file.filename));
-    let final_path = mods_dir.join(&file.filename);
-
-    fs::write(&tmp_path, &bytes).map_err(|e| format!("Ошибка записи временного файла: {}", e))?;
-    fs::rename(&tmp_path, &final_path).map_err(|e| format!("Ошибка атомарной замены файла: {}", e))?;
+    let exp512 = file.hashes.get("sha512").map(String::as_str);
+    let exp1 = file.hashes.get("sha1").map(String::as_str);
+    let (_, linked) = crate::cas::install_mod_via_cas(&file.url, &file.filename, exp512, exp1, proxy_url, &mods_dir)?;
 
     if old_filename != file.filename {
         let _ = fs::remove_file(mods_dir.join(old_filename));
         let _ = fs::remove_file(mods_dir.join(format!("{}.disabled", old_filename)));
+        let _ = crate::cas::gc_unreferenced_blobs();
     }
 
     let mut manifest = load_manifest(&inst.dir());
@@ -145,7 +119,7 @@ pub fn switch_mod_version(
     );
     save_manifest(&inst.dir(), &manifest)?;
 
-    Ok(format!("✅ Мод «{}» обновлён до версии {} (SHA-512 проверен)", title, target_ver.version_number))
+    Ok(format!("Мод «{}» обновлён до {} ({})", title, target_ver.version_number, if linked { "CAS hard-link" } else { "CAS copy" }))
 }
 
 pub fn install_specific_version(
@@ -163,35 +137,9 @@ pub fn install_specific_version(
         .or(target_ver.files.first())
         .ok_or("В выбранной версии нет файла")?;
 
-    let http = client(proxy_url)?;
-    let bytes = http
-        .get(&file.url)
-        .send()
-        .map_err(|e| format!("Ошибка сети при скачивании: {}", e))?
-        .bytes()
-        .map_err(|e| format!("Ошибка чтения файла: {}", e))?;
-
-    if let Some(expected_sha512) = file.hashes.get("sha512") {
-        let mut hasher = Sha512::new();
-        hasher.update(&bytes);
-        let actual = hasher.finalize().iter().map(|b| format!("{:02x}", b)).collect::<String>();
-        if &actual != expected_sha512 {
-            return Err("Хэш SHA-512 не совпал!".to_owned());
-        }
-    } else if let Some(expected_sha1) = file.hashes.get("sha1") {
-        let mut hasher = Sha1::new();
-        hasher.update(&bytes);
-        let actual = hasher.finalize().iter().map(|b| format!("{:02x}", b)).collect::<String>();
-        if &actual != expected_sha1 {
-            return Err("Хэш SHA-1 не совпал!".to_owned());
-        }
-    }
-
-    fs::create_dir_all(target_dir).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
-    let tmp_path = target_dir.join(format!("{}.tmp", file.filename));
-    let final_path = target_dir.join(&file.filename);
-    fs::write(&tmp_path, &bytes).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
-    fs::rename(&tmp_path, &final_path).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+    let exp512 = file.hashes.get("sha512").map(String::as_str);
+    let exp1 = file.hashes.get("sha1").map(String::as_str);
+    let (_, linked) = crate::cas::install_mod_via_cas(&file.url, &file.filename, exp512, exp1, proxy_url, target_dir)?;
 
     if record_to_manifest {
         if let Some(inst_dir) = target_dir.parent() {
@@ -208,5 +156,5 @@ pub fn install_specific_version(
         }
     }
 
-    Ok(format!("✅ «{}» ({}) установлен (SHA-512 проверен)!", title, target_ver.version_number))
+    Ok(format!("«{}» ({}) установлен ({})!", title, target_ver.version_number, if linked { "CAS hard-link" } else { "CAS copy" }))
 }

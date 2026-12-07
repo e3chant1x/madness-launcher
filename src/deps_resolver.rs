@@ -102,22 +102,8 @@ pub fn resolve_and_install_required_deps(
         let Some(target) = versions.first() else { continue; };
         let Some(file) = target.files.iter().find(|f| f.primary).or(target.files.first()) else { continue; };
 
-        let Ok(dl_resp) = http.get(&file.url).send() else { continue; };
-        let Ok(bytes) = dl_resp.bytes() else { continue; };
-
-        if let Some(expected_sha512) = file.hashes.as_ref().and_then(|h| h.sha512.as_deref()) {
-            let mut hasher = Sha512::new();
-            hasher.update(&bytes);
-            let actual: String = hasher.finalize().iter().map(|b| format!("{:02x}", b)).collect();
-            if !actual.eq_ignore_ascii_case(expected_sha512) {
-                continue;
-            }
-        }
-
-        let _ = fs::create_dir_all(mods_dir);
-        let final_path = mods_dir.join(&file.filename);
-        let tmp_path = mods_dir.join(format!("{}.tmp", file.filename));
-        if fs::write(&tmp_path, &bytes).is_ok() && fs::rename(&tmp_path, &final_path).is_ok() {
+        let exp512 = file.hashes.as_ref().and_then(|h| h.sha512.as_deref());
+        if crate::cas::install_mod_via_cas(&file.url, &file.filename, exp512, None, proxy_url, mods_dir).is_ok() {
             let title = http
                 .get(format!("{}/v2/project/{}", base, dep_pid))
                 .send()

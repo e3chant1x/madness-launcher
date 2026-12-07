@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod cas;
 mod crash_analyzer;
 mod deps_resolver;
 mod errors;

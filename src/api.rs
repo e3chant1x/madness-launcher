@@ -57,6 +57,8 @@ struct ModVersionFile {
     url: String,
     filename: String,
     primary: bool,
+    #[serde(default)]
+    hashes: std::collections::HashMap<String, String>,
 }
 
 #[derive(Deserialize)]
@@ -275,9 +277,9 @@ pub fn install_mod(
     let file = target.files.iter().find(|f| f.primary).or(target.files.first()).ok_or("Нет файла")?;
 
     let mods_dir = target_mods_dir;
-    fs::create_dir_all(&mods_dir).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
-    let bytes = c.get(&file.url).send().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?.bytes().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
-    fs::write(mods_dir.join(&file.filename), &bytes).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+    let exp512 = file.hashes.get("sha512").map(String::as_str);
+    let exp1 = file.hashes.get("sha1").map(String::as_str);
+    let (_, linked) = crate::cas::install_mod_via_cas(&file.url, &file.filename, exp512, exp1, proxy_url, &mods_dir)?;
     if let Some(inst_dir) = mods_dir.parent() {
         crate::mod_versions::record_installed_mod(
             inst_dir,
@@ -304,7 +306,7 @@ pub fn install_mod(
         Vec::new()
     };
     if extra_deps.is_empty() {
-        Ok(format!("«{}» ({}) установлен!", project.title, target.version_number))
+        Ok(format!("«{}» ({}) установлен ({})!", project.title, target.version_number, if linked { "CAS hard-link" } else { "CAS copy" }))
     } else {
         Ok(format!("«{}» ({}) + зависимости: {}", project.title, target.version_number, extra_deps.join(", ")))
     }
