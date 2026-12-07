@@ -259,10 +259,15 @@ impl MadnessLauncher {
 
  let mut use_custom_ram = inst.ram_gb.is_some();
  if crate::ios_toggle(ui, &mut use_custom_ram, "Индивидуальная память ОЗУ для этой сборки").changed() {
- inst.ram_gb = if use_custom_ram { Some(self.ram_gb) } else { None };
+     inst.ram_gb = if use_custom_ram { Some(self.ram_gb) } else { None };
+     self.instances[idx] = inst.clone();
+     let _ = inst.save();
  }
  if let Some(ref mut r) = inst.ram_gb {
- ui.add(egui::Slider::new(r, 2..=12).text("ОЗУ сборки (ГБ)"));
+     if ui.add(egui::Slider::new(r, 2..=12).text("ОЗУ сборки (ГБ)")).changed() {
+         self.instances[idx].ram_gb = Some(*r);
+         let _ = self.instances[idx].save();
+     }
  }
 
  ui.add_space(6.0);
