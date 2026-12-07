@@ -358,16 +358,19 @@ fn run_pipeline(
     let natives_dir = root.join("natives").join(mc_ver);
     fs::create_dir_all(&natives_dir).map_err(|e| e.to_string())?;
 
+    let use_nv = crate::config::LauncherConfig::load().nvidia_offload;
     let mut cmd = Command::new(&java_bin);
     cmd.current_dir(game_dir)
-        .env("WAYLAND_DISPLAY", "")
-        .env("GDK_BACKEND", "x11")
-        .env("__NV_PRIME_RENDER_OFFLOAD", "1")
-        .env("__GLX_VENDOR_LIBRARY_NAME", "nvidia")
-        .env("__VK_LAYER_NV_optimus", "NVIDIA_only")
-        .arg(format!("-Xmx{}G", ram_gb))
-        .arg("-Dorg.lwjgl.opengl.libname=libGLX_nvidia.so.0")
-        .arg("-XX:+UseG1GC")
+        .arg(format!("-Xmx{}G", ram_gb));
+    if use_nv {
+        cmd.env("WAYLAND_DISPLAY", "")
+            .env("GDK_BACKEND", "x11")
+            .env("__NV_PRIME_RENDER_OFFLOAD", "1")
+            .env("__GLX_VENDOR_LIBRARY_NAME", "nvidia")
+            .env("__VK_LAYER_NV_optimus", "NVIDIA_only")
+            .arg("-Dorg.lwjgl.opengl.libname=libGLX_nvidia.so.0");
+    }
+    cmd.arg("-XX:+UseG1GC")
         .arg("-XX:+UnlockExperimentalVMOptions")
         .arg("-XX:G1NewSizePercent=20")
         .arg("-XX:G1ReservePercent=20")

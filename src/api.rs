@@ -77,6 +77,7 @@ struct McManifest {
 #[derive(Deserialize)]
 struct McDownloadItem {
     url: String,
+    sha1: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -178,6 +179,15 @@ pub fn download_client(ver: &McVersionEntry, proxy_url: &str) -> Result<String, 
     let bytes = c.get(&detail.downloads.client.url).send().map_err(|e| e.to_string())?.bytes().map_err(|e| e.to_string())?;
 
     let jar_path = ver_dir.join(format!("{}.jar", ver.id));
+    if let Some(ref exp) = detail.downloads.client.sha1 {
+        use sha1::{Digest, Sha1};
+        let mut h = Sha1::new();
+        h.update(&bytes);
+        let act: String = h.finalize().iter().map(|b| format!("{:02x}", b)).collect();
+        if &act != exp {
+            return Err(format!("Хэш client.jar не совпал (ожидался {}, получен {})", exp, act));
+        }
+    }
     fs::write(&jar_path, &bytes).map_err(|e| e.to_string())?;
     Ok(format!("Клиент {} скачан ({:.2} МБ)", ver.id, bytes.len() as f64 / 1_048_576.0))
 }

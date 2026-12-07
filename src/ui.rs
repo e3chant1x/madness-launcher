@@ -97,7 +97,7 @@ impl MadnessLauncher {
         if prev != self.selected_idx { self.refresh_fabric(); }
         ui.horizontal(|ui| {
             ui.label("Загрузчик:");
-            for ld in [ModLoader::Vanilla, ModLoader::Fabric, ModLoader::Forge, ModLoader::NeoForge] {
+            for ld in [ModLoader::Vanilla, ModLoader::Fabric] {
                 if ui.selectable_value(&mut self.loader, ld, ld.label()).clicked() { self.refresh_fabric(); }
             }
             if self.loader == ModLoader::Fabric {
@@ -184,7 +184,7 @@ impl MadnessLauncher {
 
             ui.horizontal(|ui| {
                 ui.label("Загрузчик:");
-                for ld in [ModLoader::Vanilla, ModLoader::Fabric, ModLoader::Forge, ModLoader::NeoForge] {
+                for ld in [ModLoader::Vanilla, ModLoader::Fabric] {
                     if ui.selectable_value(&mut self.loader, ld, ld.label()).clicked() {
                         self.refresh_fabric();
                     }
@@ -280,12 +280,16 @@ impl MadnessLauncher {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.small_button("🗑").on_hover_text("Удалить файл").clicked() {
                             let _ = std::fs::remove_file(&path);
+                            let mut mf = crate::mod_versions::load_manifest(&inst.dir());
+                            if mf.remove(&clean_name).is_some() {
+                                let _ = crate::mod_versions::save_manifest(&inst.dir(), &mf);
+                            }
                         }
                         if ui.small_button(if enabled { "Выкл" } else { "Вкл" }).clicked() {
                             let np = if enabled {
                                 path.with_extension("jar.disabled")
                             } else {
-                                std::path::PathBuf::from(&clean_name)
+                                path.with_file_name(&clean_name)
                             };
                             let _ = std::fs::rename(&path, np);
                         }
@@ -364,6 +368,7 @@ impl MadnessLauncher {
         });
         ui.add_space(10.0);
         ui.add(egui::Slider::new(&mut self.ram_gb, 2..=12).text("ОЗУ по умолчанию (ГБ)"));
+        crate::ios_toggle(ui, &mut self.nvidia_offload, "Дискретная NVIDIA (PRIME Offload + X11 GLX)");
         ui.horizontal(|ui| { ui.label("Java:"); ui.add(egui::TextEdit::singleline(&mut self.java_path).hint_text("авто").desired_width(240.0)); });
         ui.horizontal(|ui| { ui.label("Прокси:"); ui.add(egui::TextEdit::singleline(&mut self.proxy_url).hint_text("socks5://127.0.0.1:10808").desired_width(220.0)); });
 
@@ -371,6 +376,7 @@ impl MadnessLauncher {
         if ui.add(egui::Button::new(egui::RichText::new("💾 Сохранить настройки").strong()).fill(egui::Color32::from_rgb(27, 217, 106))).clicked() {
             let cfg = crate::config::LauncherConfig {
                 ram_gb: self.ram_gb,
+                nvidia_offload: self.nvidia_offload,
                 java_path: self.java_path.clone(),
                 jvm_dir: self.jvm_dir.clone(),
                 proxy_url: self.proxy_url.clone(),

@@ -11,3 +11,7 @@ mods_manifest.json
 /instances/
 /logs/
 *.log
+/config/
+/local/
+/logs/
+hs_err_pid*.log

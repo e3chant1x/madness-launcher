@@ -15,9 +15,32 @@ struct PackEnv {
     client: Option<String>,
 }
 
+use std::path::{Component, Path, PathBuf};
+
+fn safe_join_inside(root: &Path, rel: &str) -> Result<PathBuf, String> {
+    let rel_path = Path::new(rel);
+    let mut clean = PathBuf::new();
+    for comp in rel_path.components() {
+        match comp {
+            Component::Normal(p) => clean.push(p),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(format!("Небезопасный путь в архиве .mrpack (Path Traversal): {}", rel));
+            }
+        }
+    }
+    let joined = root.join(&clean);
+    if !joined.starts_with(root) {
+        return Err(format!("Путь выходит за пределы инстанса: {}", rel));
+    }
+    Ok(joined)
+}
+
 #[derive(Deserialize)]
 struct PackFile {
     path: String,
+    #[serde(default)]
+    hashes: HashMap<String, String>,
     downloads: Vec<String>,
     env: Option<PackEnv>,
 }
@@ -140,7 +163,7 @@ fn run_install(
         let name = entry.name().map_err(|e| e.to_string())?.into_owned();
         if let Some(rel) = name.strip_prefix("overrides/") {
             if !rel.is_empty() && !name.ends_with('/') {
-                let dest = inst_dir.join(rel);
+                let dest = safe_join_inside(&inst_dir, rel)?;
                 if let Some(parent) = dest.parent() {
                     let _ = fs::create_dir_all(parent);
                 }
@@ -152,11 +175,14 @@ fn run_install(
         }
     }
 
-    let tasks: Vec<(String, String)> = index
+    let tasks: Vec<(String, String, Option<String>)> = index
         .files
         .into_iter()
         .filter(|f| f.env.as_ref().and_then(|e| e.client.as_deref()) != Some("unsupported"))
-        .filter_map(|f| f.downloads.into_iter().next().map(|u| (u, f.path)))
+        .filter_map(|f| {
+            let sha = f.hashes.get("sha1").cloned();
+            f.downloads.into_iter().next().map(|u| (u, f.path, sha))
+        })
         .collect();
 
     let total = tasks.len();
@@ -182,15 +208,29 @@ fn run_install(
             let Ok(hc) = client(&px) else { return };
             loop {
                 let next = q.lock().unwrap_or_else(|e| e.into_inner()).pop();
-                let Some((dl_url, rel_path)) = next else { break };
-                let dest = rt.join(&rel_path);
-                if !dest.exists() {
-                    if let Some(parent) = dest.parent() {
-                        let _ = fs::create_dir_all(parent);
-                    }
-                    if let Ok(resp) = hc.get(&dl_url).send() {
-                        if let Ok(b) = resp.bytes() {
-                            let _ = fs::write(&dest, &b);
+                let Some((dl_url, rel_path, expected_sha1)) = next else { break };
+                if let Ok(dest) = safe_join_inside(&rt, &rel_path) {
+                    if !dest.exists() {
+                        if let Some(parent) = dest.parent() {
+                            let _ = fs::create_dir_all(parent);
+                        }
+                        if let Ok(resp) = hc.get(&dl_url).send() {
+                            if let Ok(b) = resp.bytes() {
+                                let hash_ok = if let Some(ref exp) = expected_sha1 {
+                                    use sha1::{Digest, Sha1};
+                                    let mut h = Sha1::new();
+                                    h.update(&b);
+                                    let act: String = h.finalize().iter().map(|byte| format!("{:02x}", byte)).collect();
+                                    &act == exp
+                                } else {
+                                    true
+                                };
+                                if hash_ok {
+                                    let _ = fs::write(&dest, &b);
+                                } else {
+                                    eprintln!("[MRPACK SHA1 MISMATCH]: {}", dest.display());
+                                }
+                            }
                         }
                     }
                 }

@@ -1,10 +1,27 @@
 use crate::api::{self, ModLoader};
+use crate::catalog_async;
 use crate::{mrpack, MadnessLauncher};
 use eframe::egui;
 use std::sync::Arc;
 
 impl MadnessLauncher {
     pub fn render_catalog(&mut self, ui: &mut egui::Ui, ptype: &str) {
+        let is_cat_busy = {
+            let mut st = self.catalog_task.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(msg) = st.status_msg.take() { self.status = msg; }
+            if let Some((pt, list)) = st.search_out.take() {
+                match pt.as_str() {
+                    "mod" => self.mod_results = list,
+                    "resourcepack" => self.rp_results = list,
+                    "shader" => self.shader_results = list,
+                    _ => self.pack_results = list,
+                }
+            }
+            if let Some((ck, vlist)) = st.versions_out.take() {
+                self.mod_versions_cache.insert(ck, vlist);
+            }
+            st.busy
+        };
         let active_inst = self.active_instance();
         let sub_folder = match ptype {
             "resourcepack" => "resourcepacks",
@@ -37,27 +54,17 @@ impl MadnessLauncher {
                 _ => &mut self.pack_query,
             };
             let inp = ui.add(egui::TextEdit::singleline(query).desired_width(320.0));
-            if ui.button("🔍 Найти").clicked() || (inp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
+            if ui.add_enabled(!is_cat_busy, egui::Button::new("🔍 Найти")).clicked() || (!is_cat_busy && inp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
                 let q = match ptype {
                     "mod" => self.search_query.clone(),
                     "resourcepack" => self.rp_query.clone(),
                     "shader" => self.shader_query.clone(),
                     _ => self.pack_query.clone(),
                 };
-                let res = api::search_projects(&self.api_host, &q, ptype, gv_opt, ld_opt, &self.proxy_url);
-                match res {
-                    Ok(list) => {
-                        self.status = format!("Найдено: {}", list.len());
-                        match ptype {
-                            "mod" => self.mod_results = list,
-                            "resourcepack" => self.rp_results = list,
-                            "shader" => self.shader_results = list,
-                            _ => self.pack_results = list,
-                        }
-                    }
-                    Err(e) => self.status = format!("❌ {}", e),
-                }
+                self.status = "🔍 Поиск на Modrinth...".to_owned();
+                catalog_async::spawn_search(Arc::clone(&self.catalog_task), self.api_host.clone(), q, ptype.to_owned(), gv_opt.map(str::to_owned), ld_opt, self.proxy_url.clone());
             }
+            if is_cat_busy { ui.spinner(); }
         });
         ui.separator();
 
@@ -106,16 +113,8 @@ impl MadnessLauncher {
                                     }
                                     mrpack::install_modpack_async(self.api_host.clone(), item.clone(), gv_opt.map(|s| s.to_owned()), ld_opt, chosen_ver.map(|v| v.id), self.proxy_url.clone(), Arc::clone(&self.progress));
                                 }
-                            } else if ui.button("➕ Скачать").clicked() {
-                                self.status = if let Some(ref rv) = chosen_ver {
-                                    match crate::mod_versions::install_specific_version(&target_dir, &item.project_id, &item.title, rv, &self.proxy_url, ptype == "mod") {
-                                        Ok(msg) => msg, Err(e) => format!("❌ {}", e),
-                                    }
-                                } else {
-                                    match api::install_mod(&self.api_host, item, gv_opt, ld_opt, &self.proxy_url, target_dir.clone()) {
-                                        Ok(msg) => msg, Err(e) => format!("Ошибка: {}", e),
-                                    }
-                                };
+                            } else if ui.add_enabled(!is_cat_busy, egui::Button::new("➕ Скачать")).clicked() {
+                                catalog_async::spawn_download(Arc::clone(&self.catalog_task), self.api_host.clone(), item.clone(), chosen_ver, gv_opt.map(str::to_owned), ld_opt, self.proxy_url.clone(), target_dir.clone(), ptype == "mod");
                             }
 
                             {
@@ -128,21 +127,8 @@ impl MadnessLauncher {
                                             }
                                         }
                                     });
-                                } else if ui.small_button("📋 Версии").on_hover_text("Выбрать конкретную версию").clicked() {
-                                    let gv_str = gv_opt.unwrap_or("");
-                                    let base = format!("{}://{}", "https", self.api_host.trim().trim_start_matches("https://").trim_end_matches('/'));
-                                    let mut params = Vec::new();
-                                    if !gv_str.is_empty() { params.push(format!("game_versions=[\"{}\"]", gv_str)); }
-                                    if let Some(slug) = ld_opt.slug() { params.push(format!("loaders=[\"{}\"]", slug)); }
-                                    let url = if params.is_empty() { format!("{}/v2/project/{}/version", base, item.project_id) } else { format!("{}/v2/project/{}/version?{}", base, item.project_id, params.join("&")) };
-                                    if let Ok(http) = api::client(&self.proxy_url) {
-                                        if let Ok(resp) = http.get(&url).send() {
-                                            if let Ok(list) = resp.json::<Vec<crate::mod_versions::RemoteModVersion>>() {
-                                                self.status = format!("Загружено версий для «{}»: {}", item.title, list.len());
-                                                self.mod_versions_cache.insert(cache_key, list);
-                                            }
-                                        }
-                                    }
+                                } else if ui.add_enabled(!is_cat_busy, egui::Button::new("📋 Версии").small()).clicked() {
+                                    catalog_async::spawn_fetch_versions(Arc::clone(&self.catalog_task), self.api_host.clone(), cache_key, item.project_id.clone(), item.title.clone(), gv_opt.map(str::to_owned), ld_opt, self.proxy_url.clone());
                                 }
                             }
                         });

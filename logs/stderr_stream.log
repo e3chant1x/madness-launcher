@@ -1,5 +1,0 @@
------------------------------------------------------------------------------------
-DateTime: 06.12.2026 15:27:15:804 +06:00; PID: 209307
-This file contains the stderr stream of the Minecraft process logged to a file.
-It does not include stdout or log (log4j) messages to avoid performance impact.
------------------------------------------------------------------------------------

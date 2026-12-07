@@ -1,3 +1,4 @@
+mod catalog_async;
 mod ui_catalog;
 mod config;
 mod mod_versions;
@@ -37,6 +38,7 @@ pub struct MadnessLauncher {
     pub offline_input: String,
     pub auth_flow: Arc<Mutex<AuthFlowState>>,
     pub ram_gb: u32,
+    pub nvidia_offload: bool,
     pub java_path: String,
     pub api_host: String,
     pub ms_client_id: String,
@@ -64,6 +66,7 @@ pub struct MadnessLauncher {
     pub selected_instance: usize,
     pub editing_instance: Option<usize>,
     pub mod_versions_cache: HashMap<String, Vec<RemoteModVersion>>,
+    pub catalog_task: Arc<Mutex<catalog_async::CatalogTaskState>>,
     pub new_inst_name: String,
     pub icons: IconCache,
 }
@@ -91,12 +94,14 @@ impl Default for MadnessLauncher {
         let cfg = config::LauncherConfig::load();
 
         let mut app = Self {
+            catalog_task: Arc::new(Mutex::new(catalog_async::CatalogTaskState::default())),
             tab: Tab::Play,
             menu_open: true,
             account: Account::load_or_offline("Madness"),
             offline_input: Account::load_or_offline("Madness").username,
             auth_flow: Arc::new(Mutex::new(AuthFlowState::default())),
             ram_gb: cfg.ram_gb,
+            nvidia_offload: cfg.nvidia_offload,
             java_path: cfg.java_path,
             api_host: cfg.api_host,
             ms_client_id: cfg.ms_client_id,

@@ -17,7 +17,7 @@ pub struct Account {
 
 impl Account {
     pub fn offline(nickname: &str) -> Self {
-        let name = if nickname.trim().is_empty() { "Madness" } else { nickname.trim() };
+        let name = if nickname.trim().is_empty() { "Player" } else { nickname.trim() };
         Self {
             username: name.to_owned(),
             uuid: offline_uuid(name),
@@ -41,9 +41,23 @@ impl Account {
         let dir = base_dir();
         let _ = fs::create_dir_all(&dir);
         if let Ok(json) = serde_json::to_string_pretty(self) {
-            let _ = fs::write(dir.join("account.json"), &json);
+            let p1 = dir.join("account.json");
+            if fs::write(&p1, &json).is_ok() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(&p1, fs::Permissions::from_mode(0o600));
+                }
+            }
             if self.is_microsoft {
-                let _ = fs::write(dir.join("ms_account.json"), json);
+                let p2 = dir.join("ms_account.json");
+                if fs::write(&p2, &json).is_ok() {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = fs::set_permissions(&p2, fs::Permissions::from_mode(0o600));
+                    }
+                }
             }
         }
     }
@@ -81,9 +95,9 @@ pub struct AuthFlowState {
     pub result_account: Option<Account>,
 }
 
-pub fn start_microsoft_login(_client_id: String, proxy_url: String, flow: Arc<Mutex<AuthFlowState>>) {
+pub fn start_microsoft_login(client_id: String, proxy_url: String, flow: Arc<Mutex<AuthFlowState>>) {
     thread::spawn(move || {
-        let res = run_ms_device_flow(&proxy_url, &flow);
+        let res = run_ms_device_flow(&client_id, &proxy_url, &flow);
         if let Ok(mut st) = flow.lock() {
             st.active = false;
             match res {
@@ -98,7 +112,7 @@ pub fn start_microsoft_login(_client_id: String, proxy_url: String, flow: Arc<Mu
     });
 }
 
-fn run_ms_device_flow(proxy_url: &str, flow: &Arc<Mutex<AuthFlowState>>) -> Result<Account, String> {
+fn run_ms_device_flow(_client_id: &str, proxy_url: &str, flow: &Arc<Mutex<AuthFlowState>>) -> Result<Account, String> {
     let http = client(proxy_url)?;
     // Публичный Client ID для Minecraft Java Edition (Xbox Live Device Flow)
     let client_id = "c36a9fb6-4f2a-41ff-90bd-ae7cc92031eb";
