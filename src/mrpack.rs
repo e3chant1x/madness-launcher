@@ -109,7 +109,7 @@ fn run_install(
     };
 
     let http = client(proxy_url)?;
-    let versions: Vec<VerInfo> = http.get(&url).send().map_err(|e| e.to_string())?.json().map_err(|e| e.to_string())?;
+    let versions: Vec<VerInfo> = http.get(&url).send().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?.json().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
     let target = preferred_ver_id.and_then(|pid| versions.iter().find(|v| v.id == pid)).or_else(|| versions.first()).ok_or("Нет версии сборки под выбранный MC/загрузчик")?;
     let file = target.files.iter().find(|f| f.primary).or(target.files.first()).ok_or("Нет .mrpack файла")?;
 
@@ -117,7 +117,7 @@ fn run_install(
         p.message = format!("Скачивание архива сборки «{}»...", project.title);
     }
 
-    let zip_bytes = http.get(&file.url).send().map_err(|e| e.to_string())?.bytes().map_err(|e| e.to_string())?;
+    let zip_bytes = http.get(&file.url).send().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?.bytes().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
     let mut archive = ZipArchive::new(Cursor::new(zip_bytes)).map_err(|e| format!("Ошибка ZIP: {}", e))?;
 
     let mut index_str = String::new();
@@ -125,7 +125,7 @@ fn run_install(
         .by_name("modrinth.index.json")
         .map_err(|_| "В архиве нет modrinth.index.json".to_owned())?
         .read_to_string(&mut index_str)
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
 
     let index: MrpackIndex = serde_json::from_str(&index_str).map_err(|e| format!("Ошибка JSON индекса: {}", e))?;
     let mc_req = index.dependencies.get("minecraft").cloned().ok_or("В сборке не указана версия minecraft")?;
@@ -159,8 +159,8 @@ fn run_install(
     }
 
     for i in 0..archive.len() {
-        let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
-        let name = entry.name().map_err(|e| e.to_string())?.into_owned();
+        let mut entry = archive.by_index(i).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+        let name = entry.name().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?.into_owned();
         if let Some(rel) = name.strip_prefix("overrides/") {
             if !rel.is_empty() && !name.ends_with('/') {
                 let dest = safe_join_inside(&inst_dir, rel)?;

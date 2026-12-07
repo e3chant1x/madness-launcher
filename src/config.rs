@@ -38,7 +38,10 @@ impl Default for LauncherConfig {
 }
 
 pub fn config_path() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_owned());
+    if let Some(proj) = directories::ProjectDirs::from("com", "e3chant1x", "madness-launcher") {
+        return proj.config_dir().join("config.json");
+    }
+    let home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).unwrap_or_else(|_| ".".to_owned());
     PathBuf::from(home).join(".config/madness-launcher/config.json")
 }
 
@@ -56,10 +59,10 @@ impl LauncherConfig {
     pub fn save(&self) -> Result<(), String> {
         let path = config_path();
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            fs::create_dir_all(parent).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
         }
-        let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        fs::write(&path, &json).map_err(|e| e.to_string())?;
+        let json = serde_json::to_string_pretty(self).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+        fs::write(&path, &json).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
 
         #[cfg(unix)]
         {

@@ -96,15 +96,15 @@ fn ensure_file(http: &reqwest::blocking::Client, url: &str, dest: &Path) -> Resu
         return Ok(());
     }
     if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        fs::create_dir_all(parent).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
     }
     let bytes = http
         .get(url)
         .send()
         .map_err(|e| format!("Ошибка сети ({}): {}", url, e))?
         .bytes()
-        .map_err(|e| e.to_string())?;
-    fs::write(dest, &bytes).map_err(|e| e.to_string())
+        .map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+    fs::write(dest, &bytes).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())
 }
 
 fn resolve_java_bin(custom: &str, mc_ver: &str) -> Result<String, String> {
@@ -119,6 +119,21 @@ fn resolve_java_bin(custom: &str, mc_ver: &str) -> Result<String, String> {
 
     let needs_modern_java = mc_ver.split('.').next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(1) >= 26;
 
+    #[cfg(target_os = "windows")]
+    {
+        for root in [r"C:\Program Files\Java", r"C:\Program Files\Eclipse Adoptium", r"C:\Program Files\Microsoft"] {
+            if let Ok(entries) = fs::read_dir(root) {
+                for e in entries.flatten() {
+                    let bin = e.path().join("bin").join("java.exe");
+                    if bin.is_file() { return Ok(bin.to_string_lossy().into_owned()); }
+                }
+            }
+        }
+        if std::process::Command::new("java.exe").arg("-version").output().is_ok() { return Ok("java.exe".to_owned()); }
+        return Err(crate::errors::LauncherError::JavaNotFound.to_user_string());
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
     let jvm_root = crate::config::LauncherConfig::load().jvm_dir;
     if let Ok(entries) = fs::read_dir(&jvm_root) {
         let mut found: Vec<(u32, PathBuf)> = entries
@@ -149,6 +164,7 @@ fn resolve_java_bin(custom: &str, mc_ver: &str) -> Result<String, String> {
         }
     }
     Ok("java".to_owned())
+    }
 }
 
 fn lib_key(coord: &str) -> String {
@@ -202,8 +218,8 @@ fn download_assets_parallel(
     proxy_url: &str,
     prog: &Arc<Mutex<LaunchProgress>>,
 ) -> Result<(), String> {
-    let raw = fs::read_to_string(idx_path).map_err(|e| e.to_string())?;
-    let val: serde_json::Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+    let raw = fs::read_to_string(idx_path).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+    let val: serde_json::Value = serde_json::from_str(&raw).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
     let Some(objs) = val.get("objects").and_then(|o| o.as_object()) else {
         return Ok(());
     };
@@ -352,8 +368,8 @@ fn run_pipeline(
     let http = client(proxy_url)?;
     let libs_dir = root.join("libraries");
     let assets_dir = root.join("assets");
-    fs::create_dir_all(assets_dir.join("indexes")).map_err(|e| e.to_string())?;
-    fs::create_dir_all(assets_dir.join("objects")).map_err(|e| e.to_string())?;
+    fs::create_dir_all(assets_dir.join("indexes")).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+    fs::create_dir_all(assets_dir.join("objects")).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
 
     let vanilla_json = root.join("versions").join(mc_ver).join(format!("{}.json", mc_ver));
     let vanilla_jar = root.join("versions").join(mc_ver).join(format!("{}.jar", mc_ver));
@@ -365,8 +381,8 @@ fn run_pipeline(
         p.message = "Проверка библиотек Java...".to_owned();
     }
 
-    let raw_v = fs::read_to_string(&vanilla_json).map_err(|e| e.to_string())?;
-    let vanilla: VersionProfile = serde_json::from_str(&raw_v).map_err(|e| e.to_string())?;
+    let raw_v = fs::read_to_string(&vanilla_json).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+    let vanilla: VersionProfile = serde_json::from_str(&raw_v).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
     let mut cp: Vec<PathBuf> = Vec::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut main_class = vanilla.main_class.clone();
@@ -378,8 +394,8 @@ fn run_pipeline(
         if !fjson.exists() {
             return Err("Профиль Fabric не скачан — нажми «⬇ Скачать клиент и профиль»!".to_owned());
         }
-        let raw_f = fs::read_to_string(&fjson).map_err(|e| e.to_string())?;
-        let fab: VersionProfile = serde_json::from_str(&raw_f).map_err(|e| e.to_string())?;
+        let raw_f = fs::read_to_string(&fjson).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+        let fab: VersionProfile = serde_json::from_str(&raw_f).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
         main_class = fab.main_class;
         collect_libs(&fab.libraries, &http, &libs_dir, &mut cp, &mut seen)?;
     }
@@ -396,15 +412,16 @@ fn run_pipeline(
         "legacy".to_owned()
     };
 
-    let cp_str = cp.iter().map(|p| p.to_string_lossy().into_owned()).collect::<Vec<_>>().join(":");
+    let cp_str = cp.iter().map(|p| p.to_string_lossy().into_owned()).collect::<Vec<_>>().join(if cfg!(windows) { ";" } else { ":" });
     let natives_dir = root.join("natives").join(mc_ver);
-    fs::create_dir_all(&natives_dir).map_err(|e| e.to_string())?;
+    fs::create_dir_all(&natives_dir).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
     extract_legacy_natives(&raw_v, &libs_dir, &natives_dir, proxy_url);
 
     let use_nv = crate::config::LauncherConfig::load().nvidia_offload;
     let mut cmd = Command::new(&java_bin);
     cmd.current_dir(game_dir)
         .arg(format!("-Xmx{}G", ram_gb));
+    #[cfg(target_os = "linux")]
     if use_nv {
         cmd.env("WAYLAND_DISPLAY", "")
             .env("GDK_BACKEND", "x11")

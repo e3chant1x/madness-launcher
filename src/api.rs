@@ -105,7 +105,10 @@ pub struct FabricLoaderEntry {
 }
 
 pub fn base_dir() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_owned());
+    if let Some(proj) = directories::ProjectDirs::from("com", "e3chant1x", "madness-launcher") {
+        return proj.data_dir().to_path_buf();
+    }
+    let home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).unwrap_or_else(|_| ".".to_owned());
     PathBuf::from(home).join(".local/share/madness-launcher")
 }
 
@@ -129,7 +132,7 @@ pub fn fetch_versions(proxy_url: &str) -> Result<Vec<McVersionEntry>, String> {
         MOJANG_META_HOST.to_owned()
     );
     let c = client(proxy_url)?;
-    let m: McManifest = c.get(&url).send().map_err(|e| e.to_string())?.json().map_err(|e| e.to_string())?;
+    let m: McManifest = c.get(&url).send().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?.json().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
     Ok(m.versions)
 }
 
@@ -141,7 +144,7 @@ pub fn fetch_fabric_loaders(game_ver: &str, proxy_url: &str) -> Result<Vec<Fabri
         game_ver
     );
     let c = client(proxy_url)?;
-    let list: Vec<FabricLoaderEntry> = c.get(&url).send().map_err(|e| e.to_string())?.json().map_err(|e| e.to_string())?;
+    let list: Vec<FabricLoaderEntry> = c.get(&url).send().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?.json().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
     Ok(list)
 }
 
@@ -154,12 +157,12 @@ pub fn install_fabric_profile(game_ver: &str, loader_ver: &str, proxy_url: &str)
         loader_ver
     );
     let c = client(proxy_url)?;
-    let profile_json = c.get(&url).send().map_err(|e| e.to_string())?.text().map_err(|e| e.to_string())?;
+    let profile_json = c.get(&url).send().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?.text().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
 
     let profile_id = format!("fabric-loader-{}-{}", loader_ver, game_ver);
     let ver_dir = base_dir().join("versions").join(&profile_id);
-    fs::create_dir_all(&ver_dir).map_err(|e| e.to_string())?;
-    fs::write(ver_dir.join(format!("{}.json", profile_id)), &profile_json).map_err(|e| e.to_string())?;
+    fs::create_dir_all(&ver_dir).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+    fs::write(ver_dir.join(format!("{}.json", profile_id)), &profile_json).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
 
     Ok(format!("Профиль {} установлен!", profile_id))
 }
@@ -173,13 +176,13 @@ pub fn download_client_by_id(ver_id: &str, proxy_url: &str) -> Result<String, St
 pub fn download_client(ver: &McVersionEntry, proxy_url: &str) -> Result<String, String> {
     let c = client(proxy_url)?;
     let ver_dir = base_dir().join("versions").join(&ver.id);
-    fs::create_dir_all(&ver_dir).map_err(|e| e.to_string())?;
+    fs::create_dir_all(&ver_dir).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
 
-    let raw_json = c.get(&ver.url).send().map_err(|e| e.to_string())?.text().map_err(|e| e.to_string())?;
-    fs::write(ver_dir.join(format!("{}.json", ver.id)), &raw_json).map_err(|e| e.to_string())?;
+    let raw_json = c.get(&ver.url).send().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?.text().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+    fs::write(ver_dir.join(format!("{}.json", ver.id)), &raw_json).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
 
-    let detail: McVersionDetail = serde_json::from_str(&raw_json).map_err(|e| e.to_string())?;
-    let bytes = c.get(&detail.downloads.client.url).send().map_err(|e| e.to_string())?.bytes().map_err(|e| e.to_string())?;
+    let detail: McVersionDetail = serde_json::from_str(&raw_json).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+    let bytes = c.get(&detail.downloads.client.url).send().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?.bytes().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
 
     let jar_path = ver_dir.join(format!("{}.jar", ver.id));
     if let Some(ref exp) = detail.downloads.client.sha1 {
@@ -191,7 +194,7 @@ pub fn download_client(ver: &McVersionEntry, proxy_url: &str) -> Result<String, 
             return Err(format!("Хэш client.jar не совпал (ожидался {}, получен {})", exp, act));
         }
     }
-    fs::write(&jar_path, &bytes).map_err(|e| e.to_string())?;
+    fs::write(&jar_path, &bytes).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
     Ok(format!("Клиент {} скачан ({:.2} МБ)", ver.id, bytes.len() as f64 / 1_048_576.0))
 }
 
@@ -214,7 +217,7 @@ pub fn search_projects(
 
     let url = format!("{}/v2/search?query={}&limit=20&facets=[{}]", base, query, facets.join(","));
     let c = client(proxy_url)?;
-    let res: SearchResponse = c.get(&url).send().map_err(|e| e.to_string())?.json().map_err(|e| e.to_string())?;
+    let res: SearchResponse = c.get(&url).send().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?.json().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
     Ok(res.hits)
 }
 
@@ -242,14 +245,14 @@ pub fn install_mod(
     };
 
     let c = client(proxy_url)?;
-    let versions: Vec<ModVersion> = c.get(&url).send().map_err(|e| e.to_string())?.json().map_err(|e| e.to_string())?;
+    let versions: Vec<ModVersion> = c.get(&url).send().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?.json().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
     let target = versions.first().ok_or("Нет версии мода под выбранный MC и загрузчик!")?;
     let file = target.files.iter().find(|f| f.primary).or(target.files.first()).ok_or("Нет файла")?;
 
     let mods_dir = target_mods_dir;
-    fs::create_dir_all(&mods_dir).map_err(|e| e.to_string())?;
-    let bytes = c.get(&file.url).send().map_err(|e| e.to_string())?.bytes().map_err(|e| e.to_string())?;
-    fs::write(mods_dir.join(&file.filename), &bytes).map_err(|e| e.to_string())?;
+    fs::create_dir_all(&mods_dir).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+    let bytes = c.get(&file.url).send().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?.bytes().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+    fs::write(mods_dir.join(&file.filename), &bytes).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
     if let Some(inst_dir) = mods_dir.parent() {
         crate::mod_versions::record_installed_mod(
             inst_dir,

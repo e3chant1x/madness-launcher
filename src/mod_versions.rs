@@ -43,8 +43,8 @@ pub fn load_manifest(inst_dir: &Path) -> HashMap<String, InstalledModMeta> {
 }
 
 pub fn save_manifest(inst_dir: &Path, map: &HashMap<String, InstalledModMeta>) -> Result<(), String> {
-    let json = serde_json::to_string_pretty(map).map_err(|e| e.to_string())?;
-    fs::write(inst_dir.join("mods_manifest.json"), json).map_err(|e| e.to_string())
+    let json = serde_json::to_string_pretty(map).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+    fs::write(inst_dir.join("mods_manifest.json"), json).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())
 }
 
 pub fn record_installed_mod(inst_dir: &Path, meta: InstalledModMeta) {
@@ -119,7 +119,7 @@ pub fn switch_mod_version(
     }
 
     let mods_dir = inst.dir().join("mods");
-    fs::create_dir_all(&mods_dir).map_err(|e| e.to_string())?;
+    fs::create_dir_all(&mods_dir).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
     let tmp_path = mods_dir.join(format!("{}.tmp", file.filename));
     let final_path = mods_dir.join(&file.filename);
 
@@ -187,11 +187,11 @@ pub fn install_specific_version(
         }
     }
 
-    fs::create_dir_all(target_dir).map_err(|e| e.to_string())?;
+    fs::create_dir_all(target_dir).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
     let tmp_path = target_dir.join(format!("{}.tmp", file.filename));
     let final_path = target_dir.join(&file.filename);
-    fs::write(&tmp_path, &bytes).map_err(|e| e.to_string())?;
-    fs::rename(&tmp_path, &final_path).map_err(|e| e.to_string())?;
+    fs::write(&tmp_path, &bytes).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+    fs::rename(&tmp_path, &final_path).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
 
     if record_to_manifest {
         if let Some(inst_dir) = target_dir.parent() {

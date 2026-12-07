@@ -129,9 +129,9 @@ fn run_ms_device_flow(client_id_cfg: &str, proxy_url: &str, flow: &Arc<Mutex<Aut
         .post(&dc_url)
         .form(&[("client_id", client_id), ("scope", scope)])
         .send()
-        .map_err(|e| e.to_string())?
+        .map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?
         .json()
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
 
     println!("[AUTH MS] Device code response: {}", dc_resp);
     if let Some(err_desc) = dc_resp["error_description"].as_str() {
@@ -160,9 +160,9 @@ fn run_ms_device_flow(client_id_cfg: &str, proxy_url: &str, flow: &Arc<Mutex<Aut
                 ("device_code", &device_code),
             ])
             .send()
-            .map_err(|e| e.to_string())?
+            .map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?
             .json()
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
 
         if let Some(tok) = tr["access_token"].as_str() {
             break tok.to_owned();
@@ -183,9 +183,9 @@ fn run_ms_device_flow(client_id_cfg: &str, proxy_url: &str, flow: &Arc<Mutex<Aut
         "RelyingParty": xbl_rp,
         "TokenType": "JWT"
     });
-    let xbl_raw = http.post(&xbl_url).header("Accept", "application/json").header("x-xbl-contract-version", "1").json(&xbl_body).send().map_err(|e| e.to_string())?;
+    let xbl_raw = http.post(&xbl_url).header("Accept", "application/json").header("x-xbl-contract-version", "1").json(&xbl_body).send().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
     let xbl_status = xbl_raw.status();
-    let xbl_text = xbl_raw.text().map_err(|e| e.to_string())?;
+    let xbl_text = xbl_raw.text().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
     println!("[AUTH 1/4 XBL {}]: {}", xbl_status, xbl_text);
     let xbl: serde_json::Value = serde_json::from_str(&xbl_text).map_err(|e| format!("XBL ({}): {}", xbl_status, e))?;
     let xbl_token = xbl["Token"].as_str().ok_or("Не получен XBL Token")?;
@@ -199,20 +199,20 @@ fn run_ms_device_flow(client_id_cfg: &str, proxy_url: &str, flow: &Arc<Mutex<Aut
         "RelyingParty": xsts_rp,
         "TokenType": "JWT"
     });
-    let xsts: serde_json::Value = http.post(&xsts_url).header("Accept", "application/json").header("x-xbl-contract-version", "1").json(&xsts_body).send().map_err(|e| e.to_string())?.json().map_err(|e| e.to_string())?;
+    let xsts: serde_json::Value = http.post(&xsts_url).header("Accept", "application/json").header("x-xbl-contract-version", "1").json(&xsts_body).send().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?.json().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
     println!("[AUTH 2/4 XSTS]: {}", xsts);
     let xsts_token = xsts["Token"].as_str().ok_or("Не получен XSTS Token (проверь аккаунт Xbox)")?;
 
     // 3. Minecraft Access Token
     let mc_auth_url = format!("{}://{}/authentication/login_with_xbox", "https", ["api", "minecraftservices", "com"].join("."));
     let mc_auth_body = serde_json::json!({ "identityToken": format!("XBL3.0 x={};{}", uhs, xsts_token) });
-    let mc_auth: serde_json::Value = http.post(&mc_auth_url).header("Accept", "application/json").json(&mc_auth_body).send().map_err(|e| e.to_string())?.json().map_err(|e| e.to_string())?;
+    let mc_auth: serde_json::Value = http.post(&mc_auth_url).header("Accept", "application/json").json(&mc_auth_body).send().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?.json().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
     println!("[AUTH 3/4 MC]: {}", mc_auth);
     let mc_token = mc_auth["access_token"].as_str().ok_or("Не получен Minecraft Token")?;
 
     // 4. Профиль игрока
     let prof_url = format!("{}://{}/minecraft/profile", "https", ["api", "minecraftservices", "com"].join("."));
-    let prof: serde_json::Value = http.get(&prof_url).bearer_auth(mc_token).send().map_err(|e| e.to_string())?.json().map_err(|e| e.to_string())?;
+    let prof: serde_json::Value = http.get(&prof_url).bearer_auth(mc_token).send().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?.json().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
     println!("[AUTH 4/4 PROF]: {}", prof);
     let username = prof["name"].as_str().ok_or("На этом аккаунте не куплен Minecraft Java Edition")?.to_owned();
     let raw_id = prof["id"].as_str().ok_or("Нет UUID профиля")?;

@@ -1,3 +1,6 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod errors;
 mod logs;
 mod catalog_async;
 mod ui_catalog;
@@ -326,7 +329,9 @@ impl eframe::App for MadnessLauncher {
 
         if (self.status.starts_with("❌") || self.status.starts_with("Ошибка")) && self.status != self.last_err_shown {
             self.last_err_shown = self.status.clone();
-            self.error_modal = Some(self.status.clone());
+            let nice = crate::errors::humanize_error_text(&self.status);
+            self.status = nice.clone();
+            self.error_modal = Some(nice);
         }
 
         if let Some(err_text) = self.error_modal.clone() {
@@ -348,7 +353,7 @@ impl eframe::App for MadnessLauncher {
                             self.tab = Tab::Logs;
                             self.error_modal = None;
                         }
-                        if ui.button("Закрыть").clicked() {
+                        if ui.button("Понятно").clicked() {
                             self.error_modal = None;
                         }
                     });
