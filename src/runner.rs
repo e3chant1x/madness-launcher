@@ -91,9 +91,25 @@ fn maven_to_path_and_url(coord: &str, base_url: &str) -> Option<(String, String)
     Some((rel, url))
 }
 
-fn ensure_file(http: &reqwest::blocking::Client, url: &str, dest: &Path) -> Result<(), String> {
-    if dest.exists() {
-        return Ok(());
+fn verify_file_sha1(path: &Path, expected_sha1: &str) -> bool {
+    use sha1::{Digest, Sha1};
+    let Ok(bytes) = fs::read(path) else { return false; };
+    let mut h = Sha1::new();
+    h.update(&bytes);
+    let actual: String = h.finalize().iter().map(|b| format!("{:02x}", b)).collect();
+    actual.eq_ignore_ascii_case(expected_sha1)
+}
+
+fn ensure_file_sha1(http: &reqwest::blocking::Client, url: &str, dest: &Path, expected_sha1: Option<&str>) -> Result<(), String> {
+    if dest.is_file() {
+        if let Some(exp) = expected_sha1 {
+            if verify_file_sha1(dest, exp) {
+                return Ok(());
+            }
+            let _ = fs::remove_file(dest);
+        } else {
+            return Ok(());
+        }
     }
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
@@ -104,7 +120,22 @@ fn ensure_file(http: &reqwest::blocking::Client, url: &str, dest: &Path) -> Resu
         .map_err(|e| format!("Ошибка сети ({}): {}", url, e))?
         .bytes()
         .map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
-    fs::write(dest, &bytes).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())
+    if let Some(exp) = expected_sha1 {
+        use sha1::{Digest, Sha1};
+        let mut h = Sha1::new();
+        h.update(&bytes);
+        let actual: String = h.finalize().iter().map(|b| format!("{:02x}", b)).collect();
+        if !actual.eq_ignore_ascii_case(exp) {
+            return Err(format!("Хэш SHA-1 не совпал для {}", dest.display()));
+        }
+    }
+    let tmp = dest.with_extension("part.tmp");
+    fs::write(&tmp, &bytes).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+    fs::rename(&tmp, dest).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())
+}
+
+fn ensure_file(http: &reqwest::blocking::Client, url: &str, dest: &Path) -> Result<(), String> {
+    ensure_file_sha1(http, url, dest, None)
 }
 
 fn resolve_java_bin(custom: &str, mc_ver: &str) -> Result<String, String> {
@@ -241,7 +272,7 @@ fn download_assets_parallel(
             }
             let prefix = &hash[0..2];
             let dest = objects_dir.join(prefix).join(hash);
-            if !dest.exists() {
+            if !dest.is_file() || !verify_file_sha1(&dest, hash) {
                 let url = format!("{}://{}/{}/{}", "https", host, prefix, hash);
                 missing.push((url, dest));
             }
@@ -277,7 +308,8 @@ fn download_assets_parallel(
                     guard.pop()
                 };
                 let Some((url, dest)) = task else { break };
-                let _ = ensure_file(&http, &url, &dest);
+                let sha1_opt = dest.file_name().and_then(|s| s.to_str()).map(str::to_owned);
+                let _ = ensure_file_sha1(&http, &url, &dest, sha1_opt.as_deref());
                 let finished = cnt.fetch_add(1, Ordering::Relaxed) + 1;
                 if let Ok(mut p) = pr.lock() {
                     p.done = finished;
@@ -307,7 +339,14 @@ pub fn launch_game_async(
     logs: crate::logs::SharedLogs,
 ) {
     thread::spawn(move || {
-        let res = run_pipeline(&mc_ver, loader, fabric_ver.as_deref(), &account, ram_gb, &jvm_args, &proxy_url, &java_custom, &game_dir, &prog, &logs);
+        let mut acc = account;
+        let cid = crate::config::LauncherConfig::load().ms_client_id;
+        if let Ok(true) = acc.refresh_if_needed(&cid, &proxy_url) {
+            if let Ok(mut lg) = logs.lock() {
+                lg.push_line("Сессия Microsoft автоматически обновлена через refresh_token.".to_owned(), false);
+            }
+        }
+        let res = run_pipeline(&mc_ver, loader, fabric_ver.as_deref(), &acc, ram_gb, &jvm_args, &proxy_url, &java_custom, &game_dir, &prog, &logs);
         if let Ok(mut p) = prog.lock() {
             p.active = false;
             p.message = match res {
@@ -393,8 +432,24 @@ fn run_pipeline(
     let mut cp: Vec<PathBuf> = Vec::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut main_class = vanilla.main_class.clone();
+    let mut loader_jvm_args: Vec<String> = Vec::new();
+    let mut loader_game_args: Vec<String> = Vec::new();
 
-    if loader == ModLoader::Fabric {
+    if loader == ModLoader::NeoForge {
+        if let Ok(mut p) = prog.lock() {
+            p.message = format!("Установка и подготовка NeoForge для MC {}...", mc_ver);
+        }
+        let nf = crate::neoforge::ensure_neoforge_profile(mc_ver, &java_bin, proxy_url)?;
+        main_class = nf.main_class;
+        loader_jvm_args = nf.extra_jvm_args;
+        loader_game_args = nf.extra_game_args;
+        for jar in nf.lib_jars {
+            let key = jar.to_string_lossy().into_owned();
+            if seen.insert(key) {
+                cp.push(jar);
+            }
+        }
+    } else if loader == ModLoader::Fabric {
         let fver = fabric_ver.ok_or("Не выбрана версия Fabric Loader")?;
         let pid = format!("fabric-loader-{}-{}", fver, mc_ver);
         let fjson = root.join("versions").join(&pid).join(format!("{}.json", pid));
@@ -443,6 +498,9 @@ fn run_pipeline(
         .arg("-XX:G1ReservePercent=20")
         .arg("-XX:MaxGCPauseMillis=50")
         .arg("-XX:G1HeapRegionSize=32M");
+    for arg in &loader_jvm_args {
+        cmd.arg(arg);
+    }
     for extra in jvm_args.split_whitespace() {
         cmd.arg(extra);
     }
@@ -459,6 +517,7 @@ fn run_pipeline(
         .arg("--uuid").arg(&account.uuid)
         .arg("--accessToken").arg(&account.access_token)
         .arg("--userType").arg(if account.is_microsoft { "msa" } else { "legacy" })
+        .args(&loader_game_args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()

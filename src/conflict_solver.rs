@@ -282,49 +282,49 @@ fn inspect_jar_deep(path: &Path, filename: &str) -> Option<(JarModNode, HashSet<
 }
 
 fn parse_forge_toml(raw: &str, filename: &str, _path: &Path) -> Option<JarModNode> {
-    let mut mod_id = String::new();
-    let mut name = String::new();
-    let mut version = "0.0.0".to_owned();
-    let mut depends = HashMap::new();
-    let (mut in_mods, mut in_dep, mut cur_id, mut cur_rng, mut cur_req) = (false, false, String::new(), "*".to_owned(), true);
+    let doc: toml::Value = toml::from_str(raw).ok()?;
+    let first_mod = doc.get("mods")?.as_array()?.first()?;
+    let mod_id = first_mod.get("modId")?.as_str()?.to_owned();
+    let name = first_mod
+        .get("displayName")
+        .and_then(|v| v.as_str())
+        .unwrap_or(&mod_id)
+        .to_owned();
+    let version = first_mod
+        .get("version")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.starts_with("${"))
+        .unwrap_or("0.0.0")
+        .to_owned();
 
-    for line in raw.lines() {
-        let t = line.trim();
-        if t.starts_with('#') || t.is_empty() { continue; }
-        if t.starts_with("[[") {
-            if in_dep && !cur_id.is_empty() && cur_req { depends.insert(cur_id.clone(), cur_rng.clone()); }
-            in_mods = t.starts_with("[[mods]]");
-            in_dep = t.starts_with("[[dependencies");
-            cur_id.clear();
-            cur_rng = "*".to_owned();
-            cur_req = true;
-            continue;
-        }
-        if let Some((k, v)) = t.split_once('=') {
-            let key = k.trim();
-            let val = v.trim().trim_matches('"').trim_matches('\'');
-            if in_mods {
-                match key {
-                    "modId" if mod_id.is_empty() => mod_id = val.to_owned(),
-                    "displayName" if name.is_empty() => name = val.to_owned(),
-                    "version" if version == "0.0.0" && !val.starts_with("${") => version = val.to_owned(),
-                    _ => {}
-                }
-            } else if in_dep {
-                match key {
-                    "modId" => cur_id = val.to_owned(),
-                    "versionRange" => cur_rng = val.to_owned(),
-                    "mandatory" => cur_req = val == "true",
-                    "type" => cur_req = val == "required",
-                    _ => {}
-                }
+    let mut depends = HashMap::new();
+    if let Some(deps_table) = doc.get("dependencies").and_then(|v| v.as_table()) {
+        let mod_deps = deps_table
+            .get(&mod_id)
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten();
+        for dep in mod_deps {
+            let Some(dep_id) = dep.get("modId").and_then(|v| v.as_str()) else { continue; };
+            let is_req = dep.get("mandatory").and_then(|v| v.as_bool()).unwrap_or_else(|| {
+                dep.get("type").and_then(|v| v.as_str()).map(|t| t == "required").unwrap_or(true)
+            });
+            if is_req {
+                let range = dep.get("versionRange").and_then(|v| v.as_str()).unwrap_or("*").to_owned();
+                depends.insert(dep_id.to_owned(), range);
             }
         }
     }
-    if in_dep && !cur_id.is_empty() && cur_req { depends.insert(cur_id, cur_rng); }
-    if mod_id.is_empty() { return None; }
-    if name.is_empty() { name = mod_id.clone(); }
-    Some(JarModNode { mod_id, name, version, filename: filename.to_owned(), provides: HashSet::new(), depends, conflicts: HashMap::new() })
+
+    Some(JarModNode {
+        mod_id,
+        name,
+        version,
+        filename: filename.to_owned(),
+        provides: HashSet::new(),
+        depends,
+        conflicts: HashMap::new(),
+    })
 }
 
 fn parse_ver_nums(v: &str) -> Vec<u64> {
@@ -374,15 +374,24 @@ fn matches_single_token(actual: &str, token: &str) -> bool {
     if let Some(r) = t.strip_prefix('<') { return cmp_ver(actual, r).is_lt(); }
     if let Some(r) = t.strip_prefix('=') { return cmp_ver(actual, r).is_eq(); }
     if let Some(r) = t.strip_prefix('^') {
+        if cmp_ver(actual, r).is_lt() { return false; }
         let (b, a) = (parse_ver_nums(r), parse_ver_nums(actual));
-        return cmp_ver(actual, r).is_ge() && a.first().unwrap_or(&0) == b.first().unwrap_or(&0);
+        let (b0, b1, b2) = (*b.first().unwrap_or(&0), *b.get(1).unwrap_or(&0), *b.get(2).unwrap_or(&0));
+        let (a0, a1, a2) = (*a.first().unwrap_or(&0), *a.get(1).unwrap_or(&0), *a.get(2).unwrap_or(&0));
+        if b0 > 0 { return a0 == b0; }
+        if b1 > 0 { return a0 == 0 && a1 == b1; }
+        return a0 == 0 && a1 == 0 && a2 == b2;
     }
     if let Some(r) = t.strip_prefix('~') {
+        if cmp_ver(actual, r).is_lt() { return false; }
         let (b, a) = (parse_ver_nums(r), parse_ver_nums(actual));
-        return cmp_ver(actual, r).is_ge() && a.first().unwrap_or(&0) == b.first().unwrap_or(&0) && a.get(1).unwrap_or(&0) == b.get(1).unwrap_or(&0);
+        return a.first().unwrap_or(&0) == b.first().unwrap_or(&0) && a.get(1).unwrap_or(&0) == b.get(1).unwrap_or(&0);
     }
-    if t.ends_with(".x") || t.ends_with(".*") {
-        return actual.starts_with(t.trim_end_matches(".x").trim_end_matches(".*"));
+    if t.ends_with(".x") || t.ends_with(".*") || t.ends_with(".X") {
+        let prefix_str = t.trim_end_matches(".x").trim_end_matches(".*").trim_end_matches(".X");
+        let req_parts = parse_ver_nums(prefix_str);
+        let act_parts = parse_ver_nums(actual);
+        return req_parts.iter().enumerate().all(|(i, v)| act_parts.get(i).unwrap_or(&0) == v);
     }
     cmp_ver(actual, t).is_eq()
 }

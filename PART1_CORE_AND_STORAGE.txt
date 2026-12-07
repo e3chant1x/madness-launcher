@@ -1,0 +1,1695 @@
+=== PART1_CORE_AND_STORAGE.txt ===
+
+
+// ==================== FILE: Cargo.toml (23 lines) ====================
+[package]
+name = "madness-launcher"
+version = "1.0.0"
+edition = "2024"
+
+[dependencies]
+directories = "5"
+eframe = "0.38.0"
+egui_extras = { version = "0.38.0", features = ["image"] }
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp"] }
+md-5 = "0.11.0"
+open = "5.4.5"
+reqwest = { version = "0.13.5", features = ["blocking", "form", "json", "socks"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sha1 = "0.11.0"
+sha2 = "0.11.3"
+zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
+
+[profile.release]
+opt-level = 3
+strip = true
+
+// ==================== FILE: .github/workflows/release.yml (51 lines) ====================
+name: Build Release (Linux & Windows)
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libssl-dev libgtk-3-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release
+      - run: cp target/release/madness-launcher madness-launcher-linux-x86_64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: madness-launcher-linux-x86_64
+          path: madness-launcher-linux-x86_64
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release
+      - run: copy target\release\madness-launcher.exe madness-launcher-windows-x86_64.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: madness-launcher-windows-x86_64
+          path: madness-launcher-windows-x86_64.exe
+  publish-release:
+    needs: [ build-linux, build-windows ]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            artifacts/madness-launcher-linux-x86_64/madness-launcher-linux-x86_64
+            artifacts/madness-launcher-windows-x86_64/madness-launcher-windows-x86_64.exe
+          generate_release_notes: true
+
+// ==================== FILE: src/config.rs (78 lines) ====================
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::PathBuf;
+
+pub const DEFAULT_MS_CLIENT_ID: &str = "00000000402b5328";
+pub const DEFAULT_OFFLINE_NICK: &str = "Player";
+pub const DEFAULT_JVM_DIR: &str = "/usr/lib/jvm";
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(default)]
+pub struct LauncherConfig {
+    pub ram_gb: u32,
+    pub nvidia_offload: bool,
+    #[serde(default)]
+    pub allow_unofficial_ports: bool,
+    pub java_path: String,
+    pub jvm_dir: String,
+    pub proxy_url: String,
+    pub ms_client_id: String,
+    pub default_offline_nick: String,
+    pub api_host: String,
+}
+
+impl Default for LauncherConfig {
+    fn default() -> Self {
+        let env_proxy = std::env::var("ALL_PROXY")
+            .or_else(|_| std::env::var("HTTPS_PROXY"))
+            .unwrap_or_default();
+        Self {
+            ram_gb: 4,
+            nvidia_offload: false,
+            allow_unofficial_ports: false,
+            java_path: String::new(),
+            jvm_dir: DEFAULT_JVM_DIR.to_owned(),
+            proxy_url: env_proxy,
+            ms_client_id: DEFAULT_MS_CLIENT_ID.to_owned(),
+            default_offline_nick: DEFAULT_OFFLINE_NICK.to_owned(),
+            api_host: ["api", "modrinth", "com"].join("."),
+        }
+    }
+}
+
+pub fn config_path() -> PathBuf {
+    if let Some(proj) = directories::ProjectDirs::from("com", "e3chant1x", "madness-launcher") {
+        return proj.config_dir().join("config.json");
+    }
+    let home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).unwrap_or_else(|_| ".".to_owned());
+    PathBuf::from(home).join(".config/madness-launcher/config.json")
+}
+
+impl LauncherConfig {
+    pub fn load() -> Self {
+        let path = config_path();
+        if let Ok(raw) = fs::read_to_string(&path) {
+            if let Ok(cfg) = serde_json::from_str::<LauncherConfig>(&raw) {
+                return cfg;
+            }
+        }
+        Self::default()
+    }
+
+    pub fn save(&self) -> Result<(), String> {
+        let path = config_path();
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+        }
+        let json = serde_json::to_string_pretty(self).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+        fs::write(&path, &json).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+        }
+        Ok(())
+    }
+}
+
+// ==================== FILE: src/errors.rs (95 lines) ====================
+use std::fmt;
+
+#[derive(Debug, Clone)]
+pub enum LauncherError {
+    Network(String),
+    ProxyInvalid(String),
+    HashMismatch,
+    JavaNotFound,
+    NoSuchVersion,
+    AuthFailed(String),
+    PathTraversal,
+    DiskFull,
+    PermissionDenied,
+    ModVersionNotFound,
+    Io(String),
+    Other(String),
+}
+
+impl LauncherError {
+    pub fn human_message(&self) -> &'static str {
+        match self {
+            LauncherError::Network(_) => "Нет интернета или сервер не отвечает. Проверь подключение и прокси.",
+            LauncherError::ProxyInvalid(_) => "Неверный формат прокси. Проверь адрес в настройках.",
+            LauncherError::HashMismatch => "Файл скачался битым. Попробуй скачать ещё раз.",
+            LauncherError::JavaNotFound => "Не найдена Java. Установи Java 21 или укажи путь в настройках.",
+            LauncherError::NoSuchVersion => "Такой версии нет у Mojang. Выбери другую.",
+            LauncherError::AuthFailed(_) => "Не удалось войти. Проверь, куплен ли Minecraft на этом аккаунте.",
+            LauncherError::PathTraversal => "Ошибка безопасности архива. Файл повреждён.",
+            LauncherError::DiskFull => "На диске нет места. Освободи немного памяти.",
+            LauncherError::PermissionDenied => "Нет прав на запись файла. Проверь права папки.",
+            LauncherError::ModVersionNotFound => "Подходящая версия файла не найдена под твою сборку.",
+            LauncherError::Io(_) => "Ошибка чтения или записи файла на диске.",
+            LauncherError::Other(_) => "Не удалось выполнить операцию. Подробности во вкладке «Логи».",
+        }
+    }
+
+    pub fn technical_details(&self) -> Option<&str> {
+        match self {
+            LauncherError::Network(s)
+            | LauncherError::ProxyInvalid(s)
+            | LauncherError::AuthFailed(s)
+            | LauncherError::Io(s)
+            | LauncherError::Other(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn from_raw(raw: impl AsRef<str>) -> Self {
+        let low = raw.as_ref().to_ascii_lowercase();
+        if low.contains("path traversal") || low.contains("выходит за пределы") || low.contains("небезопасный путь") {
+            LauncherError::PathTraversal
+        } else if low.contains("хэш") || low.contains("hash") || low.contains("sha1") || low.contains("sha512") || low.contains("битым") {
+            LauncherError::HashMismatch
+        } else if low.contains("java") || low.contains("jvm") {
+            LauncherError::JavaNotFound
+        } else if low.contains("не найдена у mojang") || low.contains("no such version") {
+            LauncherError::NoSuchVersion
+        } else if low.contains("прокси") || low.contains("proxy") {
+            LauncherError::ProxyInvalid(low)
+        } else if low.contains("no space left") || low.contains("disk full") || low.contains("места") {
+            LauncherError::DiskFull
+        } else if low.contains("permission denied") || low.contains("отказано в доступе") {
+            LauncherError::PermissionDenied
+        } else if low.contains("подходящ") && low.contains("верс") {
+            LauncherError::ModVersionNotFound
+        } else if low.contains("xbox") || (low.contains("minecraft") && low.contains("профиль")) || low.contains("oauth") || low.contains("device_code") {
+            LauncherError::AuthFailed(low)
+        } else if low.contains("dns") || low.contains("connect") || low.contains("timed out") || low.contains("connection") || low.contains("reqwest") || low.contains("http") || low.contains("error sending request") {
+            LauncherError::Network(low)
+        } else if low.contains("no such file") || low.contains("is a directory") || low.contains("os error") {
+            LauncherError::Io(low)
+        } else {
+            LauncherError::Other(low)
+        }
+    }
+
+    pub fn to_user_string(&self) -> String {
+        if let Some(detail) = self.technical_details() {
+            eprintln!("[LAUNCHER ERR] {}: {}", self.human_message(), detail);
+        }
+        self.human_message().to_owned()
+    }
+}
+
+impl fmt::Display for LauncherError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.human_message())
+    }
+}
+
+pub fn humanize_error_text(raw: &str) -> String {
+    let clean = raw.trim().trim_start_matches('!').trim_start_matches("Ошибка:").trim();
+    LauncherError::from_raw(clean).to_user_string()
+}
+
+// ==================== FILE: src/auth.rs (231 lines) ====================
+use crate::api::{base_dir, client};
+use md5::{Digest, Md5};
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Account {
+    pub username: String,
+    pub uuid: String,
+    pub access_token: String,
+    pub is_microsoft: bool,
+    pub skin_url: Option<String>,
+}
+
+impl Account {
+    pub fn offline(nickname: &str) -> Self {
+        let filtered: String = nickname
+            .trim()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .take(16)
+            .collect();
+        let name = if filtered.len() < 3 { "Player" } else { filtered.as_str() };
+        Self {
+            username: name.to_owned(),
+            uuid: offline_uuid(name),
+            access_token: "0".to_owned(),
+            is_microsoft: false,
+            skin_url: None,
+        }
+    }
+
+    pub fn load_or_offline(fallback_nick: &str) -> Self {
+        let path = base_dir().join("account.json");
+        if let Ok(raw) = fs::read_to_string(&path) {
+            if let Ok(acc) = serde_json::from_str::<Account>(&raw) {
+                return acc;
+            }
+        }
+        Self::offline(fallback_nick)
+    }
+
+    pub fn save(&self) {
+        let dir = base_dir();
+        let _ = fs::create_dir_all(&dir);
+        if let Ok(json) = serde_json::to_string_pretty(self) {
+            let p1 = dir.join("account.json");
+            if fs::write(&p1, &json).is_ok() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(&p1, fs::Permissions::from_mode(0o600));
+                }
+            }
+            if self.is_microsoft {
+                let p2 = dir.join("ms_account.json");
+                if fs::write(&p2, &json).is_ok() {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = fs::set_permissions(&p2, fs::Permissions::from_mode(0o600));
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn load_saved_ms() -> Option<Account> {
+        let path = base_dir().join("ms_account.json");
+        let raw = fs::read_to_string(path).ok()?;
+        let acc = serde_json::from_str::<Account>(&raw).ok()?;
+        if acc.is_microsoft { Some(acc) } else { None }
+    }
+}
+
+pub fn offline_uuid(nickname: &str) -> String {
+    let mut hasher = Md5::new();
+    hasher.update(format!("OfflinePlayer:{}", nickname).as_bytes());
+    let mut bytes = hasher.finalize();
+    bytes[6] = (bytes[6] & 0x0f) | 0x30; // Version 3
+    bytes[8] = (bytes[8] & 0x3f) | 0x80; // Variant RFC 4122
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0], bytes[1], bytes[2], bytes[3],
+        bytes[4], bytes[5],
+        bytes[6], bytes[7],
+        bytes[8], bytes[9],
+        bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]
+    )
+}
+
+#[derive(Clone, Default)]
+pub struct AuthFlowState {
+    pub active: bool,
+    pub user_code: String,
+    pub verify_url: String,
+    pub status: String,
+    pub result_account: Option<Account>,
+}
+
+pub fn start_microsoft_login(client_id: String, proxy_url: String, flow: Arc<Mutex<AuthFlowState>>) {
+    thread::spawn(move || {
+        let res = run_ms_device_flow(&client_id, &proxy_url, &flow);
+        if let Ok(mut st) = flow.lock() {
+            st.active = false;
+            match res {
+                Ok(acc) => {
+                    acc.save();
+                    st.status = format!("✅ Успешный вход: {} (Microsoft)", acc.username);
+                    st.result_account = Some(acc);
+                }
+                Err(e) => { eprintln!("[AUTH ERROR]: {}", e); st.status = format!("❌ Ошибка входа MS: {}", e); }
+            }
+        }
+    });
+}
+
+fn run_ms_device_flow(client_id_cfg: &str, proxy_url: &str, flow: &Arc<Mutex<AuthFlowState>>) -> Result<Account, String> {
+    let http = client(proxy_url)?;
+    // Публичный Client ID для Minecraft Java Edition (Xbox Live Device Flow)
+    let client_id = if client_id_cfg.trim().is_empty() { "c36a9fb6-4f2a-41ff-90bd-ae7cc92031eb" } else { client_id_cfg.trim() };
+    let scope = "XboxLive.signin offline_access";
+
+    let dc_url = format!("{}://{}/consumers/oauth2/v2.0/devicecode", "https", ["login", "microsoftonline", "com"].join("."));
+    let dc_resp: serde_json::Value = http
+        .post(&dc_url)
+        .form(&[("client_id", client_id), ("scope", scope)])
+        .send()
+        .map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?
+        .json()
+        .map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+
+    println!("[AUTH MS] Device code response: {}", dc_resp);
+    if let Some(err_desc) = dc_resp["error_description"].as_str() {
+        return Err(err_desc.to_owned());
+    }
+    let device_code = dc_resp["device_code"].as_str().ok_or_else(|| format!("Нет device_code: {}", dc_resp))?.to_owned();
+    let user_code = dc_resp["user_code"].as_str().ok_or("Нет user_code")?.to_owned();
+    let verify_uri = dc_resp["verification_uri"].as_str().unwrap_or("https://microsoft.com").to_owned();
+    let interval = dc_resp["interval"].as_u64().unwrap_or(5);
+
+    let _ = open::that(&verify_uri);
+    if let Ok(mut st) = flow.lock() {
+        st.user_code = user_code.clone();
+        st.verify_url = verify_uri.clone();
+        st.status = format!("Введи код {} на странице {} (открыта в браузере)", user_code, verify_uri);
+    }
+
+    let token_url = format!("{}://{}/consumers/oauth2/v2.0/token", "https", ["login", "microsoftonline", "com"].join("."));
+    let ms_access_token = loop {
+        thread::sleep(Duration::from_secs(interval));
+        let tr: serde_json::Value = http
+            .post(&token_url)
+            .form(&[
+                ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+                ("client_id", client_id),
+                ("device_code", &device_code),
+            ])
+            .send()
+            .map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?
+            .json()
+            .map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+
+        if let Some(tok) = tr["access_token"].as_str() {
+            break tok.to_owned();
+        }
+        if let Some(err) = tr["error"].as_str() {
+            if err != "authorization_pending" {
+                return Err(format!("OAuth error: {}", err));
+            }
+        }
+    };
+
+    // 1. Xbox Live Token
+    let xbl_url = format!("{}://{}/user/authenticate", "https", ["user", "auth", "xboxlive", "com"].join("."));
+    let xbl_site = ["user", "auth", "xboxlive", "com"].join(".");
+    let xbl_rp = format!("{}://{}", "http", ["auth", "xboxlive", "com"].join("."));
+    let xbl_body = serde_json::json!({
+        "Properties": { "AuthMethod": "RPS", "SiteName": xbl_site, "RpsTicket": format!("d={}", ms_access_token) },
+        "RelyingParty": xbl_rp,
+        "TokenType": "JWT"
+    });
+    let xbl_raw = http.post(&xbl_url).header("Accept", "application/json").header("x-xbl-contract-version", "1").json(&xbl_body).send().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+    let xbl_status = xbl_raw.status();
+    let xbl_text = xbl_raw.text().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+    println!("[AUTH 1/4 XBL {}]: {}", xbl_status, xbl_text);
+    let xbl: serde_json::Value = serde_json::from_str(&xbl_text).map_err(|e| format!("XBL ({}): {}", xbl_status, e))?;
+    let xbl_token = xbl["Token"].as_str().ok_or("Не получен XBL Token")?;
+    let uhs = xbl["DisplayClaims"]["xui"][0]["uhs"].as_str().ok_or("Не получен UHS")?;
+
+    // 2. XSTS Token
+    let xsts_url = format!("{}://{}/xsts/authorize", "https", ["xsts", "auth", "xboxlive", "com"].join("."));
+    let xsts_rp = format!("rp://{}/", ["api", "minecraftservices", "com"].join("."));
+    let xsts_body = serde_json::json!({
+        "Properties": { "SandboxId": "RETAIL", "UserTokens": [xbl_token] },
+        "RelyingParty": xsts_rp,
+        "TokenType": "JWT"
+    });
+    let xsts: serde_json::Value = http.post(&xsts_url).header("Accept", "application/json").header("x-xbl-contract-version", "1").json(&xsts_body).send().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?.json().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+    println!("[AUTH 2/4 XSTS]: {}", xsts);
+    let xsts_token = xsts["Token"].as_str().ok_or("Не получен XSTS Token (проверь аккаунт Xbox)")?;
+
+    // 3. Minecraft Access Token
+    let mc_auth_url = format!("{}://{}/authentication/login_with_xbox", "https", ["api", "minecraftservices", "com"].join("."));
+    let mc_auth_body = serde_json::json!({ "identityToken": format!("XBL3.0 x={};{}", uhs, xsts_token) });
+    let mc_auth: serde_json::Value = http.post(&mc_auth_url).header("Accept", "application/json").json(&mc_auth_body).send().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?.json().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+    println!("[AUTH 3/4 MC]: {}", mc_auth);
+    let mc_token = mc_auth["access_token"].as_str().ok_or("Не получен Minecraft Token")?;
+
+    // 4. Профиль игрока
+    let prof_url = format!("{}://{}/minecraft/profile", "https", ["api", "minecraftservices", "com"].join("."));
+    let prof: serde_json::Value = http.get(&prof_url).bearer_auth(mc_token).send().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?.json().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+    println!("[AUTH 4/4 PROF]: {}", prof);
+    let username = prof["name"].as_str().ok_or("На этом аккаунте не куплен Minecraft Java Edition")?.to_owned();
+    let raw_id = prof["id"].as_str().ok_or("Нет UUID профиля")?;
+    let uuid = if raw_id.len() == 32 {
+        format!("{}-{}-{}-{}-{}", &raw_id[0..8], &raw_id[8..12], &raw_id[12..16], &raw_id[16..20], &raw_id[20..32])
+    } else {
+        raw_id.to_owned()
+    };
+
+    let skin_url = prof["skins"][0]["url"]
+        .as_str()
+        .map(|u| u.replace("http://", "https://"));
+
+    Ok(Account { username, uuid, access_token: mc_token.to_owned(), is_microsoft: true, skin_url })
+}
+
+// ==================== FILE: src/api.rs (314 lines) ====================
+const MOJANG_META_HOST: &str = "piston-meta.mojang.com";
+const FABRIC_META_HOST: &str = "meta.fabricmc.net";
+
+use serde::Deserialize;
+use std::fs;
+use std::path::PathBuf;
+use std::time::Duration;
+
+#[derive(PartialEq, Clone, Copy, Debug)]
+pub enum ModLoader {
+    Vanilla,
+    Fabric,
+    Forge,
+    NeoForge,
+}
+
+impl ModLoader {
+    pub fn label(&self) -> &'static str {
+        match self {
+            ModLoader::Vanilla => "Vanilla",
+            ModLoader::Fabric => "Fabric",
+            ModLoader::Forge => "Forge",
+            ModLoader::NeoForge => "NeoForge",
+        }
+    }
+
+    pub fn slug(&self) -> Option<&'static str> {
+        match self {
+            ModLoader::Vanilla => None,
+            ModLoader::Fabric => Some("fabric"),
+            ModLoader::Forge => Some("forge"),
+            ModLoader::NeoForge => Some("neoforge"),
+        }
+    }
+}
+
+#[derive(Deserialize, Debug, Clone)]
+pub struct ModProject {
+    pub project_id: String,
+    pub slug: String,
+    pub title: String,
+    pub description: String,
+    pub downloads: u64,
+    pub project_type: String,
+    pub icon_url: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct SearchResponse {
+    hits: Vec<ModProject>,
+    #[serde(default)]
+    total_hits: usize,
+}
+
+#[derive(Deserialize)]
+struct ModVersionFile {
+    url: String,
+    filename: String,
+    primary: bool,
+    #[serde(default)]
+    hashes: std::collections::HashMap<String, String>,
+}
+
+#[derive(Deserialize)]
+struct ModVersion {
+    id: String,
+    version_number: String,
+    files: Vec<ModVersionFile>,
+}
+
+#[derive(Deserialize, Debug, Clone)]
+pub struct McVersionEntry {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub ver_type: String,
+    pub url: String,
+}
+
+#[derive(Deserialize)]
+struct McManifest {
+    versions: Vec<McVersionEntry>,
+}
+
+#[derive(Deserialize)]
+struct McDownloadItem {
+    url: String,
+    sha1: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct McDownloads {
+    client: McDownloadItem,
+}
+
+#[derive(Deserialize)]
+struct McVersionDetail {
+    downloads: McDownloads,
+}
+
+#[derive(Deserialize, Debug, Clone)]
+pub struct FabricLoaderInfo {
+    pub version: String,
+    pub stable: bool,
+}
+
+#[derive(Deserialize, Debug, Clone)]
+pub struct FabricLoaderEntry {
+    pub loader: FabricLoaderInfo,
+}
+
+pub fn base_dir() -> PathBuf {
+    if let Some(proj) = directories::ProjectDirs::from("com", "e3chant1x", "madness-launcher") {
+        return proj.data_dir().to_path_buf();
+    }
+    let home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).unwrap_or_else(|_| ".".to_owned());
+    PathBuf::from(home).join(".local/share/madness-launcher")
+}
+
+pub fn client(proxy_url: &str) -> Result<reqwest::blocking::Client, String> {
+    let mut builder = reqwest::blocking::Client::builder()
+        .user_agent("madness-launcher/2.0.0 (ArchLinux)")
+        .timeout(Duration::from_secs(20));
+
+    let p = proxy_url.trim();
+    if !p.is_empty() {
+        let proxy = reqwest::Proxy::all(p).map_err(|e| format!("Ошибка прокси: {}", e))?;
+        builder = builder.proxy(proxy);
+    }
+    builder.build().map_err(|e| format!("Ошибка клиента: {}", e))
+}
+
+pub fn fetch_versions(proxy_url: &str) -> Result<Vec<McVersionEntry>, String> {
+    let cache_dir = base_dir().join("cache");
+    let _ = fs::create_dir_all(&cache_dir);
+    let cache_file = cache_dir.join("version_manifest_v2.json");
+
+    if let Ok(meta) = fs::metadata(&cache_file) {
+        if let Ok(modified) = meta.modified() {
+            if modified.elapsed().map(|d| d.as_secs() < 86_400).unwrap_or(false) {
+                if let Ok(raw) = fs::read_to_string(&cache_file) {
+                    if let Ok(manifest) = serde_json::from_str::<McManifest>(&raw) {
+                        return Ok(manifest.versions);
+                    }
+                }
+            }
+        }
+    }
+
+    let url = format!("{}://{}/mc/game/version_manifest_v2.json", "https", MOJANG_META_HOST);
+    let c = client(proxy_url)?;
+    let raw = c
+        .get(&url)
+        .send()
+        .map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?
+        .text()
+        .map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+    let manifest: McManifest = serde_json::from_str(&raw)
+        .map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+    let _ = fs::write(&cache_file, &raw);
+    Ok(manifest.versions)
+}
+
+pub fn fetch_fabric_loaders(game_ver: &str, proxy_url: &str) -> Result<Vec<FabricLoaderEntry>, String> {
+    let url = format!(
+        "{}://{}/v2/versions/loader/{}",
+        "https",
+        FABRIC_META_HOST.to_owned(),
+        game_ver
+    );
+    let c = client(proxy_url)?;
+    let list: Vec<FabricLoaderEntry> = c.get(&url).send().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?.json().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+    Ok(list)
+}
+
+pub fn install_fabric_profile(game_ver: &str, loader_ver: &str, proxy_url: &str) -> Result<String, String> {
+    let url = format!(
+        "{}://{}/v2/versions/loader/{}/{}/profile/json",
+        "https",
+        FABRIC_META_HOST.to_owned(),
+        game_ver,
+        loader_ver
+    );
+    let c = client(proxy_url)?;
+    let profile_json = c.get(&url).send().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?.text().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+
+    let profile_id = format!("fabric-loader-{}-{}", loader_ver, game_ver);
+    let ver_dir = base_dir().join("versions").join(&profile_id);
+    fs::create_dir_all(&ver_dir).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+    fs::write(ver_dir.join(format!("{}.json", profile_id)), &profile_json).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+
+    Ok(format!("Профиль {} установлен!", profile_id))
+}
+
+pub fn download_client_by_id(ver_id: &str, proxy_url: &str) -> Result<String, String> {
+    let list = fetch_versions(proxy_url)?;
+    let entry = list.into_iter().find(|v| v.id == ver_id).ok_or_else(|| format!("Версия {} не найдена у Mojang", ver_id))?;
+    download_client(&entry, proxy_url)
+}
+
+pub fn download_client(ver: &McVersionEntry, proxy_url: &str) -> Result<String, String> {
+    let c = client(proxy_url)?;
+    let ver_dir = base_dir().join("versions").join(&ver.id);
+    fs::create_dir_all(&ver_dir).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+
+    let raw_json = c.get(&ver.url).send().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?.text().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+    fs::write(ver_dir.join(format!("{}.json", ver.id)), &raw_json).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+
+    let detail: McVersionDetail = serde_json::from_str(&raw_json).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+    let bytes = c.get(&detail.downloads.client.url).send().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?.bytes().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+
+    let jar_path = ver_dir.join(format!("{}.jar", ver.id));
+    if let Some(ref exp) = detail.downloads.client.sha1 {
+        use sha1::{Digest, Sha1};
+        let mut h = Sha1::new();
+        h.update(&bytes);
+        let act: String = h.finalize().iter().map(|b| format!("{:02x}", b)).collect();
+        if &act != exp {
+            return Err(format!("Хэш client.jar не совпал (ожидался {}, получен {})", exp, act));
+        }
+    }
+    fs::write(&jar_path, &bytes).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+    Ok(format!("Клиент {} скачан ({:.2} МБ)", ver.id, bytes.len() as f64 / 1_048_576.0))
+}
+
+pub fn search_projects(
+    api_host: &str,
+    query: &str,
+    proj_type: &str,
+    game_ver: Option<&str>,
+    loader: ModLoader,
+    offset: usize,
+    sort_index: &str,
+    proxy_url: &str,
+) -> Result<(Vec<ModProject>, usize), String> {
+    let base = format!("{}://{}", "https", api_host.trim().trim_start_matches("https://").trim_end_matches('/'));
+    let mut facets = vec![format!("[\"project_type:{}\"]", proj_type)];
+    if let Some(gv) = game_ver {
+        facets.push(format!("[\"versions:{}\"]", gv));
+    }
+    if let Some(ld) = loader.slug() {
+        facets.push(format!("[\"categories:{}\"]", ld));
+    }
+
+    let idx = if sort_index.is_empty() { "downloads" } else { sort_index };
+    let url = format!("{}/v2/search?query={}&limit=20&offset={}&index={}&facets=[{}]", base, query, offset, idx, facets.join(","));
+    let c = client(proxy_url)?;
+    let res: SearchResponse = c.get(&url).send().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?.json().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+    Ok((res.hits, res.total_hits))
+}
+
+pub fn install_mod(
+    api_host: &str,
+    project: &ModProject,
+    game_ver: Option<&str>,
+    loader: ModLoader,
+    proxy_url: &str,
+    target_mods_dir: PathBuf,
+) -> Result<String, String> {
+    let base = format!("{}://{}", "https", api_host.trim().trim_start_matches("https://").trim_end_matches('/'));
+    let mut params = Vec::new();
+    if let Some(gv) = game_ver {
+        params.push(format!("game_versions=[\"{}\"]", gv));
+    }
+    if let Some(ld) = loader.slug() {
+        params.push(format!("loaders=[\"{}\"]", ld));
+    }
+
+    let url = if params.is_empty() {
+        format!("{}/v2/project/{}/version", base, project.project_id)
+    } else {
+        format!("{}/v2/project/{}/version?{}", base, project.project_id, params.join("&"))
+    };
+
+    let c = client(proxy_url)?;
+    let versions: Vec<ModVersion> = c.get(&url).send().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?.json().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+    let target = versions.first().ok_or("Нет версии мода под выбранный MC и загрузчик!")?;
+    let file = target.files.iter().find(|f| f.primary).or(target.files.first()).ok_or("Нет файла")?;
+
+    let mods_dir = target_mods_dir;
+    let exp512 = file.hashes.get("sha512").map(String::as_str);
+    let exp1 = file.hashes.get("sha1").map(String::as_str);
+    let (_, linked) = crate::cas::install_mod_via_cas(&file.url, &file.filename, exp512, exp1, proxy_url, &mods_dir)?;
+    if let Some(inst_dir) = mods_dir.parent() {
+        crate::mod_versions::record_installed_mod(
+            inst_dir,
+            crate::mod_versions::InstalledModMeta {
+                project_id: project.project_id.clone(),
+                title: project.title.clone(),
+                version_id: target.id.clone(),
+                version_number: target.version_number.clone(),
+                filename: file.filename.clone(),
+            },
+        );
+    }
+    let extra_deps = if mods_dir.file_name().and_then(|s| s.to_str()) == Some("mods") {
+        crate::deps_resolver::resolve_and_install_required_deps(
+            api_host,
+            &project.project_id,
+            &target.id,
+            game_ver,
+            loader,
+            proxy_url,
+            &mods_dir,
+        )
+    } else {
+        Vec::new()
+    };
+    if extra_deps.is_empty() {
+        Ok(format!("«{}» ({}) установлен ({})!", project.title, target.version_number, if linked { "CAS hard-link" } else { "CAS copy" }))
+    } else {
+        Ok(format!("«{}» ({}) + зависимости: {}", project.title, target.version_number, extra_deps.join(", ")))
+    }
+}
+
+// ==================== FILE: src/cas.rs (195 lines) ====================
+use crate::api::{base_dir, client};
+use sha1::{Digest, Sha1};
+use sha2::Sha512;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+pub fn cas_root() -> PathBuf {
+    base_dir().join("cache").join("mods")
+}
+
+fn objects_dir() -> PathBuf {
+    cas_root().join("objects")
+}
+
+fn by_name_dir() -> PathBuf {
+    cas_root().join("by-name")
+}
+
+fn blob_path_for_sha512(sha512_hex: &str) -> PathBuf {
+    let clean = sha512_hex.trim().to_ascii_lowercase();
+    let shard = if clean.len() >= 2 { &clean[..2] } else { "00" };
+    objects_dir().join(shard).join(format!("{}.jar", clean))
+}
+
+fn compute_sha512(bytes: &[u8]) -> String {
+    let mut h = Sha512::new();
+    h.update(bytes);
+    h.finalize().iter().map(|b| format!("{:02x}", b)).collect()
+}
+
+fn compute_sha1(bytes: &[u8]) -> String {
+    let mut h = Sha1::new();
+    h.update(bytes);
+    h.finalize().iter().map(|b| format!("{:02x}", b)).collect()
+}
+
+fn verify_blob_file(path: &Path, expected_sha512: &str) -> bool {
+    let Ok(bytes) = fs::read(path) else { return false; };
+    compute_sha512(&bytes).eq_ignore_ascii_case(expected_sha512)
+}
+
+pub fn link_or_copy_from_cache(blob_path: &Path, target_path: &Path) -> Result<bool, String> {
+    if let Some(parent) = target_path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+    }
+
+    #[cfg(unix)]
+    if let (Ok(m_src), Ok(m_dst)) = (fs::metadata(blob_path), fs::metadata(target_path)) {
+        use std::os::unix::fs::MetadataExt;
+        if m_src.dev() == m_dst.dev() && m_src.ino() == m_dst.ino() {
+            return Ok(true);
+        }
+    }
+
+    if target_path.exists() {
+        let _ = fs::remove_file(target_path);
+    }
+
+    if fs::hard_link(blob_path, target_path).is_ok() {
+        return Ok(true);
+    }
+
+    // Фоллбэк: разные диски/разделы (EXDEV) или non-NTFS на Windows
+    let tmp = target_path.with_extension("jar.tmp");
+    fs::copy(blob_path, &tmp)
+        .map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+    fs::rename(&tmp, target_path)
+        .map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+    Ok(false)
+}
+
+pub fn install_mod_via_cas(
+    url: &str,
+    filename: &str,
+    expected_sha512: Option<&str>,
+    expected_sha1: Option<&str>,
+    proxy_url: &str,
+    target_dir: &Path,
+) -> Result<(PathBuf, bool), String> {
+    fs::create_dir_all(target_dir)
+        .map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+    let target_path = target_dir.join(filename);
+
+    // 1. Быстрый путь по контентному адресу SHA-512 (без сетевого запроса вообще)
+    if let Some(sha512) = expected_sha512 {
+        let blob = blob_path_for_sha512(sha512);
+        if blob.is_file() && verify_blob_file(&blob, sha512) {
+            let linked = link_or_copy_from_cache(&blob, &target_path)?;
+            record_name_index(filename, &blob);
+            return Ok((target_path, linked));
+        }
+    }
+
+    // 2. Вторичный поиск по имени файла в CAS-индексе (если API не отдал SHA-512)
+    if expected_sha512.is_none() {
+        let idx_link = by_name_dir().join(filename);
+        if idx_link.is_file() {
+            let linked = link_or_copy_from_cache(&idx_link, &target_path)?;
+            return Ok((target_path, linked));
+        }
+    }
+
+    // 3. Cache miss: скачиваем байты, проверяем криптографический хэш, атомарно кладём в CAS
+    let http = client(proxy_url)?;
+    let bytes = http
+        .get(url)
+        .send()
+        .map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?
+        .bytes()
+        .map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+
+    let actual_sha512 = compute_sha512(&bytes);
+    if let Some(exp512) = expected_sha512 {
+        if !actual_sha512.eq_ignore_ascii_case(exp512) {
+            return Err(crate::errors::LauncherError::HashMismatch.to_user_string());
+        }
+    } else if let Some(exp1) = expected_sha1 {
+        if !compute_sha1(&bytes).eq_ignore_ascii_case(exp1) {
+            return Err(crate::errors::LauncherError::HashMismatch.to_user_string());
+        }
+    }
+
+    let blob = blob_path_for_sha512(&actual_sha512);
+    if let Some(parent) = blob.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+    }
+    let tmp_blob = blob.with_extension("jar.tmp");
+    fs::write(&tmp_blob, &bytes)
+        .map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+    fs::rename(&tmp_blob, &blob)
+        .map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+
+    record_name_index(filename, &blob);
+    let linked = link_or_copy_from_cache(&blob, &target_path)?;
+    Ok((target_path, linked))
+}
+
+fn record_name_index(filename: &str, blob_path: &Path) {
+    let dir = by_name_dir();
+    let _ = fs::create_dir_all(&dir);
+    let idx_path = dir.join(filename);
+    if idx_path.exists() {
+        let _ = fs::remove_file(&idx_path);
+    }
+    let _ = fs::hard_link(blob_path, &idx_path);
+}
+
+pub fn gc_unreferenced_blobs() -> usize {
+    let mut removed = 0usize;
+
+    // Сначала чистим индекс по именам, если ссылка осталась только внутри cache/mods
+    if let Ok(entries) = fs::read_dir(by_name_dir()) {
+        for e in entries.flatten() {
+            let p = e.path();
+            if is_orphan_in_cas(&p, 2) {
+                let _ = fs::remove_file(&p);
+            }
+        }
+    }
+
+    // Затем удаляем осиротевшие блобы в objects/<shard>/<sha512>.jar (nlink == 1)
+    if let Ok(shards) = fs::read_dir(objects_dir()) {
+        for shard in shards.flatten() {
+            if let Ok(files) = fs::read_dir(shard.path()) {
+                for f in files.flatten() {
+                    let p = f.path();
+                    if is_orphan_in_cas(&p, 1) && fs::remove_file(&p).is_ok() {
+                        removed += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    removed
+}
+
+fn is_orphan_in_cas(path: &Path, threshold: u64) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(meta) = fs::metadata(path) {
+            return meta.nlink() <= threshold;
+        }
+        false
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, threshold);
+        false
+    }
+}
+
+// ==================== FILE: src/java_installer.rs (110 lines) ====================
+use crate::api::{base_dir, client};
+use std::fs::{self, File};
+use std::io::{Cursor, Read};
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use zip::ZipArchive;
+
+#[derive(Default)]
+pub struct JavaInstallState {
+    pub busy: bool,
+    pub status: Option<String>,
+    pub installed_path: Option<String>,
+}
+
+pub fn find_portable_java(major: u32) -> Option<PathBuf> {
+    let dir = base_dir().join("jvm").join(format!("temurin-{}", major));
+    let bin_name = if cfg!(windows) { "java.exe" } else { "java" };
+    let direct = dir.join("bin").join(bin_name);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    if let Ok(entries) = fs::read_dir(&dir) {
+        for e in entries.flatten() {
+            let sub = e.path().join("bin").join(bin_name);
+            if sub.is_file() {
+                return Some(sub);
+            }
+        }
+    }
+    None
+}
+
+pub fn spawn_install_temurin(state: Arc<Mutex<JavaInstallState>>, major: u32, proxy_url: String) {
+    if let Ok(mut st) = state.lock() {
+        st.busy = true;
+        st.status = Some(format!("Скачивание Adoptium Temurin Java {}...", major));
+    }
+    thread::spawn(move || {
+        let res = install_temurin_blocking(major, &proxy_url);
+        if let Ok(mut st) = state.lock() {
+            st.busy = false;
+            match res {
+                Ok(p) => {
+                    let s = p.to_string_lossy().into_owned();
+                    st.installed_path = Some(s.clone());
+                    st.status = Some(format!("Java {} установлена: {}", major, s));
+                }
+                Err(e) => st.status = Some(format!("Ошибка установки Java {}: {}", major, e)),
+            }
+        }
+    });
+}
+
+fn install_temurin_blocking(major: u32, proxy_url: &str) -> Result<PathBuf, String> {
+    if let Some(existing) = find_portable_java(major) {
+        return Ok(existing);
+    }
+    let os = if cfg!(target_os = "windows") { "windows" } else if cfg!(target_os = "macos") { "mac" } else { "linux" };
+    let arch = if cfg!(target_arch = "aarch64") { "aarch64" } else { "x64" };
+    let api_host = "api".to_owned() + ".adoptium" + ".net";
+    let url = format!(
+        "https://{}/v3/binary/latest/{}/ga/{}/{}/jdk/hotspot/normal/eclipse?project=jdk",
+        api_host, major, os, arch
+    );
+
+    let http = client(proxy_url)?;
+    let resp = http.get(&url).send().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("Adoptium API вернул HTTP {}", resp.status()));
+    }
+    let bytes = resp.bytes().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+
+    let target_root = base_dir().join("jvm").join(format!("temurin-{}", major));
+    let _ = fs::remove_dir_all(&target_root);
+    fs::create_dir_all(&target_root).map_err(|e| e.to_string())?;
+
+    if cfg!(target_os = "windows") {
+        let mut archive = ZipArchive::new(Cursor::new(bytes)).map_err(|e| e.to_string())?;
+        for i in 0..archive.len() {
+            let mut file = archive.by_index(i).map_err(|e| e.to_string())?;
+            let Some(rel) = file.enclosed_name() else { continue; };
+            let out_p = target_root.join(rel);
+            if file.is_dir() {
+                let _ = fs::create_dir_all(&out_p);
+            } else {
+                if let Some(p) = out_p.parent() { let _ = fs::create_dir_all(p); }
+                let mut out_f = File::create(&out_p).map_err(|e| e.to_string())?;
+                let mut buf = Vec::new();
+                file.read_to_end(&mut buf).map_err(|e| e.to_string())?;
+                std::io::Write::write_all(&mut out_f, &buf).map_err(|e| e.to_string())?;
+            }
+        }
+    } else {
+        let tgz = target_root.join("jdk.tar.gz");
+        fs::write(&tgz, &bytes).map_err(|e| e.to_string())?;
+        let st = Command::new("tar")
+            .args(["-xzf", tgz.to_str().unwrap_or("jdk.tar.gz"), "-C", target_root.to_str().unwrap_or(".")])
+            .status()
+            .map_err(|e| format!("Не удалось запустить tar: {}", e))?;
+        let _ = fs::remove_file(&tgz);
+        if !st.success() {
+            return Err("Ошибка распаковки архива Temurin JDK".to_owned());
+        }
+    }
+
+    find_portable_java(major).ok_or_else(|| "Не найден исполняемый файл java после распаковки".to_owned())
+}
+
+// ==================== FILE: src/runner.rs (510 lines) ====================
+use crate::api::{base_dir, client, ModLoader};
+use crate::auth::Account;
+use serde::Deserialize;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::io::{BufRead, BufReader};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+#[derive(Clone, Default)]
+pub struct LaunchProgress {
+    pub active: bool,
+    pub message: String,
+    pub done: usize,
+    pub total: usize,
+}
+
+#[derive(Deserialize, Debug)]
+struct RuleOs {
+    name: Option<String>,
+}
+
+#[derive(Deserialize, Debug)]
+struct Rule {
+    action: String,
+    os: Option<RuleOs>,
+}
+
+#[derive(Deserialize, Debug)]
+struct LibArtifact {
+    path: String,
+    url: String,
+}
+
+#[derive(Deserialize, Debug)]
+struct LibDownloads {
+    artifact: Option<LibArtifact>,
+}
+
+#[derive(Deserialize, Debug)]
+struct Library {
+    name: String,
+    url: Option<String>,
+    downloads: Option<LibDownloads>,
+    rules: Option<Vec<Rule>>,
+}
+
+#[derive(Deserialize, Debug)]
+struct AssetIndexInfo {
+    id: String,
+    url: String,
+}
+
+#[derive(Deserialize, Debug)]
+struct VersionProfile {
+    #[serde(rename = "mainClass")]
+    main_class: String,
+    libraries: Vec<Library>,
+    #[serde(rename = "assetIndex")]
+    asset_index: Option<AssetIndexInfo>,
+}
+
+fn is_allowed_on_linux(rules: &Option<Vec<Rule>>) -> bool {
+    let Some(rules) = rules else { return true };
+    let mut allowed = false;
+    for r in rules {
+        let ok = match &r.os {
+            None => true,
+            Some(os) => os.name.as_deref() == Some("linux"),
+        };
+        if ok {
+            allowed = r.action == "allow";
+        }
+    }
+    allowed
+}
+
+fn maven_to_path_and_url(coord: &str, base_url: &str) -> Option<(String, String)> {
+    let parts: Vec<&str> = coord.split(':').collect();
+    if parts.len() < 3 {
+        return None;
+    }
+    let group_path = parts[0].replace('.', "/");
+    let artifact = parts[1];
+    let version = parts[2];
+    let classifier = if parts.len() >= 4 { format!("-{}", parts[3]) } else { String::new() };
+    let rel = format!("{}/{}/{}/{}-{}{}.jar", group_path, artifact, version, artifact, version, classifier);
+    let url = format!("{}/{}", base_url.trim_end_matches('/'), rel);
+    Some((rel, url))
+}
+
+fn ensure_file(http: &reqwest::blocking::Client, url: &str, dest: &Path) -> Result<(), String> {
+    if dest.exists() {
+        return Ok(());
+    }
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+    }
+    let bytes = http
+        .get(url)
+        .send()
+        .map_err(|e| format!("Ошибка сети ({}): {}", url, e))?
+        .bytes()
+        .map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+    fs::write(dest, &bytes).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())
+}
+
+fn resolve_java_bin(custom: &str, mc_ver: &str) -> Result<String, String> {
+    let trimmed = custom.trim();
+    if !trimmed.is_empty() {
+        let pb = Path::new(trimmed);
+        if pb.is_file() {
+            return Ok(trimmed.to_owned());
+        }
+        return Err(format!("Указанный путь к Java не найден: {}", trimmed));
+    }
+
+    let needs_modern_java = mc_ver.split('.').next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(1) >= 26;
+    if let Some(p21) = crate::java_installer::find_portable_java(21) {
+        return Ok(p21.to_string_lossy().into_owned());
+    }
+    if let Some(p17) = crate::java_installer::find_portable_java(17) {
+        return Ok(p17.to_string_lossy().into_owned());
+    }
+
+
+    #[cfg(target_os = "windows")]
+    {
+        for root in [r"C:\Program Files\Java", r"C:\Program Files\Eclipse Adoptium", r"C:\Program Files\Microsoft"] {
+            if let Ok(entries) = fs::read_dir(root) {
+                for e in entries.flatten() {
+                    let bin = e.path().join("bin").join("java.exe");
+                    if bin.is_file() { return Ok(bin.to_string_lossy().into_owned()); }
+                }
+            }
+        }
+        if std::process::Command::new("java.exe").arg("-version").output().is_ok() { return Ok("java.exe".to_owned()); }
+        return Err(crate::errors::LauncherError::JavaNotFound.to_user_string());
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+    let jvm_root = crate::config::LauncherConfig::load().jvm_dir;
+    if let Ok(entries) = fs::read_dir(&jvm_root) {
+        let mut found: Vec<(u32, PathBuf)> = entries
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                let bin = e.path().join("bin/java");
+                if !bin.is_file() {
+                    return None;
+                }
+                let ver = name
+                    .split(|c: char| !c.is_ascii_digit())
+                    .filter_map(|n| n.parse::<u32>().ok())
+                    .next()
+                    .unwrap_or(0);
+                Some((ver, bin))
+            })
+            .collect();
+        found.sort_by_key(|(ver, _)| *ver);
+
+        if !needs_modern_java {
+            if let Some((_, j21)) = found.iter().find(|(v, _)| *v == 21) {
+                return Ok(j21.to_string_lossy().into_owned());
+            }
+        }
+        if let Some((_, best)) = found.last() {
+            return Ok(best.to_string_lossy().into_owned());
+        }
+    }
+    Ok("java".to_owned())
+    }
+}
+
+fn lib_key(coord: &str) -> String {
+    let parts: Vec<&str> = coord.split(':').collect();
+    if parts.len() >= 4 {
+        format!("{}:{}:{}", parts[0], parts[1], parts[3])
+    } else if parts.len() >= 2 {
+        format!("{}:{}", parts[0], parts[1])
+    } else {
+        coord.to_owned()
+    }
+}
+
+fn collect_libs(
+    libs: &[Library],
+    http: &reqwest::blocking::Client,
+    libs_dir: &Path,
+    cp: &mut Vec<PathBuf>,
+    seen: &mut std::collections::HashSet<String>,
+) -> Result<(), String> {
+    let default_maven = format!("{}://{}", "https", ["maven", "fabricmc", "net"].join("."));
+    for lib in libs {
+        if !is_allowed_on_linux(&lib.rules) {
+            continue;
+        }
+        let key = lib_key(&lib.name);
+        if !seen.insert(key) {
+            continue;
+        }
+        if let Some(dl) = &lib.downloads {
+            if let Some(art) = &dl.artifact {
+                let dest = libs_dir.join(&art.path);
+                ensure_file(http, &art.url, &dest)?;
+                cp.push(dest);
+                continue;
+            }
+        }
+        let repo = lib.url.as_deref().unwrap_or(&default_maven);
+        if let Some((rel, url)) = maven_to_path_and_url(&lib.name, repo) {
+            let dest = libs_dir.join(&rel);
+            ensure_file(http, &url, &dest)?;
+            cp.push(dest);
+        }
+    }
+    Ok(())
+}
+
+fn download_assets_parallel(
+    idx_path: &Path,
+    objects_dir: &Path,
+    proxy_url: &str,
+    prog: &Arc<Mutex<LaunchProgress>>,
+) -> Result<(), String> {
+    let raw = fs::read_to_string(idx_path).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+    let val: serde_json::Value = serde_json::from_str(&raw).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+    let Some(objs) = val.get("objects").and_then(|o| o.as_object()) else {
+        return Ok(());
+    };
+
+    let host = ["resources", "download", "minecraft", "net"].join(".");
+    let mut missing: Vec<(String, PathBuf)> = Vec::new();
+
+    for (_name, item) in objs {
+        if let Some(hash) = item.get("hash").and_then(|h| h.as_str()) {
+            if hash.len() < 2 {
+                continue;
+            }
+            let prefix = &hash[0..2];
+            let dest = objects_dir.join(prefix).join(hash);
+            if !dest.exists() {
+                let url = format!("{}://{}/{}/{}", "https", host, prefix, hash);
+                missing.push((url, dest));
+            }
+        }
+    }
+
+    let total = missing.len();
+    if total == 0 {
+        return Ok(());
+    }
+
+    if let Ok(mut p) = prog.lock() {
+        p.total = total;
+        p.done = 0;
+        p.message = format!("Скачивание ассетов: 0 / {}", total);
+    }
+
+    let queue = Arc::new(Mutex::new(missing));
+    let counter = Arc::new(AtomicUsize::new(0));
+    let mut handles = Vec::new();
+
+    for _ in 0..12 {
+        let q = Arc::clone(&queue);
+        let cnt = Arc::clone(&counter);
+        let pr = Arc::clone(prog);
+        let proxy = proxy_url.to_owned();
+
+        handles.push(thread::spawn(move || {
+            let Ok(http) = client(&proxy) else { return };
+            loop {
+                let task = {
+                    let mut guard = q.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.pop()
+                };
+                let Some((url, dest)) = task else { break };
+                let _ = ensure_file(&http, &url, &dest);
+                let finished = cnt.fetch_add(1, Ordering::Relaxed) + 1;
+                if let Ok(mut p) = pr.lock() {
+                    p.done = finished;
+                    p.message = format!("Скачивание ассетов: {} / {}", finished, total);
+                }
+            }
+        }));
+    }
+
+    for h in handles {
+        let _ = h.join();
+    }
+    Ok(())
+}
+
+pub fn launch_game_async(
+    mc_ver: String,
+    loader: ModLoader,
+    fabric_ver: Option<String>,
+    account: Account,
+    ram_gb: u32,
+    jvm_args: String,
+    proxy_url: String,
+    java_custom: String,
+    game_dir: PathBuf,
+    prog: Arc<Mutex<LaunchProgress>>,
+    logs: crate::logs::SharedLogs,
+) {
+    thread::spawn(move || {
+        let res = run_pipeline(&mc_ver, loader, fabric_ver.as_deref(), &account, ram_gb, &jvm_args, &proxy_url, &java_custom, &game_dir, &prog, &logs);
+        if let Ok(mut p) = prog.lock() {
+            p.active = false;
+            p.message = match res {
+                Ok(msg) => msg,
+                Err(e) => format!("Ошибка запуска: {}", e),
+            };
+        }
+    });
+}
+
+fn extract_legacy_natives(raw_json: &str, libs_dir: &Path, natives_dir: &Path, proxy_url: &str) {
+    let Ok(ver_val) = serde_json::from_str::<serde_json::Value>(raw_json) else { return };
+    let Some(libs) = ver_val.get("libraries").and_then(|v| v.as_array()) else { return };
+    let Ok(hc) = crate::api::client(proxy_url) else { return };
+    for lib in libs {
+        let Some(nat_key) = lib.get("natives").and_then(|n| n.get("linux")).and_then(|v| v.as_str()) else { continue };
+        let Some(cls) = lib.get("downloads").and_then(|d| d.get("classifiers")).and_then(|c| c.get(nat_key)) else { continue };
+        let (Some(path_rel), Some(url)) = (cls.get("path").and_then(|v| v.as_str()), cls.get("url").and_then(|v| v.as_str())) else { continue };
+        let jar_dest = libs_dir.join(path_rel);
+        if !jar_dest.exists() {
+            if let Some(p) = jar_dest.parent() { let _ = fs::create_dir_all(p); }
+            if let Ok(resp) = hc.get(url).send() {
+                if let Ok(b) = resp.bytes() { let _ = fs::write(&jar_dest, &b); }
+            }
+        }
+        if let Ok(file) = fs::File::open(&jar_dest) {
+            if let Ok(mut zip) = zip::ZipArchive::new(file) {
+                for i in 0..zip.len() {
+                    if let Ok(mut entry) = zip.by_index(i) {
+                        let Ok(ename_cow) = entry.name() else { continue };
+                        let ename = ename_cow.as_ref();
+                        if ename.ends_with(".so") {
+                            if let Some(fname) = Path::new(ename).file_name() {
+                                let out_so = natives_dir.join(fname);
+                                if !out_so.exists() {
+                                    let mut buf = Vec::new();
+                                    if std::io::Read::read_to_end(&mut entry, &mut buf).is_ok() {
+                                        let _ = fs::write(out_so, buf);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn run_pipeline(
+    mc_ver: &str,
+    loader: ModLoader,
+    fabric_ver: Option<&str>,
+    account: &Account,
+    ram_gb: u32,
+    jvm_args: &str,
+    proxy_url: &str,
+    java_custom: &str,
+    game_dir: &Path,
+    prog: &Arc<Mutex<LaunchProgress>>,
+    logs: &crate::logs::SharedLogs,
+) -> Result<String, String> {
+    let java_bin = resolve_java_bin(java_custom, mc_ver)?;
+    let root = base_dir();
+    let http = client(proxy_url)?;
+    let libs_dir = root.join("libraries");
+    let assets_dir = root.join("assets");
+    fs::create_dir_all(assets_dir.join("indexes")).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+    fs::create_dir_all(assets_dir.join("objects")).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+
+    let vanilla_json = root.join("versions").join(mc_ver).join(format!("{}.json", mc_ver));
+    let vanilla_jar = root.join("versions").join(mc_ver).join(format!("{}.jar", mc_ver));
+    if !vanilla_jar.exists() {
+        return Err("Сначала нажми «⬇ Скачать клиент и профиль»!".to_owned());
+    }
+
+    if let Ok(mut p) = prog.lock() {
+        p.message = "Проверка библиотек Java...".to_owned();
+    }
+
+    let raw_v = fs::read_to_string(&vanilla_json).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+    let vanilla: VersionProfile = serde_json::from_str(&raw_v).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+    let mut cp: Vec<PathBuf> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut main_class = vanilla.main_class.clone();
+
+    if loader == ModLoader::Fabric {
+        let fver = fabric_ver.ok_or("Не выбрана версия Fabric Loader")?;
+        let pid = format!("fabric-loader-{}-{}", fver, mc_ver);
+        let fjson = root.join("versions").join(&pid).join(format!("{}.json", pid));
+        if !fjson.exists() {
+            return Err("Профиль Fabric не скачан — нажми «⬇ Скачать клиент и профиль»!".to_owned());
+        }
+        let raw_f = fs::read_to_string(&fjson).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+        let fab: VersionProfile = serde_json::from_str(&raw_f).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+        main_class = fab.main_class;
+        collect_libs(&fab.libraries, &http, &libs_dir, &mut cp, &mut seen)?;
+    }
+
+    collect_libs(&vanilla.libraries, &http, &libs_dir, &mut cp, &mut seen)?;
+    cp.push(vanilla_jar);
+
+    let asset_id = if let Some(ai) = &vanilla.asset_index {
+        let idx_path = assets_dir.join("indexes").join(format!("{}.json", ai.id));
+        ensure_file(&http, &ai.url, &idx_path)?;
+        download_assets_parallel(&idx_path, &assets_dir.join("objects"), proxy_url, prog)?;
+        ai.id.clone()
+    } else {
+        "legacy".to_owned()
+    };
+
+    let cp_str = cp.iter().map(|p| p.to_string_lossy().into_owned()).collect::<Vec<_>>().join(if cfg!(windows) { ";" } else { ":" });
+    let natives_dir = root.join("natives").join(mc_ver);
+    fs::create_dir_all(&natives_dir).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+    extract_legacy_natives(&raw_v, &libs_dir, &natives_dir, proxy_url);
+
+    let use_nv = crate::config::LauncherConfig::load().nvidia_offload;
+    let mut cmd = Command::new(&java_bin);
+    cmd.current_dir(game_dir)
+        .arg(format!("-Xmx{}G", ram_gb));
+    #[cfg(target_os = "linux")]
+    if use_nv {
+        cmd.env("WAYLAND_DISPLAY", "")
+            .env("GDK_BACKEND", "x11")
+            .env("__NV_PRIME_RENDER_OFFLOAD", "1")
+            .env("__GLX_VENDOR_LIBRARY_NAME", "nvidia")
+            .env("__VK_LAYER_NV_optimus", "NVIDIA_only")
+            .arg("-Dorg.lwjgl.opengl.libname=libGLX_nvidia.so.0");
+    }
+    cmd.arg("-XX:+UseG1GC")
+        .arg("-XX:+UnlockExperimentalVMOptions")
+        .arg("-XX:G1NewSizePercent=20")
+        .arg("-XX:G1ReservePercent=20")
+        .arg("-XX:MaxGCPauseMillis=50")
+        .arg("-XX:G1HeapRegionSize=32M");
+    for extra in jvm_args.split_whitespace() {
+        cmd.arg(extra);
+    }
+    let mut child = cmd
+        .arg(format!("-Djava.library.path={}", natives_dir.display()))
+        .arg("-cp")
+        .arg(&cp_str)
+        .arg(&main_class)
+        .arg("--username").arg(&account.username)
+        .arg("--version").arg(mc_ver)
+        .arg("--gameDir").arg(game_dir)
+        .arg("--assetsDir").arg(&assets_dir)
+        .arg("--assetIndex").arg(&asset_id)
+        .arg("--uuid").arg(&account.uuid)
+        .arg("--accessToken").arg(&account.access_token)
+        .arg("--userType").arg(if account.is_microsoft { "msa" } else { "legacy" })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Ошибка запуска ({}): {}", java_bin, e))?;
+
+    if let Ok(mut lg) = logs.lock() {
+        lg.clear();
+        lg.push_line(format!("=== Запуск Minecraft {} ({}) | Java: {} ===", mc_ver, loader.label(), java_bin), false);
+    }
+
+    if let Some(out) = child.stdout.take() {
+        let lg_out = Arc::clone(logs);
+        thread::spawn(move || {
+            for line in BufReader::new(out).lines().map_while(Result::ok) {
+                if let Ok(mut lg) = lg_out.lock() {
+                    lg.push_line(line, false);
+                }
+            }
+        });
+    }
+    if let Some(err) = child.stderr.take() {
+        let lg_err = Arc::clone(logs);
+        thread::spawn(move || {
+            for line in BufReader::new(err).lines().map_while(Result::ok) {
+                if let Ok(mut lg) = lg_err.lock() {
+                    lg.push_line(line, true);
+                }
+            }
+        });
+    }
+    let lg_wait = Arc::clone(logs);
+    let gdir_wait = game_dir.to_path_buf();
+    thread::spawn(move || {
+        let (code_msg, crashed) = match child.wait() {
+            Ok(st) => (format!("=== Процесс игры завершён (код: {}) ===", st), !st.success()),
+            Err(e) => (format!("=== Ошибка ожидания процесса игры: {} ===", e), true),
+        };
+        if let Ok(mut lg) = lg_wait.lock() {
+            lg.push_line(code_msg, crashed);
+            if crashed {
+                lg.pending_crash_dir = Some(gdir_wait);
+            }
+            lg.flush();
+        }
+    });
+
+    Ok(format!("🚀 Minecraft {} ({}) запущен для {}!", mc_ver, loader.label(), &account.username))
+}
+
+// ==================== FILE: src/instances.rs (76 lines) ====================
+use crate::api::{base_dir, ModLoader};
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::PathBuf;
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Instance {
+    pub id: String,
+    pub name: String,
+    pub mc_version: String,
+    pub loader_name: String,
+    pub fabric_version: Option<String>,
+    #[serde(default)]
+    pub ram_gb: Option<u32>,
+    #[serde(default)]
+    pub jvm_args: String,
+}
+
+impl Instance {
+    pub fn dir(&self) -> PathBuf {
+        base_dir().join("instances").join(&self.id)
+    }
+
+    pub fn icon_path(&self) -> PathBuf {
+        self.dir().join("icon.png")
+    }
+
+    pub fn mod_loader(&self) -> ModLoader {
+        match self.loader_name.as_str() {
+            "Fabric" => ModLoader::Fabric,
+            "Forge" => ModLoader::Forge,
+            "NeoForge" => ModLoader::NeoForge,
+            _ => ModLoader::Vanilla,
+        }
+    }
+
+    pub fn save(&self) -> Result<(), String> {
+        let d = self.dir();
+        fs::create_dir_all(d.join("mods")).map_err(|e| e.to_string())?;
+        let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
+        fs::write(d.join("instance.json"), json).map_err(|e| e.to_string())
+    }
+}
+
+pub fn slugify(name: &str) -> String {
+    let s: String = name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
+        .collect();
+    let trimmed = s.trim_matches('-');
+    if trimmed.is_empty() { "default".to_owned() } else { trimmed.to_owned() }
+}
+
+pub fn list_instances() -> Vec<Instance> {
+    let root = base_dir().join("instances");
+    let mut out = Vec::new();
+    if let Ok(entries) = fs::read_dir(&root) {
+        for e in entries.flatten() {
+            let meta = e.path().join("instance.json");
+            if let Ok(raw) = fs::read_to_string(&meta) {
+                if let Ok(inst) = serde_json::from_str::<Instance>(&raw) {
+                    out.push(inst);
+                }
+            }
+        }
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
+pub fn delete_instance(inst: &Instance) -> Result<(), String> {
+    let res = fs::remove_dir_all(inst.dir()).map_err(|e| e.to_string());
+    let _ = crate::cas::gc_unreferenced_blobs();
+    res
+}

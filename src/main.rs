@@ -14,6 +14,7 @@ mod mod_versions;
 mod instances;
 mod mrpack;
 mod mrpack_export;
+mod neoforge;
 mod auth;
 mod icons;
 mod java_installer;
@@ -45,6 +46,14 @@ pub enum Tab {
  Settings,
 }
 
+#[derive(Default)]
+pub struct AsyncBootState {
+    pub versions: Option<Vec<McVersionEntry>>,
+    pub fabric: Option<Vec<FabricLoaderEntry>>,
+    pub instances: Option<Vec<Instance>>,
+    pub status: Option<String>,
+}
+
 pub struct MadnessLauncher {
  pub tab: Tab,
  pub menu_open: bool,
@@ -65,6 +74,8 @@ pub struct MadnessLauncher {
  pub inst_conflicts_key: String,
  pub mod_updater: Arc<Mutex<mod_updater::ModUpdaterState>>,
  pub java_installer: Arc<Mutex<java_installer::JavaInstallState>>,
+ pub boot_state: Arc<Mutex<AsyncBootState>>,
+ pub cas_saved_label: String,
  pub java_path: String,
  pub api_host: String,
  pub ms_client_id: String,
@@ -169,18 +180,39 @@ impl Default for MadnessLauncher {
  selected_catalog_ver: HashMap::new(),
  progress: Arc::new(Mutex::new(LaunchProgress::default())),
  logs: Arc::new(Mutex::new(logs::LogStore::default())),
- instances: instances::list_instances(),
+ instances: Vec::new(),
  selected_instance: 0,
  editing_instance: None,
  mod_versions_cache: HashMap::new(),
  new_inst_name: "My Fabric Pack".to_owned(),
  icons: IconCache::default(),
+ boot_state: Arc::new(Mutex::new(AsyncBootState::default())),
+ cas_saved_label: {
+     let (cnt, b) = cas::cas_dedup_stats();
+     format!("CAS: сэкономлено {} ({} дубл.)", cas::format_bytes_human(b), cnt)
+ },
  };
- if let Ok(v) = api::fetch_versions(&app.proxy_url) {
- app.status = format!("Загружено версий Minecraft: {}", v.len());
- app.mc_versions = v;
- }
- app.refresh_fabric();
+ let boot_ref = Arc::clone(&app.boot_state);
+ let proxy_bg = app.proxy_url.clone();
+ std::thread::spawn(move || {
+     let insts = instances::list_instances();
+     if let Ok(mut st) = boot_ref.lock() {
+         st.instances = Some(insts);
+     }
+     let vers = api::fetch_versions(&proxy_bg).unwrap_or_else(|_| vec![
+         McVersionEntry { id: "1.21.4".to_owned(), ver_type: "release".to_owned(), url: String::new() },
+         McVersionEntry { id: "1.21.1".to_owned(), ver_type: "release".to_owned(), url: String::new() },
+         McVersionEntry { id: "1.20.4".to_owned(), ver_type: "release".to_owned(), url: String::new() },
+         McVersionEntry { id: "1.20.1".to_owned(), ver_type: "release".to_owned(), url: String::new() },
+     ]);
+     let first_rel = vers.iter().find(|v| v.ver_type == "release").map(|v| v.id.clone()).unwrap_or_else(|| "1.21.4".to_owned());
+     let fab = api::fetch_fabric_loaders(&first_rel, &proxy_bg).unwrap_or_default();
+     if let Ok(mut st) = boot_ref.lock() {
+         st.status = Some(format!("Готово • версий MC: {}", vers.len()));
+         st.versions = Some(vers);
+         st.fabric = Some(fab);
+     }
+ });
  app
  }
 }

@@ -1,0 +1,1483 @@
+=== PART2_MODS_AND_SOLVERS.txt ===
+
+
+// ==================== FILE: src/mod_versions.rs (159 lines) ====================
+use crate::api::{client, ModLoader};
+use crate::instances::Instance;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::fs;
+use std::path::Path;
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct InstalledModMeta {
+    pub project_id: String,
+    pub title: String,
+    pub version_id: String,
+    pub version_number: String,
+    pub filename: String,
+}
+
+#[derive(Deserialize, Debug, Clone)]
+pub struct RemoteModFile {
+    pub url: String,
+    pub filename: String,
+    pub primary: bool,
+    pub hashes: HashMap<String, String>,
+}
+
+#[derive(Deserialize, Debug, Clone)]
+pub struct RemoteModVersion {
+    pub id: String,
+    pub name: String,
+    pub version_number: String,
+    pub game_versions: Vec<String>,
+    pub loaders: Vec<String>,
+    pub files: Vec<RemoteModFile>,
+}
+
+pub fn load_manifest(inst_dir: &Path) -> HashMap<String, InstalledModMeta> {
+    let p = inst_dir.join("mods_manifest.json");
+    fs::read_to_string(p)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_manifest(inst_dir: &Path, map: &HashMap<String, InstalledModMeta>) -> Result<(), String> {
+    let json = serde_json::to_string_pretty(map).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+    fs::write(inst_dir.join("mods_manifest.json"), json).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())
+}
+
+pub fn record_installed_mod(inst_dir: &Path, meta: InstalledModMeta) {
+    let mut map = load_manifest(inst_dir);
+    map.insert(meta.filename.clone(), meta);
+    let _ = save_manifest(inst_dir, &map);
+}
+
+pub fn fetch_compatible_versions(
+    api_host: &str,
+    project_id: &str,
+    mc_ver: &str,
+    loader: ModLoader,
+    proxy_url: &str,
+) -> Result<Vec<RemoteModVersion>, String> {
+    let base = format!("{}://{}", "https", api_host.trim().trim_start_matches("https://").trim_end_matches('/'));
+    let mut params = vec![format!("game_versions=[\"{}\"]", mc_ver)];
+    if let Some(ld) = loader.slug() {
+        params.push(format!("loaders=[\"{}\"]", ld));
+    }
+    let url = format!("{}/v2/project/{}/version?{}", base, project_id, params.join("&"));
+    let http = client(proxy_url)?;
+    let list: Vec<RemoteModVersion> = http
+        .get(&url)
+        .send()
+        .map_err(|e| format!("Ошибка сети при запросе версий: {}", e))?
+        .json()
+        .map_err(|e| format!("Ошибка ответа API: {}", e))?;
+    if list.is_empty() {
+        return Err(format!("Нет версий мода, совместимых с MC {} ({})", mc_ver, loader.label()));
+    }
+    Ok(list)
+}
+
+pub fn switch_mod_version(
+    inst: &Instance,
+    old_filename: &str,
+    project_id: &str,
+    title: &str,
+    target_ver: &RemoteModVersion,
+    proxy_url: &str,
+) -> Result<String, String> {
+    let file = target_ver
+        .files
+        .iter()
+        .find(|f| f.primary)
+        .or(target_ver.files.first())
+        .ok_or("В выбранной версии нет .jar файла")?;
+
+    let mods_dir = inst.dir().join("mods");
+    let exp512 = file.hashes.get("sha512").map(String::as_str);
+    let exp1 = file.hashes.get("sha1").map(String::as_str);
+    let (_, linked) = crate::cas::install_mod_via_cas(&file.url, &file.filename, exp512, exp1, proxy_url, &mods_dir)?;
+
+    if old_filename != file.filename {
+        let _ = fs::remove_file(mods_dir.join(old_filename));
+        let _ = fs::remove_file(mods_dir.join(format!("{}.disabled", old_filename)));
+        let _ = crate::cas::gc_unreferenced_blobs();
+    }
+
+    let mut manifest = load_manifest(&inst.dir());
+    manifest.remove(old_filename);
+    manifest.insert(
+        file.filename.clone(),
+        InstalledModMeta {
+            project_id: project_id.to_owned(),
+            title: title.to_owned(),
+            version_id: target_ver.id.clone(),
+            version_number: target_ver.version_number.clone(),
+            filename: file.filename.clone(),
+        },
+    );
+    save_manifest(&inst.dir(), &manifest)?;
+
+    Ok(format!("Мод «{}» обновлён до {} ({})", title, target_ver.version_number, if linked { "CAS hard-link" } else { "CAS copy" }))
+}
+
+pub fn install_specific_version(
+    target_dir: &Path,
+    project_id: &str,
+    title: &str,
+    target_ver: &RemoteModVersion,
+    proxy_url: &str,
+    record_to_manifest: bool,
+) -> Result<String, String> {
+    let file = target_ver
+        .files
+        .iter()
+        .find(|f| f.primary)
+        .or(target_ver.files.first())
+        .ok_or("В выбранной версии нет файла")?;
+
+    let exp512 = file.hashes.get("sha512").map(String::as_str);
+    let exp1 = file.hashes.get("sha1").map(String::as_str);
+    let (_, linked) = crate::cas::install_mod_via_cas(&file.url, &file.filename, exp512, exp1, proxy_url, target_dir)?;
+
+    if record_to_manifest {
+        if let Some(inst_dir) = target_dir.parent() {
+            record_installed_mod(
+                inst_dir,
+                InstalledModMeta {
+                    project_id: project_id.to_owned(),
+                    title: title.to_owned(),
+                    version_id: target_ver.id.clone(),
+                    version_number: target_ver.version_number.clone(),
+                    filename: file.filename.clone(),
+                },
+            );
+        }
+    }
+
+    Ok(format!("«{}» ({}) установлен ({})!", title, target_ver.version_number, if linked { "CAS hard-link" } else { "CAS copy" }))
+}
+
+// ==================== FILE: src/deps_resolver.rs (143 lines) ====================
+use crate::api::{client, ModLoader};
+use crate::mod_versions::{load_manifest, record_installed_mod, InstalledModMeta};
+use serde::Deserialize;
+use std::collections::{HashSet, VecDeque};
+use std::path::Path;
+
+const MAX_DEP_DEPTH: usize = 3;
+const MAX_TOTAL_DEPS: usize = 12;
+
+#[derive(Deserialize, Clone, Debug)]
+struct DepItem {
+    project_id: Option<String>,
+    dependency_type: String,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+struct DepFileHashes {
+    sha512: Option<String>,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+struct DepFile {
+    url: String,
+    filename: String,
+    primary: bool,
+    #[serde(default)]
+    hashes: Option<DepFileHashes>,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+struct DepVersion {
+    id: String,
+    project_id: String,
+    version_number: String,
+    files: Vec<DepFile>,
+    #[serde(default)]
+    dependencies: Vec<DepItem>,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+struct ProjectTitle {
+    title: String,
+}
+
+pub fn resolve_and_install_required_deps(
+    api_host: &str,
+    root_project_id: &str,
+    root_version_id: &str,
+    game_ver: Option<&str>,
+    loader: ModLoader,
+    proxy_url: &str,
+    mods_dir: &Path,
+) -> Vec<String> {
+    let mut installed_names = Vec::new();
+    let base = format!("{}://{}", "https", api_host.trim().trim_start_matches("https://").trim_end_matches('/'));
+    let Ok(http) = client(proxy_url) else { return installed_names; };
+
+    let mut visited: HashSet<String> = HashSet::new();
+    visited.insert(root_project_id.to_owned());
+
+    if let Some(inst_dir) = mods_dir.parent() {
+        for entry in load_manifest(inst_dir).into_values() {
+            visited.insert(entry.project_id);
+        }
+    }
+
+    let mut queue: VecDeque<(String, usize)> = VecDeque::new();
+    if let Ok(resp) = http.get(format!("{}/v2/version/{}", base, root_version_id)).send() {
+        if let Ok(ver) = resp.json::<DepVersion>() {
+            for d in ver.dependencies {
+                if d.dependency_type == "required" {
+                    if let Some(pid) = d.project_id {
+                        if visited.insert(pid.clone()) {
+                            queue.push_back((pid, 1));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut params = Vec::new();
+    if let Some(gv) = game_ver {
+        if !gv.is_empty() {
+            params.push(format!("game_versions=[\"{}\"]", gv));
+        }
+    }
+    if let Some(slug) = loader.slug() {
+        params.push(format!("loaders=[\"{}\"]", slug));
+    }
+    let query_suffix = if params.is_empty() { String::new() } else { format!("?{}", params.join("&")) };
+
+    while let Some((dep_pid, depth)) = queue.pop_front() {
+        if installed_names.len() >= MAX_TOTAL_DEPS {
+            break;
+        }
+        let ver_url = format!("{}/v2/project/{}/version{}", base, dep_pid, query_suffix);
+        let Ok(resp) = http.get(&ver_url).send() else { continue; };
+        let Ok(versions) = resp.json::<Vec<DepVersion>>() else { continue; };
+        let Some(target) = versions.first() else { continue; };
+        let Some(file) = target.files.iter().find(|f| f.primary).or(target.files.first()) else { continue; };
+
+        let exp512 = file.hashes.as_ref().and_then(|h| h.sha512.as_deref());
+        if crate::cas::install_mod_via_cas(&file.url, &file.filename, exp512, None, proxy_url, mods_dir).is_ok() {
+            let title = http
+                .get(format!("{}/v2/project/{}", base, dep_pid))
+                .send()
+                .ok()
+                .and_then(|r| r.json::<ProjectTitle>().ok())
+                .map(|p| p.title)
+                .unwrap_or_else(|| dep_pid.clone());
+
+            if let Some(inst_dir) = mods_dir.parent() {
+                record_installed_mod(
+                    inst_dir,
+                    InstalledModMeta {
+                        project_id: target.project_id.clone(),
+                        title: title.clone(),
+                        version_id: target.id.clone(),
+                        version_number: target.version_number.clone(),
+                        filename: file.filename.clone(),
+                    },
+                );
+            }
+            installed_names.push(title);
+
+            if depth < MAX_DEP_DEPTH {
+                for sub in &target.dependencies {
+                    if sub.dependency_type == "required" {
+                        if let Some(ref sub_pid) = sub.project_id {
+                            if visited.insert(sub_pid.clone()) {
+                                queue.push_back((sub_pid.clone(), depth + 1));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    installed_names
+}
+
+// ==================== FILE: src/conflict_solver.rs (390 lines) ====================
+use serde_json::Value;
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::{Cursor, Read};
+use std::path::Path;
+use zip::ZipArchive;
+
+#[derive(Clone, Debug)]
+pub struct JarModNode {
+    pub mod_id: String,
+    pub name: String,
+    pub version: String,
+    pub filename: String,
+    pub provides: HashSet<String>,
+    pub depends: HashMap<String, String>,
+    pub conflicts: HashMap<String, String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConflictKind {
+    VersionMismatch,
+    IncompatibleMod,
+    MissingDependency,
+    CyclicDependency,
+}
+
+#[derive(Clone, Debug)]
+pub struct ModConflict {
+    pub kind: ConflictKind,
+    pub summary: String,
+    pub detail: String,
+    pub culprit_filename: String,
+    pub culprit_name: String,
+    pub target_mod_id: String,
+}
+
+pub fn analyze_instance_mods(inst_dir: &Path, mc_version: &str) -> Vec<ModConflict> {
+    let mods_dir = inst_dir.join("mods");
+    let mut nodes: Vec<JarModNode> = Vec::new();
+    let mut embedded_ids: HashSet<String> = HashSet::new();
+
+    if let Ok(entries) = fs::read_dir(&mods_dir) {
+        for e in entries.flatten() {
+            let p = e.path();
+            let fname = e.file_name().to_string_lossy().into_owned();
+            if p.is_file() && fname.ends_with(".jar") {
+                if let Some((node, nested)) = inspect_jar_deep(&p, &fname) {
+                    embedded_ids.extend(nested);
+                    nodes.push(node);
+                }
+            }
+        }
+    }
+
+    let mut id_index: HashMap<String, Vec<usize>> = HashMap::new();
+    for (idx, n) in nodes.iter().enumerate() {
+        id_index.entry(n.mod_id.clone()).or_default().push(idx);
+        for p_id in &n.provides {
+            id_index.entry(p_id.clone()).or_default().push(idx);
+        }
+    }
+
+    let builtin: HashSet<&str> = [
+        "minecraft", "java", "fabricloader", "fabric-loader", "fabric",
+        "forge", "neoforge", "mixinextras", "org_jetbrains_kotlin_kotlin-stdlib",
+    ].into_iter().collect();
+
+    let mut conflicts = Vec::new();
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
+
+    for (u, m) in nodes.iter().enumerate() {
+        for (bad_id, bad_range) in &m.conflicts {
+            if let Some(targets) = id_index.get(bad_id) {
+                for &v in targets {
+                    if u != v && matches_range(&nodes[v].version, bad_range) {
+                        conflicts.push(ModConflict {
+                            kind: ConflictKind::IncompatibleMod,
+                            summary: format!("Несовместимость: «{}» конфликтует с «{}» ({})", m.name, nodes[v].name, nodes[v].version),
+                            detail: format!("Мод «{}» ({}) объявляет конфликт с {} {}.", m.name, m.filename, bad_id, bad_range),
+                            culprit_filename: m.filename.clone(),
+                            culprit_name: m.name.clone(),
+                            target_mod_id: nodes[v].mod_id.clone(),
+                        });
+                    }
+                }
+            }
+        }
+
+        for (dep_id, req_range) in &m.depends {
+            if dep_id == "minecraft" {
+                if !mc_version.is_empty() && !matches_range(mc_version, req_range) {
+                    conflicts.push(ModConflict {
+                        kind: ConflictKind::VersionMismatch,
+                        summary: format!("«{}» требует MC {}, а сборка на {}", m.name, req_range, mc_version),
+                        detail: format!("Файл «{}» несовместим с версией ядра {}.", m.filename, mc_version),
+                        culprit_filename: m.filename.clone(),
+                        culprit_name: m.name.clone(),
+                        target_mod_id: m.mod_id.clone(),
+                    });
+                }
+                continue;
+            }
+            if builtin.contains(dep_id.as_str()) || embedded_ids.contains(dep_id) {
+                continue;
+            }
+            if let Some(providers) = id_index.get(dep_id) {
+                let mut satisfied = false;
+                for &v in providers {
+                    if u != v { adj[u].push(v); }
+                    if matches_range(&nodes[v].version, req_range) { satisfied = true; }
+                }
+                if !satisfied {
+                    let present = &nodes[providers[0]];
+                    let co_users: Vec<String> = nodes.iter()
+                        .filter(|o| o.mod_id != m.mod_id && o.depends.contains_key(dep_id))
+                        .map(|o| format!("«{}»", o.name))
+                        .collect();
+                    let co_note = if co_users.is_empty() { String::new() } else { format!(" (версию {} используют: {})", present.version, co_users.join(", ")) };
+                    conflicts.push(ModConflict {
+                        kind: ConflictKind::VersionMismatch,
+                        summary: format!("Конфликт версий: «{}» требует {} {}, но стоит {}", m.name, present.name, req_range, present.version),
+                        detail: format!("Мод «{}» ({}) не подходит к версии {}{}.", m.name, m.filename, present.version, co_note),
+                        culprit_filename: m.filename.clone(),
+                        culprit_name: m.name.clone(),
+                        target_mod_id: dep_id.clone(),
+                    });
+                }
+            } else {
+                conflicts.push(ModConflict {
+                    kind: ConflictKind::MissingDependency,
+                    summary: format!("Отсутствует зависимость: «{}» требует «{}» ({})", m.name, dep_id, req_range),
+                    detail: format!("Без библиотеки «{}» мод «{}» ({}) вызовет краш при запуске.", dep_id, m.name, m.filename),
+                    culprit_filename: m.filename.clone(),
+                    culprit_name: m.name.clone(),
+                    target_mod_id: dep_id.clone(),
+                });
+            }
+        }
+    }
+
+    for scc in find_strongly_connected_components(&adj) {
+        if scc.len() > 1 {
+            let chain: Vec<String> = scc.iter().map(|&i| format!("«{}»", nodes[i].name)).collect();
+            conflicts.push(ModConflict {
+                kind: ConflictKind::CyclicDependency,
+                summary: format!("Циклическая зависимость: {}", chain.join(" -> ")),
+                detail: "Замкнутый цикл в графе зависимостей. Отключите один из модов.".to_owned(),
+                culprit_filename: nodes[scc[0]].filename.clone(),
+                culprit_name: nodes[scc[0]].name.clone(),
+                target_mod_id: nodes[scc[0]].mod_id.clone(),
+            });
+        }
+    }
+    conflicts
+}
+
+fn find_strongly_connected_components(adj: &[Vec<usize>]) -> Vec<Vec<usize>> {
+    struct Tarjan<'a> {
+        adj: &'a [Vec<usize>],
+        index: usize,
+        indices: Vec<Option<usize>>,
+        lowlink: Vec<usize>,
+        on_stack: Vec<bool>,
+        stack: Vec<usize>,
+        sccs: Vec<Vec<usize>>,
+    }
+    impl<'a> Tarjan<'a> {
+        fn strongconnect(&mut self, v: usize) {
+            self.indices[v] = Some(self.index);
+            self.lowlink[v] = self.index;
+            self.index += 1;
+            self.stack.push(v);
+            self.on_stack[v] = true;
+            for &w in &self.adj[v] {
+                if self.indices[w].is_none() {
+                    self.strongconnect(w);
+                    self.lowlink[v] = self.lowlink[v].min(self.lowlink[w]);
+                } else if self.on_stack[w] {
+                    self.lowlink[v] = self.lowlink[v].min(self.indices[w].unwrap_or(0));
+                }
+            }
+            if self.lowlink[v] == self.indices[v].unwrap_or(0) {
+                let mut comp = Vec::new();
+                while let Some(w) = self.stack.pop() {
+                    self.on_stack[w] = false;
+                    comp.push(w);
+                    if w == v { break; }
+                }
+                self.sccs.push(comp);
+            }
+        }
+    }
+    let n = adj.len();
+    let mut t = Tarjan { adj, index: 0, indices: vec![None; n], lowlink: vec![0; n], on_stack: vec![false; n], stack: Vec::new(), sccs: Vec::new() };
+    for v in 0..n {
+        if t.indices[v].is_none() { t.strongconnect(v); }
+    }
+    t.sccs
+}
+
+fn inspect_jar_deep(path: &Path, filename: &str) -> Option<(JarModNode, HashSet<String>)> {
+    let file = File::open(path).ok()?;
+    let mut archive = ZipArchive::new(file).ok()?;
+    let mut nested_ids = HashSet::new();
+
+    let fabric_raw = {
+        let mut raw = String::new();
+        match archive.by_name("fabric.mod.json") {
+            Ok(mut entry) => { entry.read_to_string(&mut raw).ok()?; Some(raw) }
+            Err(_) => None,
+        }
+    };
+    if let Some(raw) = fabric_raw {
+        let val: Value = serde_json::from_str(&raw).ok()?;
+        let mod_id = val.get("id")?.as_str()?.to_owned();
+        let name = val.get("name").and_then(|v| v.as_str()).unwrap_or(&mod_id).to_owned();
+        let version = val.get("version").and_then(|v| v.as_str()).unwrap_or("0.0.0").to_owned();
+
+        let mut provides = HashSet::new();
+        if let Some(arr) = val.get("provides").and_then(|v| v.as_array()) {
+            for item in arr {
+                if let Some(s) = item.as_str() { provides.insert(s.to_owned()); }
+            }
+        }
+        let mut depends = HashMap::new();
+        if let Some(obj) = val.get("depends").and_then(|v| v.as_object()) {
+            for (k, v) in obj {
+                let req = match v {
+                    Value::String(s) => s.clone(),
+                    Value::Array(arr) => arr.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(" || "),
+                    _ => "*".to_owned(),
+                };
+                depends.insert(k.clone(), req);
+            }
+        }
+        let mut conflicts = HashMap::new();
+        for key in ["breaks", "conflicts"] {
+            if let Some(obj) = val.get(key).and_then(|v| v.as_object()) {
+                for (k, v) in obj {
+                    let req = match v {
+                        Value::String(s) => s.clone(),
+                        Value::Array(arr) => arr.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(" || "),
+                        _ => "*".to_owned(),
+                    };
+                    conflicts.insert(k.clone(), req);
+                }
+            }
+        }
+        let jar_paths: Vec<String> = val.get("jars").and_then(|v| v.as_array())
+            .map(|arr| arr.iter().filter_map(|i| i.get("file").and_then(|f| f.as_str()).map(str::to_owned)).collect())
+            .unwrap_or_default();
+
+        for jp in jar_paths {
+            if let Ok(mut je) = archive.by_name(&jp) {
+                let mut buf = Vec::new();
+                if je.read_to_end(&mut buf).is_ok() {
+                    if let Ok(mut sub_zip) = ZipArchive::new(Cursor::new(buf)) {
+                        if let Ok(mut sub_f) = sub_zip.by_name("fabric.mod.json") {
+                            let mut sub_raw = String::new();
+                            if sub_f.read_to_string(&mut sub_raw).is_ok() {
+                                if let Ok(sv) = serde_json::from_str::<Value>(&sub_raw) {
+                                    if let Some(sid) = sv.get("id").and_then(|x| x.as_str()) { nested_ids.insert(sid.to_owned()); }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return Some((JarModNode { mod_id, name, version, filename: filename.to_owned(), provides, depends, conflicts }, nested_ids));
+    }
+
+    for toml_path in ["META-INF/neoforge.mods.toml", "META-INF/mods.toml"] {
+        if let Ok(mut entry) = archive.by_name(toml_path) {
+            let mut raw = String::new();
+            if entry.read_to_string(&mut raw).is_ok() {
+                if let Some(node) = parse_forge_toml(&raw, filename, path) { return Some((node, nested_ids)); }
+            }
+        }
+    }
+    None
+}
+
+fn parse_forge_toml(raw: &str, filename: &str, _path: &Path) -> Option<JarModNode> {
+    let mut mod_id = String::new();
+    let mut name = String::new();
+    let mut version = "0.0.0".to_owned();
+    let mut depends = HashMap::new();
+    let (mut in_mods, mut in_dep, mut cur_id, mut cur_rng, mut cur_req) = (false, false, String::new(), "*".to_owned(), true);
+
+    for line in raw.lines() {
+        let t = line.trim();
+        if t.starts_with('#') || t.is_empty() { continue; }
+        if t.starts_with("[[") {
+            if in_dep && !cur_id.is_empty() && cur_req { depends.insert(cur_id.clone(), cur_rng.clone()); }
+            in_mods = t.starts_with("[[mods]]");
+            in_dep = t.starts_with("[[dependencies");
+            cur_id.clear();
+            cur_rng = "*".to_owned();
+            cur_req = true;
+            continue;
+        }
+        if let Some((k, v)) = t.split_once('=') {
+            let key = k.trim();
+            let val = v.trim().trim_matches('"').trim_matches('\'');
+            if in_mods {
+                match key {
+                    "modId" if mod_id.is_empty() => mod_id = val.to_owned(),
+                    "displayName" if name.is_empty() => name = val.to_owned(),
+                    "version" if version == "0.0.0" && !val.starts_with("${") => version = val.to_owned(),
+                    _ => {}
+                }
+            } else if in_dep {
+                match key {
+                    "modId" => cur_id = val.to_owned(),
+                    "versionRange" => cur_rng = val.to_owned(),
+                    "mandatory" => cur_req = val == "true",
+                    "type" => cur_req = val == "required",
+                    _ => {}
+                }
+            }
+        }
+    }
+    if in_dep && !cur_id.is_empty() && cur_req { depends.insert(cur_id, cur_rng); }
+    if mod_id.is_empty() { return None; }
+    if name.is_empty() { name = mod_id.clone(); }
+    Some(JarModNode { mod_id, name, version, filename: filename.to_owned(), provides: HashSet::new(), depends, conflicts: HashMap::new() })
+}
+
+fn parse_ver_nums(v: &str) -> Vec<u64> {
+    let clean = v.split('+').next().unwrap_or(v).split('-').next().unwrap_or(v);
+    clean.split('.').filter_map(|p| {
+        let d: String = p.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if d.is_empty() { None } else { d.parse::<u64>().ok() }
+    }).collect()
+}
+
+fn cmp_ver(a: &str, b: &str) -> std::cmp::Ordering {
+    let (va, vb) = (parse_ver_nums(a), parse_ver_nums(b));
+    for i in 0..va.len().max(vb.len()) {
+        let (x, y) = (*va.get(i).unwrap_or(&0), *vb.get(i).unwrap_or(&0));
+        if x != y { return x.cmp(&y); }
+    }
+    std::cmp::Ordering::Equal
+}
+
+pub fn matches_range(actual: &str, req: &str) -> bool {
+    let r = req.trim();
+    if r.is_empty() || r == "*" { return true; }
+    if r.contains("||") { return r.split("||").any(|p| matches_range(actual, p)); }
+    if (r.starts_with('[') || r.starts_with('(')) && (r.ends_with(']') || r.ends_with(')')) {
+        return matches_maven_interval(actual, r);
+    }
+    r.split_whitespace().all(|tok| matches_single_token(actual, tok))
+}
+
+fn matches_maven_interval(actual: &str, interval: &str) -> bool {
+    let (inc_l, inc_h) = (interval.starts_with('['), interval.ends_with(']'));
+    let inner = &interval[1..interval.len() - 1];
+    let Some((low, high)) = inner.split_once(',') else { return cmp_ver(actual, inner.trim()).is_eq(); };
+    let (low, high) = (low.trim(), high.trim());
+    let l_ok = low.is_empty() || if inc_l { cmp_ver(actual, low).is_ge() } else { cmp_ver(actual, low).is_gt() };
+    let h_ok = high.is_empty() || if inc_h { cmp_ver(actual, high).is_le() } else { cmp_ver(actual, high).is_lt() };
+    l_ok && h_ok
+}
+
+fn matches_single_token(actual: &str, token: &str) -> bool {
+    let t = token.trim();
+    if t.is_empty() || t == "*" { return true; }
+    if let Some(r) = t.strip_prefix("!=") { return !cmp_ver(actual, r).is_eq(); }
+    if let Some(r) = t.strip_prefix(">=") { return cmp_ver(actual, r).is_ge(); }
+    if let Some(r) = t.strip_prefix("<=") { return cmp_ver(actual, r).is_le(); }
+    if let Some(r) = t.strip_prefix('>') { return cmp_ver(actual, r).is_gt(); }
+    if let Some(r) = t.strip_prefix('<') { return cmp_ver(actual, r).is_lt(); }
+    if let Some(r) = t.strip_prefix('=') { return cmp_ver(actual, r).is_eq(); }
+    if let Some(r) = t.strip_prefix('^') {
+        let (b, a) = (parse_ver_nums(r), parse_ver_nums(actual));
+        return cmp_ver(actual, r).is_ge() && a.first().unwrap_or(&0) == b.first().unwrap_or(&0);
+    }
+    if let Some(r) = t.strip_prefix('~') {
+        let (b, a) = (parse_ver_nums(r), parse_ver_nums(actual));
+        return cmp_ver(actual, r).is_ge() && a.first().unwrap_or(&0) == b.first().unwrap_or(&0) && a.get(1).unwrap_or(&0) == b.get(1).unwrap_or(&0);
+    }
+    if t.ends_with(".x") || t.ends_with(".*") {
+        return actual.starts_with(t.trim_end_matches(".x").trim_end_matches(".*"));
+    }
+    cmp_ver(actual, t).is_eq()
+}
+
+
+// ==================== FILE: src/mod_updater.rs (180 lines) ====================
+use crate::api::client;
+use crate::instances::Instance;
+use crate::mod_versions::{load_manifest, save_manifest, InstalledModMeta, RemoteModVersion};
+use serde::Serialize;
+use sha2::{Digest, Sha512};
+use std::collections::HashMap;
+use std::fs;
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+#[derive(Clone, Debug)]
+pub struct ModUpdateItem {
+    pub old_filename: String,
+    pub project_id: String,
+    pub title: String,
+    pub current_ver: String,
+    pub new_version: RemoteModVersion,
+}
+
+#[derive(Default)]
+pub struct ModUpdaterState {
+    pub busy: bool,
+    pub status: Option<String>,
+    pub updates: Vec<ModUpdateItem>,
+}
+
+#[derive(Serialize)]
+struct BatchUpdateReq<'a> {
+    hashes: Vec<String>,
+    algorithm: &'a str,
+    loaders: Vec<&'a str>,
+    game_versions: Vec<&'a str>,
+}
+
+pub fn spawn_check_updates(
+    state: Arc<Mutex<ModUpdaterState>>,
+    api_host: String,
+    inst: Instance,
+    proxy_url: String,
+) {
+    if let Ok(mut st) = state.lock() {
+        st.busy = true;
+        st.updates.clear();
+        st.status = Some("Проверка обновлений через Modrinth Batch API...".to_owned());
+    }
+    thread::spawn(move || {
+        let res = check_updates_blocking(&api_host, &inst, &proxy_url);
+        if let Ok(mut st) = state.lock() {
+            st.busy = false;
+            match res {
+                Ok(list) => {
+                    st.status = Some(if list.is_empty() {
+                        "Все моды сборки обновлены до последних версий.".to_owned()
+                    } else {
+                        format!("Доступно обновлений: {}", list.len())
+                    });
+                    st.updates = list;
+                }
+                Err(e) => st.status = Some(format!("Ошибка проверки обновлений: {}", e)),
+            }
+        }
+    });
+}
+
+fn check_updates_blocking(api_host: &str, inst: &Instance, proxy_url: &str) -> Result<Vec<ModUpdateItem>, String> {
+    let manifest = load_manifest(&inst.dir());
+    let mods_dir = inst.dir().join("mods");
+    let mut hash_to_meta: HashMap<String, (String, InstalledModMeta)> = HashMap::new();
+
+    if let Ok(entries) = fs::read_dir(&mods_dir) {
+        for e in entries.flatten() {
+            let fname = e.file_name().to_string_lossy().into_owned();
+            if !fname.ends_with(".jar") { continue; }
+            if let Ok(bytes) = fs::read(e.path()) {
+                let mut h = Sha512::new();
+                h.update(&bytes);
+                let hex: String = h.finalize().iter().map(|b| format!("{:02x}", b)).collect();
+                let meta = manifest.get(&fname).cloned().unwrap_or(InstalledModMeta {
+                    project_id: String::new(),
+                    title: fname.trim_end_matches(".jar").to_owned(),
+                    version_id: String::new(),
+                    version_number: "local".to_owned(),
+                    filename: fname.clone(),
+                });
+                hash_to_meta.insert(hex, (fname, meta));
+            }
+        }
+    }
+
+    if hash_to_meta.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let base = format!("{}://{}", "https", api_host.trim().trim_start_matches("https://").trim_end_matches('/'));
+    let loader_slug = inst.mod_loader().slug().unwrap_or("fabric");
+    let req_body = BatchUpdateReq {
+        hashes: hash_to_meta.keys().cloned().collect(),
+        algorithm: "sha512",
+        loaders: vec![loader_slug],
+        game_versions: vec![inst.mc_version.as_str()],
+    };
+
+    let http = client(proxy_url)?;
+    let resp_map: HashMap<String, RemoteModVersion> = http
+        .post(format!("{}/v2/version_files/update", base))
+        .json(&req_body)
+        .send()
+        .map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?
+        .json()
+        .map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+
+    let mut out = Vec::new();
+    for (old_hash, new_ver) in resp_map {
+        if let Some((old_fname, meta)) = hash_to_meta.get(&old_hash) {
+            let new_primary_hash = new_ver.files.iter().find(|f| f.primary).or(new_ver.files.first()).and_then(|f| f.hashes.get("sha512"));
+            if new_primary_hash.map(|h| !h.eq_ignore_ascii_case(&old_hash)).unwrap_or(false) {
+                out.push(ModUpdateItem {
+                    old_filename: old_fname.clone(),
+                    project_id: meta.project_id.clone(),
+                    title: meta.title.clone(),
+                    current_ver: meta.version_number.clone(),
+                    new_version: new_ver,
+                });
+            }
+        }
+    }
+    out.sort_by(|a, b| a.title.cmp(&b.title));
+    Ok(out)
+}
+
+pub fn spawn_apply_all_updates(
+    state: Arc<Mutex<ModUpdaterState>>,
+    inst: Instance,
+    items: Vec<ModUpdateItem>,
+    proxy_url: String,
+) {
+    if let Ok(mut st) = state.lock() {
+        st.busy = true;
+        st.status = Some(format!("Обновление {} модов через CAS...", items.len()));
+    }
+    thread::spawn(move || {
+        let mods_dir = inst.dir().join("mods");
+        let mut manifest = load_manifest(&inst.dir());
+        let mut updated = 0usize;
+
+        for item in &items {
+            let Some(file) = item.new_version.files.iter().find(|f| f.primary).or(item.new_version.files.first()) else { continue; };
+            let exp512 = file.hashes.get("sha512").map(String::as_str);
+            let exp1 = file.hashes.get("sha1").map(String::as_str);
+            if crate::cas::install_mod_via_cas(&file.url, &file.filename, exp512, exp1, &proxy_url, &mods_dir).is_ok() {
+                if item.old_filename != file.filename {
+                    let _ = fs::remove_file(mods_dir.join(&item.old_filename));
+                    let _ = fs::remove_file(mods_dir.join(format!("{}.disabled", item.old_filename)));
+                }
+                manifest.remove(&item.old_filename);
+                manifest.insert(
+                    file.filename.clone(),
+                    InstalledModMeta {
+                        project_id: item.project_id.clone(),
+                        title: item.title.clone(),
+                        version_id: item.new_version.id.clone(),
+                        version_number: item.new_version.version_number.clone(),
+                        filename: file.filename.clone(),
+                    },
+                );
+                updated += 1;
+            }
+        }
+
+        let _ = save_manifest(&inst.dir(), &manifest);
+        let _ = crate::cas::gc_unreferenced_blobs();
+
+        if let Ok(mut st) = state.lock() {
+            st.busy = false;
+            st.updates.clear();
+            st.status = Some(format!("Обновлено модов: {} из {} (CAS hard-link).", updated, items.len()));
+        }
+    });
+}
+
+// ==================== FILE: src/mrpack.rs (306 lines) ====================
+static PACK_INSTALL_LOCK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+use crate::api::{client, download_client_by_id, install_fabric_profile, ModLoader, ModProject};
+use crate::instances::{slugify, Instance};
+use crate::runner::LaunchProgress;
+use serde::Deserialize;
+use std::collections::HashMap;
+use std::fs;
+use std::io::{Cursor, Read};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use zip::ZipArchive;
+
+#[derive(Deserialize)]
+struct PackEnv {
+    client: Option<String>,
+}
+
+use std::path::{Component, Path, PathBuf};
+
+fn safe_join_inside(root: &Path, rel: &str) -> Result<PathBuf, String> {
+    let rel_path = Path::new(rel);
+    let mut clean = PathBuf::new();
+    for comp in rel_path.components() {
+        match comp {
+            Component::Normal(p) => clean.push(p),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(format!("Небезопасный путь в архиве .mrpack (Path Traversal): {}", rel));
+            }
+        }
+    }
+    let joined = root.join(&clean);
+    if !joined.starts_with(root) {
+        return Err(format!("Путь выходит за пределы инстанса: {}", rel));
+    }
+    Ok(joined)
+}
+
+#[derive(Deserialize)]
+struct PackFile {
+    path: String,
+    #[serde(default)]
+    hashes: HashMap<String, String>,
+    downloads: Vec<String>,
+    env: Option<PackEnv>,
+}
+
+#[derive(Deserialize)]
+struct MrpackIndex {
+    name: String,
+    dependencies: HashMap<String, String>,
+    files: Vec<PackFile>,
+}
+
+#[derive(Deserialize)]
+struct VerFile {
+    url: String,
+    primary: bool,
+}
+
+#[derive(Deserialize)]
+struct VerInfo {
+    id: String,
+    files: Vec<VerFile>,
+}
+
+pub fn install_modpack_async(
+    api_host: String,
+    project: ModProject,
+    game_ver: Option<String>,
+    loader: ModLoader,
+    preferred_ver_id: Option<String>,
+    proxy_url: String,
+    prog: Arc<Mutex<LaunchProgress>>,
+) {
+    if PACK_INSTALL_LOCK.swap(true, Ordering::SeqCst) {
+        if let Ok(mut p) = prog.lock() {
+            p.active = false;
+            p.message = "⏳ Другая сборка уже устанавливается. Дождись завершения.".to_owned();
+        }
+        return;
+    }
+    thread::spawn(move || {
+        struct LockGuard;
+        impl Drop for LockGuard { fn drop(&mut self) { PACK_INSTALL_LOCK.store(false, Ordering::SeqCst); } }
+        let _guard = LockGuard;
+        let res = run_install(&api_host, &project, game_ver.as_deref(), loader, preferred_ver_id.as_deref(), &proxy_url, &prog);
+        if let Ok(mut p) = prog.lock() {
+            p.active = false;
+            p.message = match res {
+                Ok(msg) => msg,
+                Err(e) => format!("❌ Ошибка установки модпака: {}", e),
+            };
+        }
+    });
+}
+
+fn run_install(
+    api_host: &str,
+    project: &ModProject,
+    game_ver: Option<&str>,
+    loader: ModLoader,
+    preferred_ver_id: Option<&str>,
+    proxy_url: &str,
+    prog: &Arc<Mutex<LaunchProgress>>,
+) -> Result<String, String> {
+    let base = format!("{}://{}", "https", api_host.trim().trim_start_matches("https://").trim_end_matches('/'));
+    let mut params = Vec::new();
+    if let Some(gv) = game_ver {
+        params.push(format!("game_versions=[\"{}\"]", gv));
+    }
+    if let Some(ld) = loader.slug() {
+        params.push(format!("loaders=[\"{}\"]", ld));
+    }
+    let url = if params.is_empty() {
+        format!("{}/v2/project/{}/version", base, project.project_id)
+    } else {
+        format!("{}/v2/project/{}/version?{}", base, project.project_id, params.join("&"))
+    };
+
+    let http = client(proxy_url)?;
+    let versions: Vec<VerInfo> = http.get(&url).send().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?.json().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+    let target = preferred_ver_id.and_then(|pid| versions.iter().find(|v| v.id == pid)).or_else(|| versions.first()).ok_or("Нет версии сборки под выбранный MC/загрузчик")?;
+    let file = target.files.iter().find(|f| f.primary).or(target.files.first()).ok_or("Нет .mrpack файла")?;
+
+    if let Ok(mut p) = prog.lock() {
+        p.message = format!("Скачивание архива сборки «{}»...", project.title);
+    }
+
+    let zip_bytes = http.get(&file.url).send().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?.bytes().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+    let mut archive = ZipArchive::new(Cursor::new(zip_bytes)).map_err(|e| format!("Ошибка ZIP: {}", e))?;
+
+    let mut index_str = String::new();
+    archive
+        .by_name("modrinth.index.json")
+        .map_err(|_| "В архиве нет modrinth.index.json".to_owned())?
+        .read_to_string(&mut index_str)
+        .map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+
+    let index: MrpackIndex = serde_json::from_str(&index_str).map_err(|e| format!("Ошибка JSON индекса: {}", e))?;
+    let mc_req = index.dependencies.get("minecraft").cloned().ok_or("В сборке не указана версия minecraft")?;
+    let mut fab_req = index.dependencies.get("fabric-loader").cloned();
+    if fab_req.is_some() {
+        if let Ok(latest_list) = crate::api::fetch_fabric_loaders(&mc_req, proxy_url) {
+            if let Some(newest) = latest_list.first() {
+                fab_req = Some(newest.loader.version.clone());
+            }
+        }
+    }
+
+    let inst = Instance {
+        id: slugify(&index.name),
+        name: index.name.clone(),
+        mc_version: mc_req.clone(),
+        loader_name: if fab_req.is_some() { "Fabric".to_owned() } else { "Vanilla".to_owned() },
+        fabric_version: fab_req.clone(),
+        ram_gb: None,
+        jvm_args: String::new(),
+    };
+    inst.save()?;
+    let inst_dir = inst.dir();
+
+    if let Ok(mut p) = prog.lock() {
+        p.message = format!("Установка ядра MC {} для «{}»...", mc_req, index.name);
+    }
+    let _ = download_client_by_id(&mc_req, proxy_url);
+    if let Some(ref fl) = fab_req {
+        let _ = install_fabric_profile(&mc_req, fl, proxy_url);
+    }
+
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+        let name = entry.name().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?.into_owned();
+        if let Some(rel) = name.strip_prefix("overrides/") {
+            if !rel.is_empty() && !name.ends_with('/') {
+                let dest = safe_join_inside(&inst_dir, rel)?;
+                if let Some(parent) = dest.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                let mut buf = Vec::new();
+                if entry.read_to_end(&mut buf).is_ok() {
+                    let _ = fs::write(dest, buf);
+                }
+            }
+        }
+    }
+
+    let tasks: Vec<(String, String, Option<String>)> = index
+        .files
+        .into_iter()
+        .filter(|f| f.env.as_ref().and_then(|e| e.client.as_deref()) != Some("unsupported"))
+        .filter_map(|f| {
+            let sha = f.hashes.get("sha1").cloned();
+            f.downloads.into_iter().next().map(|u| (u, f.path, sha))
+        })
+        .collect();
+
+    let total = tasks.len();
+    if let Ok(mut p) = prog.lock() {
+        p.total = total;
+        p.done = 0;
+        p.message = format!("Установка модов сборки «{}»: 0 / {}", index.name, total);
+    }
+
+    let queue = Arc::new(Mutex::new(tasks));
+    let counter = Arc::new(AtomicUsize::new(0));
+    let mut handles = Vec::new();
+
+    for _ in 0..4 {
+        let q = Arc::clone(&queue);
+        let cnt = Arc::clone(&counter);
+        let pr = Arc::clone(prog);
+        let px = proxy_url.to_owned();
+        let rt = inst_dir.clone();
+        let pack_name = index.name.clone();
+
+        handles.push(thread::spawn(move || {
+            let Ok(hc) = client(&px) else { return };
+            loop {
+                let next = q.lock().unwrap_or_else(|e| e.into_inner()).pop();
+                let Some((dl_url, rel_path, expected_sha1)) = next else { break };
+                if let Ok(dest) = safe_join_inside(&rt, &rel_path) {
+                    if !dest.exists() {
+                        if let Some(parent) = dest.parent() {
+                            let _ = fs::create_dir_all(parent);
+                        }
+                        if let Ok(resp) = hc.get(&dl_url).send() {
+                            if let Ok(b) = resp.bytes() {
+                                let hash_ok = if let Some(ref exp) = expected_sha1 {
+                                    use sha1::{Digest, Sha1};
+                                    let mut h = Sha1::new();
+                                    h.update(&b);
+                                    let act: String = h.finalize().iter().map(|byte| format!("{:02x}", byte)).collect();
+                                    &act == exp
+                                } else {
+                                    true
+                                };
+                                if hash_ok {
+                                    let _ = fs::write(&dest, &b);
+                                } else {
+                                    eprintln!("[MRPACK SHA1 MISMATCH]: {}", dest.display());
+                                }
+                            }
+                        }
+                    }
+                }
+                let done = cnt.fetch_add(1, Ordering::Relaxed) + 1;
+                if let Ok(mut p) = pr.lock() {
+                    p.done = done;
+                    p.message = format!("Сборка «{}»: {} / {} модов", pack_name, done, total);
+                }
+            }
+        }));
+    }
+
+    for h in handles {
+        let _ = h.join();
+    }
+
+    let mut manifest = crate::mod_versions::load_manifest(&inst_dir);
+    if let Ok(idx_again) = serde_json::from_str::<MrpackIndex>(&index_str) {
+        for pf in idx_again.files {
+            if let Some(dl) = pf.downloads.first() {
+                let parts: Vec<&str> = dl.split('/').collect();
+                if let Some(pos) = parts.iter().position(|&s| s == "data") {
+                    if let (Some(&pid), Some(&vid)) = (parts.get(pos + 1), parts.get(pos + 3)) {
+                        let fname = std::path::Path::new(&pf.path)
+                            .file_name()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        if fname.ends_with(".jar") {
+                            let title = fname.split('-').next().unwrap_or(&fname).to_owned();
+                            manifest.insert(
+                                fname.clone(),
+                                crate::mod_versions::InstalledModMeta {
+                                    project_id: pid.to_owned(),
+                                    title,
+                                    version_id: vid.to_owned(),
+                                    version_number: "из сборки".to_owned(),
+                                    filename: fname,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        let _ = crate::mod_versions::save_manifest(&inst_dir, &manifest);
+    }
+
+    if let Ok(entries) = fs::read_dir(inst_dir.join("mods")) {
+        for e in entries.flatten() {
+            let fname = e.file_name().to_string_lossy().to_ascii_lowercase();
+            if (fname.contains("controlify") || fname.contains("ixeris")) && fname.ends_with(".jar") {
+                let mut disabled = e.path().into_os_string();
+                disabled.push(".disabled");
+                let _ = fs::rename(e.path(), disabled);
+            }
+        }
+    }
+
+    Ok(format!("✅ Сборка «{}» (MC {}) добавлена во вкладку Играть!", index.name, mc_req))
+}
+
+// ==================== FILE: src/mrpack_export.rs (138 lines) ====================
+use crate::api::base_dir;
+use crate::instances::Instance;
+use crate::mod_versions::load_manifest;
+use serde::Serialize;
+use sha1::{Digest, Sha1};
+use sha2::Sha512;
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use zip::write::SimpleFileOptions;
+use zip::ZipWriter;
+
+#[derive(Serialize)]
+struct MrpackHashes {
+    sha1: String,
+    sha512: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MrpackIndexFile {
+    path: String,
+    hashes: MrpackHashes,
+    downloads: Vec<String>,
+    file_size: u64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MrpackIndex {
+    format_version: u32,
+    game: &'static str,
+    version_id: String,
+    name: String,
+    summary: String,
+    files: Vec<MrpackIndexFile>,
+    dependencies: HashMap<String, String>,
+}
+
+pub fn export_instance_mrpack(inst: &Instance) -> Result<PathBuf, String> {
+    let out_dir = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).map(|h| PathBuf::from(h).join("Downloads")).ok().filter(|d| d.is_dir()).unwrap_or_else(|| base_dir().join("exports"));
+    fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
+    let out_path = out_dir.join(format!("{}-{}.mrpack", inst.id, inst.mc_version));
+
+    let file = File::create(&out_path).map_err(|e| e.to_string())?;
+    let mut zip = ZipWriter::new(file);
+    let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+
+    let manifest = load_manifest(&inst.dir());
+    let mods_dir = inst.dir().join("mods");
+    let mut index_files = Vec::new();
+
+    if let Ok(entries) = fs::read_dir(&mods_dir) {
+        for e in entries.flatten() {
+            let p = e.path();
+            let fname = e.file_name().to_string_lossy().into_owned();
+            if !p.is_file() || !fname.ends_with(".jar") { continue; }
+            let Ok(bytes) = fs::read(&p) else { continue; };
+
+            if let Some(meta) = manifest.get(&fname).filter(|m| !m.project_id.is_empty() && !m.version_id.is_empty()) {
+                let mut h1 = Sha1::new();
+                h1.update(&bytes);
+                let sha1: String = h1.finalize().iter().map(|b| format!("{:02x}", b)).collect();
+
+                let mut h512 = Sha512::new();
+                h512.update(&bytes);
+                let sha512: String = h512.finalize().iter().map(|b| format!("{:02x}", b)).collect();
+
+                let dl_url = format!("https://cdn.modrinth.com/data/{}/versions/{}/{}", meta.project_id, meta.version_id, fname);
+                index_files.push(MrpackIndexFile {
+                    path: format!("mods/{}", fname),
+                    hashes: MrpackHashes { sha1, sha512 },
+                    downloads: vec![dl_url],
+                    file_size: bytes.len() as u64,
+                });
+            } else {
+                zip.start_file(format!("overrides/mods/{}", fname), opts).map_err(|e| e.to_string())?;
+                zip.write_all(&bytes).map_err(|e| e.to_string())?;
+            }
+        }
+    }
+
+    for extra in ["options.txt", "icon.png"] {
+        let ep = inst.dir().join(extra);
+        if ep.is_file() {
+            if let Ok(b) = fs::read(&ep) {
+                zip.start_file(format!("overrides/{}", extra), opts).map_err(|e| e.to_string())?;
+                zip.write_all(&b).map_err(|e| e.to_string())?;
+            }
+        }
+    }
+    let cfg_dir = inst.dir().join("config");
+    if cfg_dir.is_dir() {
+        add_dir_to_zip(&mut zip, &cfg_dir, "overrides/config", opts)?;
+    }
+
+    let mut deps = HashMap::new();
+    deps.insert("minecraft".to_owned(), inst.mc_version.clone());
+    if let Some(ref fl) = inst.fabric_version {
+        deps.insert("fabric-loader".to_owned(), fl.clone());
+    }
+
+    let index = MrpackIndex {
+        format_version: 1,
+        game: "minecraft",
+        version_id: "1.0.0".to_owned(),
+        name: inst.name.clone(),
+        summary: format!("Exported from Madness Launcher (MC {})", inst.mc_version),
+        files: index_files,
+        dependencies: deps,
+    };
+
+    let json = serde_json::to_string_pretty(&index).map_err(|e| e.to_string())?;
+    zip.start_file("modrinth.index.json", opts).map_err(|e| e.to_string())?;
+    zip.write_all(json.as_bytes()).map_err(|e| e.to_string())?;
+    zip.finish().map_err(|e| e.to_string())?;
+    Ok(out_path)
+}
+
+fn add_dir_to_zip(zip: &mut ZipWriter<File>, dir: &Path, prefix: &str, opts: SimpleFileOptions) -> Result<(), String> {
+    let Ok(entries) = fs::read_dir(dir) else { return Ok(()); };
+    for e in entries.flatten() {
+        let p = e.path();
+        let name = e.file_name().to_string_lossy().into_owned();
+        let rel = format!("{}/{}", prefix, name);
+        if p.is_dir() {
+            add_dir_to_zip(zip, &p, &rel, opts)?;
+        } else if p.is_file() {
+            if let Ok(b) = fs::read(&p) {
+                zip.start_file(&rel, opts).map_err(|e| e.to_string())?;
+                zip.write_all(&b).map_err(|e| e.to_string())?;
+            }
+        }
+    }
+    Ok(())
+}
+
+// ==================== FILE: src/crash_analyzer.rs (158 lines) ====================
+use std::fs;
+use std::path::Path;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FixAction {
+    IncreaseRam,
+    SearchMissingMod(String),
+    OpenInstanceMods,
+    ResetJavaAuto,
+    ToggleNvidiaOffload,
+}
+
+#[derive(Clone, Debug)]
+pub struct CrashDiagnosis {
+    pub source_label: String,
+    pub title: String,
+    pub explanation: String,
+    pub suspect: Option<String>,
+    pub fix_label: Option<String>,
+    pub fix_action: Option<FixAction>,
+}
+
+pub fn analyze_latest(instance_dir: Option<&Path>, live_lines: &[String]) -> Option<CrashDiagnosis> {
+    if let Some(dir) = instance_dir {
+        if let Ok(entries) = fs::read_dir(dir.join("crash-reports")) {
+            let mut newest: Option<(std::time::SystemTime, std::path::PathBuf)> = None;
+            for e in entries.flatten() {
+                if let Ok(m) = e.metadata() {
+                    if let Ok(t) = m.modified() {
+                        if newest.as_ref().map(|(nt, _)| t > *nt).unwrap_or(true) {
+                            newest = Some((t, e.path()));
+                        }
+                    }
+                }
+            }
+            if let Some((_, p)) = newest {
+                if let Ok(txt) = fs::read_to_string(&p) {
+                    let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("crash-report.txt");
+                    return Some(analyze_text(&txt, &format!("Отчёт: {}", name)));
+                }
+            }
+        }
+    }
+    if !live_lines.is_empty() {
+        let start = live_lines.len().saturating_sub(500);
+        let joined = live_lines[start..].join("\n");
+        let low = joined.to_ascii_lowercase();
+        if ["exception", "error", "crash", "mixin", "outofmemory", "вышла с кодом"].iter().any(|k| low.contains(k)) {
+            return Some(analyze_text(&joined, "Живой лог текущей сессии"));
+        }
+    }
+    None
+}
+
+pub fn analyze_text(text: &str, source_label: &str) -> CrashDiagnosis {
+    let low = text.to_ascii_lowercase();
+    if low.contains("outofmemoryerror") || low.contains("gc overhead limit exceeded") || low.contains("java heap space") {
+        return CrashDiagnosis {
+            source_label: source_label.to_owned(),
+            title: "Не хватило оперативной памяти (OutOfMemoryError)".to_owned(),
+            explanation: "Игре или модам не хватило выделенного объёма ОЗУ. Увеличьте лимит памяти на 2 ГБ.".to_owned(),
+            suspect: None,
+            fix_label: Some("Увеличить ОЗУ на +2 ГБ".to_owned()),
+            fix_action: Some(FixAction::IncreaseRam),
+        };
+    }
+    if low.contains("unsupportedclassversionerror") || low.contains("compiled by a more recent version") {
+        return CrashDiagnosis {
+            source_label: source_label.to_owned(),
+            title: "Несовместимая версия Java".to_owned(),
+            explanation: "Выбрана неподходящая версия Java. Сбросьте путь Java на автовыбор (Java 21 / Java 27).".to_owned(),
+            suspect: None,
+            fix_label: Some("Сбросить путь Java на Авто".to_owned()),
+            fix_action: Some(FixAction::ResetJavaAuto),
+        };
+    }
+    if low.contains("modresolutionexception") || low.contains("could not find required mod") || low.contains("requires version") {
+        let missing = extract_quoted(text);
+        let lbl = missing.as_ref().map(|m| format!("Найти «{}» в модах", m)).unwrap_or_else(|| "Открыть каталог модов".to_owned());
+        return CrashDiagnosis {
+            source_label: source_label.to_owned(),
+            title: "Не хватает обязательной библиотеки для мода".to_owned(),
+            explanation: "Одному из модов не хватает вспомогательной библиотеки (например, Fabric API, Cloth Config или GeckoLib).".to_owned(),
+            suspect: missing.clone(),
+            fix_label: Some(lbl),
+            fix_action: Some(FixAction::SearchMissingMod(missing.unwrap_or_default())),
+        };
+    }
+    if low.contains("mixin apply failed") || low.contains("mixintransformererror") || low.contains("injectionerror") {
+        let suspect = extract_mixin(text);
+        return CrashDiagnosis {
+            source_label: source_label.to_owned(),
+            title: "Конфликт модов (Ошибка Mixin)".to_owned(),
+            explanation: "Произошёл конфликт патчей модов (Mixin). Попробуйте отключить или обновить подозреваемый мод.".to_owned(),
+            suspect,
+            fix_label: Some("Открыть моды сборки".to_owned()),
+            fix_action: Some(FixAction::OpenInstanceMods),
+        };
+    }
+    if low.contains("nosuchmethoderror") || low.contains("nosuchfielderror") || low.contains("classnotfoundexception") {
+        return CrashDiagnosis {
+            source_label: source_label.to_owned(),
+            title: "Несовместимая версия мода".to_owned(),
+            explanation: "Установленный мод собран под другую версию Minecraft или библиотеки. Обновите или отключите его.".to_owned(),
+            suspect: text.lines().find(|l| l.trim().starts_with("at ")).map(|s| s.trim().chars().take(70).collect()),
+            fix_label: Some("Открыть моды сборки".to_owned()),
+            fix_action: Some(FixAction::OpenInstanceMods),
+        };
+    }
+    if low.contains("glfw error") || low.contains("glxbadfbconfig") || low.contains("pixel format not accelerated") {
+        return CrashDiagnosis {
+            source_label: source_label.to_owned(),
+            title: "Ошибка видеодрайвера / OpenGL".to_owned(),
+            explanation: "Не удалось инициализировать OpenGL. Попробуйте переключить режим NVIDIA PRIME в Настройках.".to_owned(),
+            suspect: None,
+            fix_label: Some("Переключить NVIDIA PRIME".to_owned()),
+            fix_action: Some(FixAction::ToggleNvidiaOffload),
+        };
+    }
+    CrashDiagnosis {
+        source_label: source_label.to_owned(),
+        title: "Обнаружен сбой выполнения".to_owned(),
+        explanation: "Проверьте строку исключения ниже или отправьте лог разработчику.".to_owned(),
+        suspect: text.lines().find(|l| l.contains("Exception:") || l.starts_with("Caused by:")).map(|s| s.trim().chars().take(120).collect()),
+        fix_label: Some("Открыть моды сборки".to_owned()),
+        fix_action: Some(FixAction::OpenInstanceMods),
+    }
+}
+
+fn extract_mixin(text: &str) -> Option<String> {
+    for line in text.lines() {
+        if let Some(idx) = line.to_ascii_lowercase().find(".mixins.json") {
+            let m = line[..idx].rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-').next().unwrap_or("");
+            if !m.is_empty() && m != "mixins" { return Some(m.to_owned()); }
+        }
+    }
+    None
+}
+
+fn extract_quoted(text: &str) -> Option<String> {
+    for line in text.lines() {
+        let low = line.to_ascii_lowercase();
+        if low.contains("requires") || low.contains("could not find required mod") {
+            for q in ['\'', '"'] {
+                let mut it = line.split(q);
+                let _ = it.next();
+                if let Some(val) = it.next() {
+                    let v = val.trim();
+                    if v.len() >= 2 && v.len() <= 40 && v != "minecraft" && v != "java" && v != "fabricloader" {
+                        return Some(v.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    None
+}

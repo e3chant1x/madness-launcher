@@ -290,16 +290,5 @@ fn run_install(
         let _ = crate::mod_versions::save_manifest(&inst_dir, &manifest);
     }
 
-    if let Ok(entries) = fs::read_dir(inst_dir.join("mods")) {
-        for e in entries.flatten() {
-            let fname = e.file_name().to_string_lossy().to_ascii_lowercase();
-            if (fname.contains("controlify") || fname.contains("ixeris")) && fname.ends_with(".jar") {
-                let mut disabled = e.path().into_os_string();
-                disabled.push(".disabled");
-                let _ = fs::rename(e.path(), disabled);
-            }
-        }
-    }
-
     Ok(format!("✅ Сборка «{}» (MC {}) добавлена во вкладку Играть!", index.name, mc_req))
 }

@@ -192,3 +192,37 @@ fn is_orphan_in_cas(path: &Path, threshold: u64) -> bool {
         false
     }
 }
+
+pub fn cas_dedup_stats() -> (usize, u64) {
+    let mut saved_links = 0usize;
+    let mut saved_bytes = 0u64;
+    if let Ok(shards) = fs::read_dir(objects_dir()) {
+        for shard in shards.flatten() {
+            if let Ok(files) = fs::read_dir(shard.path()) {
+                for f in files.flatten() {
+                    #[cfg(unix)]
+                    if let Ok(meta) = f.metadata() {
+                        use std::os::unix::fs::MetadataExt;
+                        let links = meta.nlink();
+                        if links > 1 {
+                            let extra = (links - 1) as usize;
+                            saved_links += extra;
+                            saved_bytes += (links - 1) * meta.len();
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (saved_links, saved_bytes)
+}
+
+pub fn format_bytes_human(bytes: u64) -> String {
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    if bytes as f64 >= GB {
+        format!("{:.2} ГБ", bytes as f64 / GB)
+    } else {
+        format!("{:.1} МБ", bytes as f64 / MB)
+    }
+}

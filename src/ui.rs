@@ -18,6 +18,8 @@ impl MadnessLauncher {
  if ui.button("+ Новая сборка").clicked() {
  self.tab = Tab::Instances;
  }
+ ui.colored_label(egui::Color32::from_rgb(130, 255, 180), egui::RichText::new(&self.cas_saved_label).small().strong())
+ .on_hover_text("Жёсткие ссылки Content-Addressable Storage: общие моды хранятся на диске в одном экземпляре.");
  });
  });
  ui.add_space(10.0);
@@ -90,13 +92,25 @@ impl MadnessLauncher {
  .corner_radius(egui::CornerRadius::same(10))
  .fill(egui::Color32::from_rgb(27, 217, 106));
 
- ui.vertical_centered(|ui| {
+ ui.horizontal(|ui| {
  if ui.add_enabled(!is_busy, play_btn).clicked() {
  let ram = inst.ram_gb.unwrap_or(self.ram_gb);
  {
  let mut p = self.progress.lock().unwrap_or_else(|e| e.into_inner());
  p.active = true; p.done = 0; p.total = 0;
  p.message = format!("Запуск сборки «{}»...", inst.name);
+ }
+ runner::launch_game_async(inst.mc_version.clone(), inst.mod_loader(), inst.fabric_version.clone(), self.account.clone(), ram, inst.jvm_args.clone(), self.proxy_url.clone(), self.java_path.clone(), inst.dir(), Arc::clone(&self.progress), Arc::clone(&self.logs));
+ }
+ let quick_btn = egui::Button::new(egui::RichText::new("⚡ Быстрый старт").size(15.0).strong())
+ .min_size(egui::vec2(165.0, 44.0))
+ .corner_radius(egui::CornerRadius::same(10));
+ if ui.add_enabled(!is_busy, quick_btn).on_hover_text("Мгновенный запуск последней активной сборки в 1 клик").clicked() {
+ let ram = inst.ram_gb.unwrap_or(self.ram_gb);
+ {
+ let mut p = self.progress.lock().unwrap_or_else(|e| e.into_inner());
+ p.active = true; p.done = 0; p.total = 0;
+ p.message = format!("⚡ Быстрый старт «{}»...", inst.name);
  }
  runner::launch_game_async(inst.mc_version.clone(), inst.mod_loader(), inst.fabric_version.clone(), self.account.clone(), ram, inst.jvm_args.clone(), self.proxy_url.clone(), self.java_path.clone(), inst.dir(), Arc::clone(&self.progress), Arc::clone(&self.logs));
  }
