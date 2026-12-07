@@ -1,8 +1,6 @@
 use crate::api::{client, ModLoader};
 use crate::instances::Instance;
 use serde::{Deserialize, Serialize};
-use sha1::{Digest, Sha1};
-use sha2::Sha512;
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;

@@ -1,9 +1,7 @@
 use crate::api::{client, ModLoader};
 use crate::mod_versions::{load_manifest, record_installed_mod, InstalledModMeta};
 use serde::Deserialize;
-use sha2::{Digest, Sha512};
 use std::collections::{HashSet, VecDeque};
-use std::fs;
 use std::path::Path;
 
 const MAX_DEP_DEPTH: usize = 3;
