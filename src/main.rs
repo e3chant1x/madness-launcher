@@ -232,6 +232,12 @@ impl eframe::App for MadnessLauncher {
  if self.menu_open {
  egui::Panel::left("burger_menu").resizable(false).default_size(175.0).show(ui, |ui| {
  ui.add_space(10.0);
+ let nav_max_h = (ui.available_height() - 115.0).max(120.0);
+ egui::ScrollArea::vertical()
+ .id_salt("side_nav_scroll")
+ .max_height(nav_max_h)
+ .auto_shrink([false, false])
+ .show(ui, |ui| {
  let mut items = vec![
                     (Tab::Play, "Главная"),
                     (Tab::Instances, "Сборки"),
@@ -288,6 +294,8 @@ impl eframe::App for MadnessLauncher {
  txt_color,
  );
  }
+
+  });
 
  ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
  ui.add_space(8.0);
