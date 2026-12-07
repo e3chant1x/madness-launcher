@@ -281,7 +281,7 @@ fn inspect_jar_deep(path: &Path, filename: &str) -> Option<(JarModNode, HashSet<
     None
 }
 
-fn parse_forge_toml(raw: &str, filename: &str, path: &Path) -> Option<JarModNode> {
+fn parse_forge_toml(raw: &str, filename: &str, _path: &Path) -> Option<JarModNode> {
     let mut mod_id = String::new();
     let mut name = String::new();
     let mut version = "0.0.0".to_owned();
