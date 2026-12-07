@@ -78,16 +78,32 @@ impl MadnessLauncher {
             _ => self.pack_results.clone(),
         };
         let web_host = ["modrinth", "com"].join(".");
+        let installed_ids: std::collections::HashSet<String> = if ptype == "mod" {
+            if let Some(ref inst) = active_inst {
+                crate::mod_versions::load_manifest(&inst.dir()).into_values().map(|e| e.project_id).collect()
+            } else {
+                std::collections::HashSet::new()
+            }
+        } else {
+            std::collections::HashSet::new()
+        };
+
         egui::ScrollArea::vertical().show(ui, |ui| {
             for item in &items {
                 egui::Frame::group(ui.style()).corner_radius(egui::CornerRadius::same(10)).show(ui, |ui| {
                     ui.horizontal(|ui| {
+                        let mut drew_icon = false;
                         if let Some(icon) = &item.icon_url {
                             if let Some(src) = self.icons.get_or_fetch(ui.ctx(), icon, &self.proxy_url) {
                                 ui.add(egui::Image::new(src).max_size(egui::vec2(48.0, 48.0)).corner_radius(8.0));
-                            } else {
-                                ui.allocate_ui(egui::vec2(48.0, 48.0), |ui| { ui.spinner(); });
+                                drew_icon = true;
                             }
+                        }
+                        if !drew_icon {
+                            let (ph_rect, _) = ui.allocate_exact_size(egui::vec2(48.0, 48.0), egui::Sense::hover());
+                            ui.painter().rect_filled(ph_rect, 8.0, egui::Color32::from_rgb(38, 44, 56));
+                            let ch = item.title.chars().next().unwrap_or('M').to_uppercase().to_string();
+                            ui.painter().text(ph_rect.center(), egui::Align2::CENTER_CENTER, ch, egui::FontId::proportional(20.0), egui::Color32::from_rgb(160, 175, 195));
                         }
                         ui.vertical(|ui| {
                             ui.horizontal(|ui| {
@@ -116,7 +132,11 @@ impl MadnessLauncher {
                                     }
                                     mrpack::install_modpack_async(self.api_host.clone(), item.clone(), gv_opt.map(|s| s.to_owned()), ld_opt, chosen_ver.map(|v| v.id), self.proxy_url.clone(), Arc::clone(&self.progress));
                                 }
-                            } else if ui.add_enabled(!is_cat_busy, egui::Button::new("➕ Скачать")).clicked() {
+                            } else if {
+                                let is_inst = installed_ids.contains(&item.project_id);
+                                let btn_lbl = if is_inst { "✅ Установлен" } else { "➕ Скачать" };
+                                ui.add_enabled(!is_cat_busy, egui::Button::new(btn_lbl)).clicked()
+                            } {
                                 catalog_async::spawn_download(Arc::clone(&self.catalog_task), self.api_host.clone(), item.clone(), chosen_ver, gv_opt.map(str::to_owned), ld_opt, self.proxy_url.clone(), target_dir.clone(), ptype == "mod");
                             }
 

@@ -36,6 +36,7 @@ pub enum Tab {
 pub struct MadnessLauncher {
     pub tab: Tab,
     pub menu_open: bool,
+    pub nav_pill_y: f32,
     pub account: Account,
     pub offline_input: String,
     pub auth_flow: Arc<Mutex<AuthFlowState>>,
@@ -100,6 +101,7 @@ impl Default for MadnessLauncher {
 
         let mut app = Self {
             error_modal: None,
+            nav_pill_y: 0.0,
             last_err_shown: String::new(),
             catalog_task: Arc::new(Mutex::new(catalog_async::CatalogTaskState::default())),
             tab: Tab::Play,
@@ -231,14 +233,47 @@ impl eframe::App for MadnessLauncher {
                     (Tab::Logs, "📜  Логи"),
                     (Tab::Settings, "⚙  Настройки"),
                 ];
+                let mut item_rects = Vec::with_capacity(items.len());
+                let mut target_y = None;
                 for (t, label) in items {
-                    let btn = egui::Button::new(egui::RichText::new(label).size(15.0))
-                        .min_size(egui::vec2(155.0, 38.0))
-                        .selected(self.tab == t);
-                    if ui.add(btn).clicked() {
+                    let selected = self.tab == t;
+                    let (rect, resp) = ui.allocate_exact_size(egui::vec2(155.0, 38.0), egui::Sense::click());
+                    if selected {
+                        target_y = Some(rect.min.y);
+                    }
+                    if resp.hovered() && !selected {
+                        ui.painter().rect_filled(rect, 9.0, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 14));
+                    }
+                    item_rects.push((rect, label, selected));
+                    if resp.clicked() {
                         self.tab = t;
                     }
                     ui.add_space(4.0);
+                }
+                if let Some(ty) = target_y {
+                    if self.nav_pill_y <= 1.0 {
+                        self.nav_pill_y = ty;
+                    } else if (ty - self.nav_pill_y).abs() > 0.5 {
+                        self.nav_pill_y += (ty - self.nav_pill_y) * 0.25;
+                        ui.ctx().request_repaint();
+                    } else {
+                        self.nav_pill_y = ty;
+                    }
+                    if let Some((first_rect, _, _)) = item_rects.first() {
+                        let pill_rect = egui::Rect::from_min_size(egui::pos2(first_rect.min.x, self.nav_pill_y), egui::vec2(155.0, 38.0));
+                        ui.painter().rect_filled(pill_rect, 9.0, egui::Color32::from_rgba_unmultiplied(27, 217, 106, 38));
+                        ui.painter().rect_stroke(pill_rect, 9.0, egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(27, 217, 106, 130)), egui::StrokeKind::Inside);
+                    }
+                }
+                for (rect, label, selected) in item_rects {
+                    let txt_color = if selected { egui::Color32::from_rgb(130, 255, 180) } else { egui::Color32::from_rgb(215, 220, 230) };
+                    ui.painter().text(
+                        egui::pos2(rect.min.x + 12.0, rect.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        label,
+                        egui::FontId::proportional(15.0),
+                        txt_color,
+                    );
                 }
 
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
