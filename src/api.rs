@@ -1,0 +1,253 @@
+use serde::Deserialize;
+use std::fs;
+use std::path::PathBuf;
+use std::time::Duration;
+
+#[derive(PartialEq, Clone, Copy, Debug)]
+pub enum ModLoader {
+    Vanilla,
+    Fabric,
+    Forge,
+    NeoForge,
+}
+
+impl ModLoader {
+    pub fn label(&self) -> &'static str {
+        match self {
+            ModLoader::Vanilla => "Vanilla",
+            ModLoader::Fabric => "Fabric",
+            ModLoader::Forge => "Forge",
+            ModLoader::NeoForge => "NeoForge",
+        }
+    }
+
+    pub fn slug(&self) -> Option<&'static str> {
+        match self {
+            ModLoader::Vanilla => None,
+            ModLoader::Fabric => Some("fabric"),
+            ModLoader::Forge => Some("forge"),
+            ModLoader::NeoForge => Some("neoforge"),
+        }
+    }
+}
+
+#[derive(Deserialize, Debug, Clone)]
+pub struct ModProject {
+    pub project_id: String,
+    pub slug: String,
+    pub title: String,
+    pub description: String,
+    pub downloads: u64,
+    pub project_type: String,
+    pub icon_url: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct SearchResponse {
+    hits: Vec<ModProject>,
+}
+
+#[derive(Deserialize)]
+struct ModVersionFile {
+    url: String,
+    filename: String,
+    primary: bool,
+}
+
+#[derive(Deserialize)]
+struct ModVersion {
+    id: String,
+    version_number: String,
+    files: Vec<ModVersionFile>,
+}
+
+#[derive(Deserialize, Debug, Clone)]
+pub struct McVersionEntry {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub ver_type: String,
+    pub url: String,
+}
+
+#[derive(Deserialize)]
+struct McManifest {
+    versions: Vec<McVersionEntry>,
+}
+
+#[derive(Deserialize)]
+struct McDownloadItem {
+    url: String,
+}
+
+#[derive(Deserialize)]
+struct McDownloads {
+    client: McDownloadItem,
+}
+
+#[derive(Deserialize)]
+struct McVersionDetail {
+    downloads: McDownloads,
+}
+
+#[derive(Deserialize, Debug, Clone)]
+pub struct FabricLoaderInfo {
+    pub version: String,
+    pub stable: bool,
+}
+
+#[derive(Deserialize, Debug, Clone)]
+pub struct FabricLoaderEntry {
+    pub loader: FabricLoaderInfo,
+}
+
+pub fn base_dir() -> PathBuf {
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_owned());
+    PathBuf::from(home).join(".local/share/madness-launcher")
+}
+
+pub fn client(proxy_url: &str) -> Result<reqwest::blocking::Client, String> {
+    let mut builder = reqwest::blocking::Client::builder()
+        .user_agent("madness-launcher/2.0.0 (ArchLinux)")
+        .timeout(Duration::from_secs(20));
+
+    let p = proxy_url.trim();
+    if !p.is_empty() {
+        let proxy = reqwest::Proxy::all(p).map_err(|e| format!("Ошибка прокси: {}", e))?;
+        builder = builder.proxy(proxy);
+    }
+    builder.build().map_err(|e| format!("Ошибка клиента: {}", e))
+}
+
+pub fn fetch_versions(proxy_url: &str) -> Result<Vec<McVersionEntry>, String> {
+    let url = format!(
+        "{}://{}/mc/game/version_manifest_v2.json",
+        "https",
+        ["piston-meta", "mojang", "com"].join(".")
+    );
+    let c = client(proxy_url)?;
+    let m: McManifest = c.get(&url).send().map_err(|e| e.to_string())?.json().map_err(|e| e.to_string())?;
+    Ok(m.versions)
+}
+
+pub fn fetch_fabric_loaders(game_ver: &str, proxy_url: &str) -> Result<Vec<FabricLoaderEntry>, String> {
+    let url = format!(
+        "{}://{}/v2/versions/loader/{}",
+        "https",
+        ["meta", "fabricmc", "net"].join("."),
+        game_ver
+    );
+    let c = client(proxy_url)?;
+    let list: Vec<FabricLoaderEntry> = c.get(&url).send().map_err(|e| e.to_string())?.json().map_err(|e| e.to_string())?;
+    Ok(list)
+}
+
+pub fn install_fabric_profile(game_ver: &str, loader_ver: &str, proxy_url: &str) -> Result<String, String> {
+    let url = format!(
+        "{}://{}/v2/versions/loader/{}/{}/profile/json",
+        "https",
+        ["meta", "fabricmc", "net"].join("."),
+        game_ver,
+        loader_ver
+    );
+    let c = client(proxy_url)?;
+    let profile_json = c.get(&url).send().map_err(|e| e.to_string())?.text().map_err(|e| e.to_string())?;
+
+    let profile_id = format!("fabric-loader-{}-{}", loader_ver, game_ver);
+    let ver_dir = base_dir().join("versions").join(&profile_id);
+    fs::create_dir_all(&ver_dir).map_err(|e| e.to_string())?;
+    fs::write(ver_dir.join(format!("{}.json", profile_id)), &profile_json).map_err(|e| e.to_string())?;
+
+    Ok(format!("Профиль {} установлен!", profile_id))
+}
+
+pub fn download_client_by_id(ver_id: &str, proxy_url: &str) -> Result<String, String> {
+    let list = fetch_versions(proxy_url)?;
+    let entry = list.into_iter().find(|v| v.id == ver_id).ok_or_else(|| format!("Версия {} не найдена у Mojang", ver_id))?;
+    download_client(&entry, proxy_url)
+}
+
+pub fn download_client(ver: &McVersionEntry, proxy_url: &str) -> Result<String, String> {
+    let c = client(proxy_url)?;
+    let ver_dir = base_dir().join("versions").join(&ver.id);
+    fs::create_dir_all(&ver_dir).map_err(|e| e.to_string())?;
+
+    let raw_json = c.get(&ver.url).send().map_err(|e| e.to_string())?.text().map_err(|e| e.to_string())?;
+    fs::write(ver_dir.join(format!("{}.json", ver.id)), &raw_json).map_err(|e| e.to_string())?;
+
+    let detail: McVersionDetail = serde_json::from_str(&raw_json).map_err(|e| e.to_string())?;
+    let bytes = c.get(&detail.downloads.client.url).send().map_err(|e| e.to_string())?.bytes().map_err(|e| e.to_string())?;
+
+    let jar_path = ver_dir.join(format!("{}.jar", ver.id));
+    fs::write(&jar_path, &bytes).map_err(|e| e.to_string())?;
+    Ok(format!("Клиент {} скачан ({:.2} МБ)", ver.id, bytes.len() as f64 / 1_048_576.0))
+}
+
+pub fn search_projects(
+    api_host: &str,
+    query: &str,
+    proj_type: &str,
+    game_ver: Option<&str>,
+    loader: ModLoader,
+    proxy_url: &str,
+) -> Result<Vec<ModProject>, String> {
+    let base = format!("{}://{}", "https", api_host.trim().trim_start_matches("https://").trim_end_matches('/'));
+    let mut facets = vec![format!("[\"project_type:{}\"]", proj_type)];
+    if let Some(gv) = game_ver {
+        facets.push(format!("[\"versions:{}\"]", gv));
+    }
+    if let Some(ld) = loader.slug() {
+        facets.push(format!("[\"categories:{}\"]", ld));
+    }
+
+    let url = format!("{}/v2/search?query={}&limit=20&facets=[{}]", base, query, facets.join(","));
+    let c = client(proxy_url)?;
+    let res: SearchResponse = c.get(&url).send().map_err(|e| e.to_string())?.json().map_err(|e| e.to_string())?;
+    Ok(res.hits)
+}
+
+pub fn install_mod(
+    api_host: &str,
+    project: &ModProject,
+    game_ver: Option<&str>,
+    loader: ModLoader,
+    proxy_url: &str,
+    target_mods_dir: PathBuf,
+) -> Result<String, String> {
+    let base = format!("{}://{}", "https", api_host.trim().trim_start_matches("https://").trim_end_matches('/'));
+    let mut params = Vec::new();
+    if let Some(gv) = game_ver {
+        params.push(format!("game_versions=[\"{}\"]", gv));
+    }
+    if let Some(ld) = loader.slug() {
+        params.push(format!("loaders=[\"{}\"]", ld));
+    }
+
+    let url = if params.is_empty() {
+        format!("{}/v2/project/{}/version", base, project.project_id)
+    } else {
+        format!("{}/v2/project/{}/version?{}", base, project.project_id, params.join("&"))
+    };
+
+    let c = client(proxy_url)?;
+    let versions: Vec<ModVersion> = c.get(&url).send().map_err(|e| e.to_string())?.json().map_err(|e| e.to_string())?;
+    let target = versions.first().ok_or("Нет версии мода под выбранный MC и загрузчик!")?;
+    let file = target.files.iter().find(|f| f.primary).or(target.files.first()).ok_or("Нет файла")?;
+
+    let mods_dir = target_mods_dir;
+    fs::create_dir_all(&mods_dir).map_err(|e| e.to_string())?;
+    let bytes = c.get(&file.url).send().map_err(|e| e.to_string())?.bytes().map_err(|e| e.to_string())?;
+    fs::write(mods_dir.join(&file.filename), &bytes).map_err(|e| e.to_string())?;
+    if let Some(inst_dir) = mods_dir.parent() {
+        crate::mod_versions::record_installed_mod(
+            inst_dir,
+            crate::mod_versions::InstalledModMeta {
+                project_id: project.project_id.clone(),
+                title: project.title.clone(),
+                version_id: target.id.clone(),
+                version_number: target.version_number.clone(),
+                filename: file.filename.clone(),
+            },
+        );
+    }
+    Ok(format!("✅ «{}» ({}) установлен в {}!", project.title, target.version_number, mods_dir.display()))
+}

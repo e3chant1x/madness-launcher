@@ -1,0 +1,395 @@
+use crate::api::{base_dir, client, ModLoader};
+use crate::auth::Account;
+use serde::Deserialize;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+#[derive(Clone, Default)]
+pub struct LaunchProgress {
+    pub active: bool,
+    pub message: String,
+    pub done: usize,
+    pub total: usize,
+}
+
+#[derive(Deserialize, Debug)]
+struct RuleOs {
+    name: Option<String>,
+}
+
+#[derive(Deserialize, Debug)]
+struct Rule {
+    action: String,
+    os: Option<RuleOs>,
+}
+
+#[derive(Deserialize, Debug)]
+struct LibArtifact {
+    path: String,
+    url: String,
+}
+
+#[derive(Deserialize, Debug)]
+struct LibDownloads {
+    artifact: Option<LibArtifact>,
+}
+
+#[derive(Deserialize, Debug)]
+struct Library {
+    name: String,
+    url: Option<String>,
+    downloads: Option<LibDownloads>,
+    rules: Option<Vec<Rule>>,
+}
+
+#[derive(Deserialize, Debug)]
+struct AssetIndexInfo {
+    id: String,
+    url: String,
+}
+
+#[derive(Deserialize, Debug)]
+struct VersionProfile {
+    #[serde(rename = "mainClass")]
+    main_class: String,
+    libraries: Vec<Library>,
+    #[serde(rename = "assetIndex")]
+    asset_index: Option<AssetIndexInfo>,
+}
+
+fn is_allowed_on_linux(rules: &Option<Vec<Rule>>) -> bool {
+    let Some(rules) = rules else { return true };
+    let mut allowed = false;
+    for r in rules {
+        let ok = match &r.os {
+            None => true,
+            Some(os) => os.name.as_deref() == Some("linux"),
+        };
+        if ok {
+            allowed = r.action == "allow";
+        }
+    }
+    allowed
+}
+
+fn maven_to_path_and_url(coord: &str, base_url: &str) -> Option<(String, String)> {
+    let parts: Vec<&str> = coord.split(':').collect();
+    if parts.len() < 3 {
+        return None;
+    }
+    let group_path = parts[0].replace('.', "/");
+    let artifact = parts[1];
+    let version = parts[2];
+    let classifier = if parts.len() >= 4 { format!("-{}", parts[3]) } else { String::new() };
+    let rel = format!("{}/{}/{}/{}-{}{}.jar", group_path, artifact, version, artifact, version, classifier);
+    let url = format!("{}/{}", base_url.trim_end_matches('/'), rel);
+    Some((rel, url))
+}
+
+fn ensure_file(http: &reqwest::blocking::Client, url: &str, dest: &Path) -> Result<(), String> {
+    if dest.exists() {
+        return Ok(());
+    }
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let bytes = http
+        .get(url)
+        .send()
+        .map_err(|e| format!("Ошибка сети ({}): {}", url, e))?
+        .bytes()
+        .map_err(|e| e.to_string())?;
+    fs::write(dest, &bytes).map_err(|e| e.to_string())
+}
+
+fn resolve_java_bin(custom: &str, mc_ver: &str) -> Result<String, String> {
+    let trimmed = custom.trim();
+    if !trimmed.is_empty() {
+        let pb = Path::new(trimmed);
+        if pb.is_file() {
+            return Ok(trimmed.to_owned());
+        }
+        return Err(format!("Указанный путь к Java не найден: {}", trimmed));
+    }
+
+    let needs_modern_java = mc_ver.split('.').next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(1) >= 26;
+
+    if let Ok(entries) = fs::read_dir("/usr/lib/jvm") {
+        let mut found: Vec<(u32, PathBuf)> = entries
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                let bin = e.path().join("bin/java");
+                if !bin.is_file() {
+                    return None;
+                }
+                let ver = name
+                    .split(|c: char| !c.is_ascii_digit())
+                    .filter_map(|n| n.parse::<u32>().ok())
+                    .next()
+                    .unwrap_or(0);
+                Some((ver, bin))
+            })
+            .collect();
+        found.sort_by_key(|(ver, _)| *ver);
+
+        if !needs_modern_java {
+            if let Some((_, j21)) = found.iter().find(|(v, _)| *v == 21) {
+                return Ok(j21.to_string_lossy().into_owned());
+            }
+        }
+        if let Some((_, best)) = found.last() {
+            return Ok(best.to_string_lossy().into_owned());
+        }
+    }
+    Ok("java".to_owned())
+}
+
+fn lib_key(coord: &str) -> String {
+    let parts: Vec<&str> = coord.split(':').collect();
+    if parts.len() >= 4 {
+        format!("{}:{}:{}", parts[0], parts[1], parts[3])
+    } else if parts.len() >= 2 {
+        format!("{}:{}", parts[0], parts[1])
+    } else {
+        coord.to_owned()
+    }
+}
+
+fn collect_libs(
+    libs: &[Library],
+    http: &reqwest::blocking::Client,
+    libs_dir: &Path,
+    cp: &mut Vec<PathBuf>,
+    seen: &mut std::collections::HashSet<String>,
+) -> Result<(), String> {
+    let default_maven = format!("{}://{}", "https", ["maven", "fabricmc", "net"].join("."));
+    for lib in libs {
+        if !is_allowed_on_linux(&lib.rules) {
+            continue;
+        }
+        let key = lib_key(&lib.name);
+        if !seen.insert(key) {
+            continue;
+        }
+        if let Some(dl) = &lib.downloads {
+            if let Some(art) = &dl.artifact {
+                let dest = libs_dir.join(&art.path);
+                ensure_file(http, &art.url, &dest)?;
+                cp.push(dest);
+                continue;
+            }
+        }
+        let repo = lib.url.as_deref().unwrap_or(&default_maven);
+        if let Some((rel, url)) = maven_to_path_and_url(&lib.name, repo) {
+            let dest = libs_dir.join(&rel);
+            ensure_file(http, &url, &dest)?;
+            cp.push(dest);
+        }
+    }
+    Ok(())
+}
+
+fn download_assets_parallel(
+    idx_path: &Path,
+    objects_dir: &Path,
+    proxy_url: &str,
+    prog: &Arc<Mutex<LaunchProgress>>,
+) -> Result<(), String> {
+    let raw = fs::read_to_string(idx_path).map_err(|e| e.to_string())?;
+    let val: serde_json::Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+    let Some(objs) = val.get("objects").and_then(|o| o.as_object()) else {
+        return Ok(());
+    };
+
+    let host = ["resources", "download", "minecraft", "net"].join(".");
+    let mut missing: Vec<(String, PathBuf)> = Vec::new();
+
+    for (_name, item) in objs {
+        if let Some(hash) = item.get("hash").and_then(|h| h.as_str()) {
+            if hash.len() < 2 {
+                continue;
+            }
+            let prefix = &hash[0..2];
+            let dest = objects_dir.join(prefix).join(hash);
+            if !dest.exists() {
+                let url = format!("{}://{}/{}/{}", "https", host, prefix, hash);
+                missing.push((url, dest));
+            }
+        }
+    }
+
+    let total = missing.len();
+    if total == 0 {
+        return Ok(());
+    }
+
+    if let Ok(mut p) = prog.lock() {
+        p.total = total;
+        p.done = 0;
+        p.message = format!("Скачивание ассетов: 0 / {}", total);
+    }
+
+    let queue = Arc::new(Mutex::new(missing));
+    let counter = Arc::new(AtomicUsize::new(0));
+    let mut handles = Vec::new();
+
+    for _ in 0..12 {
+        let q = Arc::clone(&queue);
+        let cnt = Arc::clone(&counter);
+        let pr = Arc::clone(prog);
+        let proxy = proxy_url.to_owned();
+
+        handles.push(thread::spawn(move || {
+            let Ok(http) = client(&proxy) else { return };
+            loop {
+                let task = {
+                    let mut guard = q.lock().unwrap();
+                    guard.pop()
+                };
+                let Some((url, dest)) = task else { break };
+                let _ = ensure_file(&http, &url, &dest);
+                let finished = cnt.fetch_add(1, Ordering::Relaxed) + 1;
+                if let Ok(mut p) = pr.lock() {
+                    p.done = finished;
+                    p.message = format!("Скачивание ассетов: {} / {}", finished, total);
+                }
+            }
+        }));
+    }
+
+    for h in handles {
+        let _ = h.join();
+    }
+    Ok(())
+}
+
+pub fn launch_game_async(
+    mc_ver: String,
+    loader: ModLoader,
+    fabric_ver: Option<String>,
+    account: Account,
+    ram_gb: u32,
+    jvm_args: String,
+    proxy_url: String,
+    java_custom: String,
+    game_dir: PathBuf,
+    prog: Arc<Mutex<LaunchProgress>>,
+) {
+    thread::spawn(move || {
+        let res = run_pipeline(&mc_ver, loader, fabric_ver.as_deref(), &account, ram_gb, &jvm_args, &proxy_url, &java_custom, &game_dir, &prog);
+        if let Ok(mut p) = prog.lock() {
+            p.active = false;
+            p.message = match res {
+                Ok(msg) => msg,
+                Err(e) => format!("Ошибка запуска: {}", e),
+            };
+        }
+    });
+}
+
+fn run_pipeline(
+    mc_ver: &str,
+    loader: ModLoader,
+    fabric_ver: Option<&str>,
+    account: &Account,
+    ram_gb: u32,
+    jvm_args: &str,
+    proxy_url: &str,
+    java_custom: &str,
+    game_dir: &Path,
+    prog: &Arc<Mutex<LaunchProgress>>,
+) -> Result<String, String> {
+    let java_bin = resolve_java_bin(java_custom, mc_ver)?;
+    let root = base_dir();
+    let http = client(proxy_url)?;
+    let libs_dir = root.join("libraries");
+    let assets_dir = root.join("assets");
+    fs::create_dir_all(assets_dir.join("indexes")).map_err(|e| e.to_string())?;
+    fs::create_dir_all(assets_dir.join("objects")).map_err(|e| e.to_string())?;
+
+    let vanilla_json = root.join("versions").join(mc_ver).join(format!("{}.json", mc_ver));
+    let vanilla_jar = root.join("versions").join(mc_ver).join(format!("{}.jar", mc_ver));
+    if !vanilla_jar.exists() {
+        return Err("Сначала нажми «⬇ Скачать клиент и профиль»!".to_owned());
+    }
+
+    if let Ok(mut p) = prog.lock() {
+        p.message = "Проверка библиотек Java...".to_owned();
+    }
+
+    let raw_v = fs::read_to_string(&vanilla_json).map_err(|e| e.to_string())?;
+    let vanilla: VersionProfile = serde_json::from_str(&raw_v).map_err(|e| e.to_string())?;
+    let mut cp: Vec<PathBuf> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut main_class = vanilla.main_class.clone();
+
+    if loader == ModLoader::Fabric {
+        let fver = fabric_ver.ok_or("Не выбрана версия Fabric Loader")?;
+        let pid = format!("fabric-loader-{}-{}", fver, mc_ver);
+        let fjson = root.join("versions").join(&pid).join(format!("{}.json", pid));
+        if !fjson.exists() {
+            return Err("Профиль Fabric не скачан — нажми «⬇ Скачать клиент и профиль»!".to_owned());
+        }
+        let raw_f = fs::read_to_string(&fjson).map_err(|e| e.to_string())?;
+        let fab: VersionProfile = serde_json::from_str(&raw_f).map_err(|e| e.to_string())?;
+        main_class = fab.main_class;
+        collect_libs(&fab.libraries, &http, &libs_dir, &mut cp, &mut seen)?;
+    }
+
+    collect_libs(&vanilla.libraries, &http, &libs_dir, &mut cp, &mut seen)?;
+    cp.push(vanilla_jar);
+
+    let asset_id = if let Some(ai) = &vanilla.asset_index {
+        let idx_path = assets_dir.join("indexes").join(format!("{}.json", ai.id));
+        ensure_file(&http, &ai.url, &idx_path)?;
+        download_assets_parallel(&idx_path, &assets_dir.join("objects"), proxy_url, prog)?;
+        ai.id.clone()
+    } else {
+        "legacy".to_owned()
+    };
+
+    let cp_str = cp.iter().map(|p| p.to_string_lossy().into_owned()).collect::<Vec<_>>().join(":");
+    let natives_dir = root.join("natives").join(mc_ver);
+    fs::create_dir_all(&natives_dir).map_err(|e| e.to_string())?;
+
+    let mut cmd = Command::new(&java_bin);
+    cmd.current_dir(game_dir)
+        .env("WAYLAND_DISPLAY", "")
+        .env("GDK_BACKEND", "x11")
+        .env("__NV_PRIME_RENDER_OFFLOAD", "1")
+        .env("__GLX_VENDOR_LIBRARY_NAME", "nvidia")
+        .env("__VK_LAYER_NV_optimus", "NVIDIA_only")
+        .arg(format!("-Xmx{}G", ram_gb))
+        .arg("-Dorg.lwjgl.opengl.libname=libGLX_nvidia.so.0")
+        .arg("-XX:+UseG1GC")
+        .arg("-XX:+UnlockExperimentalVMOptions")
+        .arg("-XX:G1NewSizePercent=20")
+        .arg("-XX:G1ReservePercent=20")
+        .arg("-XX:MaxGCPauseMillis=50")
+        .arg("-XX:G1HeapRegionSize=32M");
+    for extra in jvm_args.split_whitespace() {
+        cmd.arg(extra);
+    }
+    cmd
+        .arg(format!("-Djava.library.path={}", natives_dir.display()))
+        .arg("-cp")
+        .arg(&cp_str)
+        .arg(&main_class)
+        .arg("--username").arg(&account.username)
+        .arg("--version").arg(mc_ver)
+        .arg("--gameDir").arg(game_dir)
+        .arg("--assetsDir").arg(&assets_dir)
+        .arg("--assetIndex").arg(&asset_id)
+        .arg("--uuid").arg(&account.uuid)
+        .arg("--accessToken").arg(&account.access_token)
+        .arg("--userType").arg(if account.is_microsoft { "msa" } else { "legacy" })
+        .spawn()
+        .map_err(|e| format!("Ошибка запуска ({}): {}", java_bin, e))?;
+
+    Ok(format!("🚀 Minecraft {} ({}) запущен для {}!", mc_ver, loader.label(), &account.username))
+}
