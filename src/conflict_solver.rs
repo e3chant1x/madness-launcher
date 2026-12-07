@@ -2,7 +2,7 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Cursor, Read};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use zip::ZipArchive;
 
 #[derive(Clone, Debug)]
@@ -11,7 +11,6 @@ pub struct JarModNode {
     pub name: String,
     pub version: String,
     pub filename: String,
-    pub path: PathBuf,
     pub provides: HashSet<String>,
     pub depends: HashMap<String, String>,
     pub conflicts: HashMap<String, String>,
@@ -268,7 +267,7 @@ fn inspect_jar_deep(path: &Path, filename: &str) -> Option<(JarModNode, HashSet<
                 }
             }
         }
-        return Some((JarModNode { mod_id, name, version, filename: filename.to_owned(), path: path.to_path_buf(), provides, depends, conflicts }, nested_ids));
+        return Some((JarModNode { mod_id, name, version, filename: filename.to_owned(), provides, depends, conflicts }, nested_ids));
     }
 
     for toml_path in ["META-INF/neoforge.mods.toml", "META-INF/mods.toml"] {
@@ -325,7 +324,7 @@ fn parse_forge_toml(raw: &str, filename: &str, path: &Path) -> Option<JarModNode
     if in_dep && !cur_id.is_empty() && cur_req { depends.insert(cur_id, cur_rng); }
     if mod_id.is_empty() { return None; }
     if name.is_empty() { name = mod_id.clone(); }
-    Some(JarModNode { mod_id, name, version, filename: filename.to_owned(), path: path.to_path_buf(), provides: HashSet::new(), depends, conflicts: HashMap::new() })
+    Some(JarModNode { mod_id, name, version, filename: filename.to_owned(), provides: HashSet::new(), depends, conflicts: HashMap::new() })
 }
 
 fn parse_ver_nums(v: &str) -> Vec<u64> {
