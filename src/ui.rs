@@ -365,7 +365,65 @@ impl MadnessLauncher {
  })
  .collect();
  files.sort_by_key(|e| e.file_name());
- ui.label(format!("Всего файлов: {} (с привязкой Modrinth: {})", files.len(), manifest.len()));
+ let mut state_sig = format!("{}:{}:", inst.id, files.len());
+ for f in &files {
+     state_sig.push_str(&f.file_name().to_string_lossy());
+     state_sig.push(';');
+ }
+ if self.inst_conflicts_key != state_sig {
+     self.inst_conflicts = crate::conflict_solver::analyze_instance_mods(&inst.dir(), &inst.mc_version);
+     self.inst_conflicts_key = state_sig;
+ }
+
+ ui.horizontal(|ui| {
+     ui.label(format!("Всего файлов: {} (с привязкой Modrinth: {})", files.len(), manifest.len()));
+     if ui.small_button("Пересчитать граф").clicked() {
+         self.inst_conflicts_key.clear();
+     }
+ });
+
+ if self.inst_conflicts.is_empty() {
+     ui.colored_label(egui::Color32::from_rgb(27, 217, 106), "Граф зависимостей чист: конфликтов версий и циклов не обнаружено.");
+ } else {
+     for c in self.inst_conflicts.clone() {
+         egui::Frame::group(ui.style())
+             .fill(egui::Color32::from_rgba_unmultiplied(190, 45, 45, 38))
+             .stroke(egui::Stroke::new(1.5, egui::Color32::from_rgb(240, 85, 85)))
+             .corner_radius(egui::CornerRadius::same(9))
+             .show(ui, |ui| {
+                 ui.colored_label(egui::Color32::from_rgb(255, 115, 115), egui::RichText::new(&c.summary).strong());
+                 ui.label(egui::RichText::new(&c.detail).small());
+                 ui.add_space(4.0);
+                 ui.horizontal(|ui| {
+                     if ui.small_button(format!("Отключить «{}»", c.culprit_name)).clicked() {
+                         let src_p = inst.dir().join("mods").join(&c.culprit_filename);
+                         let dst_p = inst.dir().join("mods").join(format!("{}.disabled", c.culprit_filename));
+                         if std::fs::rename(&src_p, &dst_p).is_ok() {
+                             self.inst_conflicts_key.clear();
+                             self.status = format!("Мод «{}» отключён (.disabled).", c.culprit_name);
+                         }
+                     }
+                     if ui.small_button(format!("Удалить «{}»", c.culprit_name)).clicked() {
+                         let src_p = inst.dir().join("mods").join(&c.culprit_filename);
+                         if std::fs::remove_file(&src_p).is_ok() {
+                             let _ = crate::cas::gc_unreferenced_blobs();
+                             let mut m = crate::mod_versions::load_manifest(&inst.dir());
+                             m.remove(&c.culprit_filename);
+                             let _ = crate::mod_versions::save_manifest(&inst.dir(), &m);
+                             self.inst_conflicts_key.clear();
+                             self.status = format!("Мод «{}» удалён.", c.culprit_name);
+                         }
+                     }
+                     if ui.small_button(format!("Подобрать «{}» в Modrinth", c.target_mod_id)).clicked() {
+                         self.search_query = c.target_mod_id.clone();
+                         self.tab = Tab::Mods;
+                         self.status = format!("Открыт поиск «{}» для разрешения конфликта.", c.target_mod_id);
+                     }
+                 });
+             });
+         ui.add_space(4.0);
+     }
+ }
  ui.separator();
 
  egui::ScrollArea::vertical().show(ui, |ui| {

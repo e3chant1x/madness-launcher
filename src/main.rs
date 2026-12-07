@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod cas;
+mod conflict_solver;
 mod crash_analyzer;
 mod deps_resolver;
 mod errors;
@@ -57,6 +58,8 @@ pub struct MadnessLauncher {
  pub cat_total: HashMap<String, usize>,
  pub cat_sort: String,
  pub crash_diagnosis: Option<crash_analyzer::CrashDiagnosis>,
+ pub inst_conflicts: Vec<conflict_solver::ModConflict>,
+ pub inst_conflicts_key: String,
  pub java_path: String,
  pub api_host: String,
  pub ms_client_id: String,
@@ -122,6 +125,8 @@ impl Default for MadnessLauncher {
  cat_total: HashMap::new(),
  cat_sort: "downloads".to_owned(),
  crash_diagnosis: None,
+ inst_conflicts: Vec::new(),
+ inst_conflicts_key: String::new(),
  error_modal: None,
  nav_pill_y: 0.0,
  last_err_shown: String::new(),
