@@ -133,7 +133,7 @@ impl Default for MadnessLauncher {
  fn default() -> Self {
  let cfg = config::LauncherConfig::load();
 
- let mut app = Self {
+ let app = Self {
  allow_unofficial_ports: cfg.allow_unofficial_ports,
  port_query: String::new(),
  inst_icon_input: String::new(),

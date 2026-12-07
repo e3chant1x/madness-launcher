@@ -11,7 +11,6 @@ struct MavenVersionsResp {
 }
 
 pub struct NeoForgeProfile {
-    pub version_id: String,
     pub main_class: String,
     pub extra_jvm_args: Vec<String>,
     pub extra_game_args: Vec<String>,
@@ -133,7 +132,6 @@ fn parse_neoforge_json(ver_json: &Path, libs_dir: &Path, version_id: &str) -> Re
     }
 
     Ok(NeoForgeProfile {
-        version_id: version_id.to_owned(),
         main_class,
         extra_jvm_args,
         extra_game_args,
