@@ -10,6 +10,16 @@ impl MadnessLauncher {
  self.instances.get(self.selected_instance).cloned()
  }
 
+    fn launch_instance(&self, inst: &Instance, prefix: &str) {
+        let ram = inst.ram_gb.unwrap_or(self.ram_gb);
+        {
+            let mut p = self.progress.lock().unwrap_or_else(|e| e.into_inner());
+            p.active = true; p.done = 0; p.total = 0;
+            p.message = format!("{} «{}»...", prefix, inst.name);
+        }
+        runner::launch_game_async(inst.mc_version.clone(), inst.mod_loader(), inst.fabric_version.clone(), self.account.clone(), ram, inst.jvm_args.clone(), self.proxy_url.clone(), self.java_path.clone(), inst.dir(), Arc::clone(&self.progress), Arc::clone(&self.logs));
+    }
+
  pub fn render_play(&mut self, ui: &mut egui::Ui) {
  let is_busy = self.progress.lock().unwrap_or_else(|e| e.into_inner()).active;
  ui.horizontal(|ui| {
@@ -42,7 +52,7 @@ impl MadnessLauncher {
  return;
  }
 
- let list_snap = self.instances.clone();
+ let list_snap = std::mem::take(&mut self.instances);
  egui::ScrollArea::vertical().max_height(310.0).show(ui, |ui| {
  for (idx, inst) in list_snap.iter().enumerate() {
  let is_sel = idx == self.selected_instance;
@@ -94,25 +104,13 @@ impl MadnessLauncher {
 
  ui.horizontal(|ui| {
  if ui.add_enabled(!is_busy, play_btn).clicked() {
- let ram = inst.ram_gb.unwrap_or(self.ram_gb);
- {
- let mut p = self.progress.lock().unwrap_or_else(|e| e.into_inner());
- p.active = true; p.done = 0; p.total = 0;
- p.message = format!("Запуск сборки «{}»...", inst.name);
- }
- runner::launch_game_async(inst.mc_version.clone(), inst.mod_loader(), inst.fabric_version.clone(), self.account.clone(), ram, inst.jvm_args.clone(), self.proxy_url.clone(), self.java_path.clone(), inst.dir(), Arc::clone(&self.progress), Arc::clone(&self.logs));
+ self.launch_instance(&inst, "Запуск сборки");
  }
  let quick_btn = egui::Button::new(egui::RichText::new("⚡ Быстрый старт").size(15.0).strong())
  .min_size(egui::vec2(165.0, 44.0))
  .corner_radius(egui::CornerRadius::same(10));
  if ui.add_enabled(!is_busy, quick_btn).on_hover_text("Мгновенный запуск последней активной сборки в 1 клик").clicked() {
- let ram = inst.ram_gb.unwrap_or(self.ram_gb);
- {
- let mut p = self.progress.lock().unwrap_or_else(|e| e.into_inner());
- p.active = true; p.done = 0; p.total = 0;
- p.message = format!("⚡ Быстрый старт «{}»...", inst.name);
- }
- runner::launch_game_async(inst.mc_version.clone(), inst.mod_loader(), inst.fabric_version.clone(), self.account.clone(), ram, inst.jvm_args.clone(), self.proxy_url.clone(), self.java_path.clone(), inst.dir(), Arc::clone(&self.progress), Arc::clone(&self.logs));
+ self.launch_instance(&inst, "⚡ Быстрый старт");
  }
  });
  }
@@ -176,6 +174,7 @@ impl MadnessLauncher {
  ui.add_space(4.0);
  }
  });
+ self.instances = list_snap;
  ui.add_space(8.0);
  ui.separator();
  ui.heading("Создать новую сборку");
@@ -285,8 +284,9 @@ impl MadnessLauncher {
  if ui.button("Добавить моды из Modrinth").clicked() {
  self.tab = Tab::Mods;
  }
+ ui.add(egui::TextEdit::singleline(&mut self.mrpack_ver_input).hint_text("1.0.0").desired_width(64.0));
  if ui.button("Экспортировать .mrpack").clicked() {
- match crate::mrpack_export::export_instance_mrpack(&inst) {
+ match crate::mrpack_export::export_instance_mrpack(&inst, &self.mrpack_ver_input) {
  Ok(p) => {
  if let Some(parent) = p.parent() { let _ = open::that(parent); }
  self.status = format!("Сборка экспортирована: {}", p.display());
@@ -334,7 +334,7 @@ impl MadnessLauncher {
 
  ui.horizontal(|ui| {
  ui.label("Загрузчик:");
- for ld in [ModLoader::Vanilla, ModLoader::Fabric] {
+ for ld in [ModLoader::Vanilla, ModLoader::Fabric, ModLoader::NeoForge] {
  if ui.selectable_value(&mut self.loader, ld, ld.label()).clicked() {
  self.refresh_fabric();
  }

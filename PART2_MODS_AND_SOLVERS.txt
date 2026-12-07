@@ -1,4 +1,4 @@
-=== MADNESS LAUNCHER v1.0.0 — PART2_MODS_AND_SOLVERS.txt ===
+=== MADNESS LAUNCHER v1.0.0 (AUDITED) — PART2_MODS_AND_SOLVERS.txt ===
 
 
 // ==================== FILE: src/mod_versions.rs (159 lines) ====================
@@ -305,7 +305,7 @@ pub fn resolve_and_install_required_deps(
     installed_names
 }
 
-// ==================== FILE: src/conflict_solver.rs (399 lines) ====================
+// ==================== FILE: src/conflict_solver.rs (451 lines) ====================
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
@@ -606,6 +606,7 @@ fn parse_forge_toml(raw: &str, filename: &str, _path: &Path) -> Option<JarModNod
         .to_owned();
 
     let mut depends = HashMap::new();
+    let mut conflicts = HashMap::new();
     if let Some(deps_table) = doc.get("dependencies").and_then(|v| v.as_table()) {
         let mod_deps = deps_table
             .get(&mod_id)
@@ -614,11 +615,16 @@ fn parse_forge_toml(raw: &str, filename: &str, _path: &Path) -> Option<JarModNod
             .flatten();
         for dep in mod_deps {
             let Some(dep_id) = dep.get("modId").and_then(|v| v.as_str()) else { continue; };
+            let dep_type = dep.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            let range = dep.get("versionRange").and_then(|v| v.as_str()).unwrap_or("*").to_owned();
+            if dep_type == "incompatible" || dep_type == "discouraged" {
+                conflicts.insert(dep_id.to_owned(), range);
+                continue;
+            }
             let is_req = dep.get("mandatory").and_then(|v| v.as_bool()).unwrap_or_else(|| {
-                dep.get("type").and_then(|v| v.as_str()).map(|t| t == "required").unwrap_or(true)
+                if dep_type.is_empty() { true } else { dep_type == "required" }
             });
             if is_req {
-                let range = dep.get("versionRange").and_then(|v| v.as_str()).unwrap_or("*").to_owned();
                 depends.insert(dep_id.to_owned(), range);
             }
         }
@@ -631,7 +637,7 @@ fn parse_forge_toml(raw: &str, filename: &str, _path: &Path) -> Option<JarModNod
         filename: filename.to_owned(),
         provides: HashSet::new(),
         depends,
-        conflicts: HashMap::new(),
+        conflicts,
     })
 }
 
@@ -693,6 +699,9 @@ fn matches_single_token(actual: &str, token: &str) -> bool {
     if let Some(r) = t.strip_prefix('~') {
         if cmp_ver(actual, r).is_lt() { return false; }
         let (b, a) = (parse_ver_nums(r), parse_ver_nums(actual));
+        if b.len() < 2 {
+            return a.first().unwrap_or(&0) == b.first().unwrap_or(&0);
+        }
         return a.first().unwrap_or(&0) == b.first().unwrap_or(&0) && a.get(1).unwrap_or(&0) == b.get(1).unwrap_or(&0);
     }
     if t.ends_with(".x") || t.ends_with(".*") || t.ends_with(".X") {
@@ -704,6 +713,49 @@ fn matches_single_token(actual: &str, token: &str) -> bool {
     cmp_ver(actual, t).is_eq()
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::matches_range;
+    use crate::auth::offline_uuid;
+    use crate::logs::{classify_line, LogLevel};
+
+    #[test]
+    fn test_semver_caret_zero_minor_and_patch() {
+        assert!(matches_range("0.2.3", "^0.2.3"));
+        assert!(matches_range("0.2.9", "^0.2.3"));
+        assert!(!matches_range("0.3.0", "^0.2.3"));
+        assert!(matches_range("0.0.3", "^0.0.3"));
+        assert!(!matches_range("0.0.4", "^0.0.3"));
+        assert!(matches_range("1.9.0", "^1.2.0"));
+        assert!(!matches_range("2.0.0", "^1.2.0"));
+    }
+
+    #[test]
+    fn test_semver_wildcards_and_tilde() {
+        assert!(matches_range("1.2.0", "1.2.x"));
+        assert!(matches_range("1.2.9", "1.2.x"));
+        assert!(!matches_range("1.20.1", "1.2.x"));
+        assert!(matches_range("1.5.0", "~1"));
+        assert!(!matches_range("2.0.0", "~1"));
+        assert!(matches_range("1.20.4", "[1.20.1,1.21)"));
+        assert!(!matches_range("1.21.0", "[1.20.1,1.21)"));
+    }
+
+    #[test]
+    fn test_offline_uuid_rfc4122_v3() {
+        let u = offline_uuid("Madness");
+        assert_eq!(u.len(), 36);
+        assert_eq!(&u[14..15], "3");
+    }
+
+    #[test]
+    fn test_log_classify_tab_stacktrace() {
+        assert_eq!(classify_line("\tat java.base/java.lang.Thread.run(Thread.java:1583)"), LogLevel::Error);
+        assert_eq!(classify_line("[12:00:00] [Render thread/WARN]: Low memory"), LogLevel::Warn);
+        assert_eq!(classify_line("[12:00:00] [Render thread/INFO]: Loaded 42 mods"), LogLevel::Info);
+    }
+}
 
 // ==================== FILE: src/mod_updater.rs (180 lines) ====================
 use crate::api::client;
@@ -800,11 +852,11 @@ fn check_updates_blocking(api_host: &str, inst: &Instance, proxy_url: &str) -> R
     }
 
     let base = format!("{}://{}", "https", api_host.trim().trim_start_matches("https://").trim_end_matches('/'));
-    let loader_slug = inst.mod_loader().slug().unwrap_or("fabric");
+    let loaders_vec: Vec<&str> = inst.mod_loader().slug().into_iter().collect();
     let req_body = BatchUpdateReq {
         hashes: hash_to_meta.keys().cloned().collect(),
         algorithm: "sha512",
-        loaders: vec![loader_slug],
+        loaders: loaders_vec,
         game_versions: vec![inst.mc_version.as_str()],
     };
 
@@ -886,7 +938,7 @@ pub fn spawn_apply_all_updates(
     });
 }
 
-// ==================== FILE: src/mrpack.rs (295 lines) ====================
+// ==================== FILE: src/mrpack.rs (296 lines) ====================
 static PACK_INSTALL_LOCK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 use crate::api::{client, download_client_by_id, install_fabric_profile, ModLoader, ModProject};
@@ -1030,14 +1082,7 @@ fn run_install(
 
     let index: MrpackIndex = serde_json::from_str(&index_str).map_err(|e| format!("Ошибка JSON индекса: {}", e))?;
     let mc_req = index.dependencies.get("minecraft").cloned().ok_or("В сборке не указана версия minecraft")?;
-    let mut fab_req = index.dependencies.get("fabric-loader").cloned();
-    if fab_req.is_some() {
-        if let Ok(latest_list) = crate::api::fetch_fabric_loaders(&mc_req, proxy_url) {
-            if let Some(newest) = latest_list.first() {
-                fab_req = Some(newest.loader.version.clone());
-            }
-        }
-    }
+    let fab_req = index.dependencies.get("fabric-loader").cloned();
 
     let inst = Instance {
         id: slugify(&index.name),
@@ -1111,7 +1156,15 @@ fn run_install(
                 let next = q.lock().unwrap_or_else(|e| e.into_inner()).pop();
                 let Some((dl_url, rel_path, expected_sha1)) = next else { break };
                 if let Ok(dest) = safe_join_inside(&rt, &rel_path) {
-                    if !dest.exists() {
+                    let already_valid = dest.is_file() && expected_sha1.as_deref().map(|exp| {
+                        use sha1::{Digest, Sha1};
+                        let Ok(bytes) = fs::read(&dest) else { return false; };
+                        let mut h = Sha1::new();
+                        h.update(&bytes);
+                        let act: String = h.finalize().iter().map(|b| format!("{:02x}", b)).collect();
+                        act.eq_ignore_ascii_case(exp)
+                    }).unwrap_or(true);
+                    if !already_valid {
                         if let Some(parent) = dest.parent() {
                             let _ = fs::create_dir_all(parent);
                         }

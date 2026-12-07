@@ -347,7 +347,14 @@ fn cmp_ver(a: &str, b: &str) -> std::cmp::Ordering {
         let (x, y) = (*va.get(i).unwrap_or(&0), *vb.get(i).unwrap_or(&0));
         if x != y { return x.cmp(&y); }
     }
-    std::cmp::Ordering::Equal
+    let pre_a = a.split('+').next().unwrap_or(a).split_once('-').map(|(_, p)| p);
+    let pre_b = b.split('+').next().unwrap_or(b).split_once('-').map(|(_, p)| p);
+    match (pre_a, pre_b) {
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (Some(pa), Some(pb)) => pa.cmp(pb),
+        (None, None) => std::cmp::Ordering::Equal,
+    }
 }
 
 pub fn matches_range(actual: &str, req: &str) -> bool {
@@ -408,7 +415,7 @@ fn matches_single_token(actual: &str, token: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::matches_range;
+    use super::{cmp_ver, matches_range};
     use crate::auth::offline_uuid;
     use crate::logs::{classify_line, LogLevel};
 
@@ -432,6 +439,7 @@ mod tests {
         assert!(!matches_range("2.0.0", "~1"));
         assert!(matches_range("1.20.4", "[1.20.1,1.21)"));
         assert!(!matches_range("1.21.0", "[1.20.1,1.21)"));
+        assert!(cmp_ver("1.0.0-beta", "1.0.0").is_lt());
     }
 
     #[test]

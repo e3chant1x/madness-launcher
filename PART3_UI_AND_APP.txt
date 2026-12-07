@@ -1,4 +1,4 @@
-=== MADNESS LAUNCHER v1.0.0 — PART3_UI_AND_APP.txt ===
+=== MADNESS LAUNCHER v1.0.0 (AUDITED) — PART3_UI_AND_APP.txt ===
 
 
 // ==================== FILE: src/icons.rs (197 lines) ====================
@@ -257,7 +257,7 @@ pub fn classify_line(line: &str) -> LogLevel {
  || up.contains("EXCEPTION")
  || up.contains("FATAL")
  || up.contains("CRASH")
- || up.starts_with("AT ")
+ || up.trim_start().starts_with("AT ")
  || up.starts_with("CAUSED BY:")
  {
  LogLevel::Error
@@ -723,7 +723,7 @@ impl MadnessLauncher {
  }
 }
 
-// ==================== FILE: src/ui.rs (820 lines) ====================
+// ==================== FILE: src/ui.rs (855 lines) ====================
 use crate::api::{self, download_client_by_id, install_fabric_profile, McVersionEntry, ModLoader};
 use crate::auth::{self, Account};
 use crate::instances::{self, slugify, Instance};
@@ -934,12 +934,29 @@ impl MadnessLauncher {
  let fver = if self.loader == ModLoader::Fabric { self.fabric_loaders.get(self.fabric_idx).map(|f| f.loader.version.clone()) } else { None };
  let inst = Instance { id: slugify(&self.new_inst_name), name: self.new_inst_name.trim().to_owned(), mc_version: mc.id.clone(), loader_name: self.loader.label().to_owned(), fabric_version: fver.clone(), ram_gb: None, jvm_args: String::new() };
  if inst.save().is_ok() {
- if let Ok(mut msg) = api::download_client(&mc, &self.proxy_url) {
- if let Some(ref fl) = fver { if let Ok(fm) = api::install_fabric_profile(&mc.id, fl, &self.proxy_url) { msg = format!("{} + {}", msg, fm); } }
  self.instances = instances::list_instances();
- self.status = format!("Сборка «{}» готова! ({})", inst.name, msg);
  self.tab = Tab::Play;
+ let prog_c = Arc::clone(&self.progress);
+ let px_c = self.proxy_url.clone();
+ let name_c = inst.name.clone();
+ {
+ let mut p = prog_c.lock().unwrap_or_else(|e| e.into_inner());
+ p.active = true; p.done = 0; p.total = 0;
+ p.message = format!("Скачивание ядра для «{}»...", name_c);
  }
+ std::thread::spawn(move || {
+ let res = api::download_client(&mc, &px_c).and_then(|mut msg| {
+ if let Some(ref fl) = fver {
+ let fm = api::install_fabric_profile(&mc.id, fl, &px_c)?;
+ msg = format!("{} + {}", msg, fm);
+ }
+ Ok(format!("Сборка «{}» готова! ({})", name_c, msg))
+ });
+ if let Ok(mut p) = prog_c.lock() {
+ p.active = false;
+ p.message = match res { Ok(m) => m, Err(e) => format!("Ошибка ядра: {}", e) };
+ }
+ });
  }
  }
  }
@@ -1081,10 +1098,28 @@ impl MadnessLauncher {
  } else {
  None
  };
- let _ = download_client_by_id(&inst.mc_version, &self.proxy_url);
- if let Some(ref fl) = inst.fabric_version {
- let _ = install_fabric_profile(&inst.mc_version, fl, &self.proxy_url);
+ let prog_e = Arc::clone(&self.progress);
+ let px_e = self.proxy_url.clone();
+ let mc_e = inst.mc_version.clone();
+ let fl_e = inst.fabric_version.clone();
+ {
+ let mut p = prog_e.lock().unwrap_or_else(|e| e.into_inner());
+ p.active = true; p.done = 0; p.total = 0;
+ p.message = format!("Обновление ядра MC {}...", mc_e);
  }
+ std::thread::spawn(move || {
+ let res = download_client_by_id(&mc_e, &px_e).and_then(|mut msg| {
+ if let Some(ref fl) = fl_e {
+ let fm = install_fabric_profile(&mc_e, fl, &px_e)?;
+ msg = format!("{} + {}", msg, fm);
+ }
+ Ok(format!("Ядро обновлено: {}", msg))
+ });
+ if let Ok(mut p) = prog_e.lock() {
+ p.active = false;
+ p.message = match res { Ok(m) => m, Err(e) => format!("Ошибка ядра: {}", e) };
+ }
+ });
  }
  if let Err(e) = inst.save() {
  self.status = format!("Ошибка сохранения: {}", e);
@@ -1544,7 +1579,7 @@ impl MadnessLauncher {
  }
 }
 
-// ==================== FILE: src/main.rs (539 lines) ====================
+// ==================== FILE: src/main.rs (558 lines) ====================
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod cas;
@@ -1800,8 +1835,25 @@ impl MadnessLauncher {
  }
 }
 
+impl MadnessLauncher {
+    fn poll_boot_state(&mut self, ctx: &egui::Context) {
+        let mut boot = self.boot_state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(insts) = boot.instances.take() { self.instances = insts; }
+        if let Some(vers) = boot.versions.take() {
+            self.mc_versions = vers;
+            self.selected_idx = 0;
+        }
+        if let Some(fab) = boot.fabric.take() { self.fabric_loaders = fab; self.fabric_idx = 0; }
+        if let Some(msg) = boot.status.take() { self.status = msg; }
+        let pending = boot.instances.is_some() || boot.versions.is_some();
+        drop(boot);
+        if pending { ctx.request_repaint(); }
+    }
+}
+
 impl eframe::App for MadnessLauncher {
  fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+ self.poll_boot_state(ui.ctx());
  let mut flow_snap = self.auth_flow.lock().unwrap_or_else(|e| e.into_inner()).clone();
  if flow_snap.active {
  ui.ctx().request_repaint();
@@ -2019,31 +2071,33 @@ impl eframe::App for MadnessLauncher {
 }
 
 pub fn build_lightning_icon() -> egui::IconData {
- let size = 32usize;
- let mut rgba = vec![0u8; size * size * 4];
- for y in 0..size {
- for x in 0..size {
- let idx = (y * size + x) * 4;
- let dx = x as f32 - 15.5;
- let dy = y as f32 - 15.5;
- if dx * dx + dy * dy <= 15.0 * 15.0 {
- rgba[idx] = 24;
- rgba[idx + 1] = 28;
- rgba[idx + 2] = 36;
- rgba[idx + 3] = 255;
- }
- let in_top = (6..=17).contains(&y) && (x >= 18 - (y - 6) / 2) && (x <= 22 - (y - 6) / 2);
- let in_mid = (15..=17).contains(&y) && (10..=22).contains(&x);
- let in_bot = (17..=26).contains(&y) && (x >= 15 - (y - 17) / 2) && (x <= 19 - (y - 17) / 2);
- if in_top || in_mid || in_bot {
- rgba[idx] = 255;
- rgba[idx + 1] = 210;
- rgba[idx + 2] = 48;
- rgba[idx + 3] = 255;
- }
- }
- }
- egui::IconData { rgba, width: size as u32, height: size as u32 }
+    let size = 32usize;
+    let mut rgba = vec![0u8; size * size * 4];
+    for y in 0..size {
+        for x in 0..size {
+            let mut acc = [0.0f32; 4];
+            for sy in 0..4 {
+                for sx in 0..4 {
+                    let fx = x as f32 + (sx as f32 + 0.5) * 0.25;
+                    let fy = y as f32 + (sy as f32 + 0.5) * 0.25;
+                    let dx = fx - 16.0;
+                    let dy = fy - 16.0;
+                    if dx * dx + dy * dy <= 15.0 * 15.0 {
+                        let in_bolt = (fy >= 6.0 && fy <= 17.5 && fx >= 16.5 - (fy - 6.0) * 0.55 && fx <= 20.5 - (fy - 6.0) * 0.35)
+                            || (fy >= 14.5 && fy <= 26.0 && fx >= 12.0 + (26.0 - fy) * 0.35 && fx <= 16.0 + (26.0 - fy) * 0.55);
+                        if in_bolt {
+                            acc[0] += 27.0; acc[1] += 217.0; acc[2] += 106.0; acc[3] += 255.0;
+                        } else {
+                            acc[0] += 24.0; acc[1] += 28.0; acc[2] += 36.0; acc[3] += 255.0;
+                        }
+                    }
+                }
+            }
+            let idx = (y * size + x) * 4;
+            for c in 0..4 { rgba[idx + c] = (acc[c] / 16.0).round() as u8; }
+        }
+    }
+    egui::IconData { rgba, width: size as u32, height: size as u32 }
 }
 
 pub fn ios_toggle(ui: &mut egui::Ui, on: &mut bool, label: impl Into<egui::WidgetText>) -> egui::Response {

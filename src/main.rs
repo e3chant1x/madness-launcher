@@ -66,6 +66,7 @@ pub struct MadnessLauncher {
  pub allow_unofficial_ports: bool,
  pub port_query: String,
  pub inst_icon_input: String,
+ pub mrpack_ver_input: String,
  pub cat_page: HashMap<String, usize>,
  pub cat_total: HashMap<String, usize>,
  pub cat_sort: String,
@@ -137,6 +138,7 @@ impl Default for MadnessLauncher {
  allow_unofficial_ports: cfg.allow_unofficial_ports,
  port_query: String::new(),
  inst_icon_input: String::new(),
+ mrpack_ver_input: "1.0.0".to_owned(),
  cat_page: HashMap::new(),
  cat_total: HashMap::new(),
  cat_sort: "downloads".to_owned(),
@@ -258,8 +260,12 @@ impl MadnessLauncher {
         let mut boot = self.boot_state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(insts) = boot.instances.take() { self.instances = insts; }
         if let Some(vers) = boot.versions.take() {
+            self.selected_idx = if self.only_releases {
+                0
+            } else {
+                vers.iter().position(|v| v.ver_type == "release").unwrap_or(0)
+            };
             self.mc_versions = vers;
-            self.selected_idx = 0;
         }
         if let Some(fab) = boot.fabric.take() { self.fabric_loaders = fab; self.fabric_idx = 0; }
         if let Some(msg) = boot.status.take() { self.status = msg; }

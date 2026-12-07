@@ -38,10 +38,11 @@ struct MrpackIndex {
     dependencies: HashMap<String, String>,
 }
 
-pub fn export_instance_mrpack(inst: &Instance) -> Result<PathBuf, String> {
+pub fn export_instance_mrpack(inst: &Instance, pack_ver: &str) -> Result<PathBuf, String> {
     let out_dir = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).map(|h| PathBuf::from(h).join("Downloads")).ok().filter(|d| d.is_dir()).unwrap_or_else(|| base_dir().join("exports"));
     fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
-    let out_path = out_dir.join(format!("{}-{}.mrpack", inst.id, inst.mc_version));
+    let clean_ver = if pack_ver.trim().is_empty() { "1.0.0" } else { pack_ver.trim() };
+    let out_path = out_dir.join(format!("{}-{}.mrpack", inst.id, clean_ver));
 
     let file = File::create(&out_path).map_err(|e| e.to_string())?;
     let mut zip = ZipWriter::new(file);
@@ -104,7 +105,7 @@ pub fn export_instance_mrpack(inst: &Instance) -> Result<PathBuf, String> {
     let index = MrpackIndex {
         format_version: 1,
         game: "minecraft",
-        version_id: "1.0.0".to_owned(),
+        version_id: clean_ver.to_owned(),
         name: inst.name.clone(),
         summary: format!("Exported from Madness Launcher (MC {})", inst.mc_version),
         files: index_files,

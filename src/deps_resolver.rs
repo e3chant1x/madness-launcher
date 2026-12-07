@@ -5,7 +5,7 @@ use std::collections::{HashSet, VecDeque};
 use std::path::Path;
 
 const MAX_DEP_DEPTH: usize = 3;
-const MAX_TOTAL_DEPS: usize = 12;
+const MAX_TOTAL_DEPS: usize = 24;
 
 #[derive(Deserialize, Clone, Debug)]
 struct DepItem {
@@ -40,6 +40,34 @@ struct DepVersion {
 #[derive(Deserialize, Clone, Debug)]
 struct ProjectTitle {
     title: String,
+}
+
+fn collect_existing_constraints(mods_dir: &Path) -> std::collections::HashMap<String, Vec<String>> {
+    let mut map: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+    let Ok(entries) = std::fs::read_dir(mods_dir) else { return map; };
+    for e in entries.flatten() {
+        let p = e.path();
+        if !p.is_file() || !e.file_name().to_string_lossy().ends_with(".jar") { continue; }
+        let Ok(f) = std::fs::File::open(&p) else { continue; };
+        let Ok(mut zip) = zip::ZipArchive::new(f) else { continue; };
+        let Ok(mut entry) = zip.by_name("fabric.mod.json") else { continue; };
+        let mut raw = String::new();
+        if std::io::Read::read_to_string(&mut entry, &mut raw).is_ok() {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if let Some(deps) = val.get("depends").and_then(|v| v.as_object()) {
+                    for (k, v) in deps {
+                        let req = match v {
+                            serde_json::Value::String(s) => s.clone(),
+                            serde_json::Value::Array(arr) => arr.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(" || "),
+                            _ => "*".to_owned(),
+                        };
+                        map.entry(k.clone()).or_default().push(req);
+                    }
+                }
+            }
+        }
+    }
+    map
 }
 
 pub fn resolve_and_install_required_deps(
@@ -97,7 +125,13 @@ pub fn resolve_and_install_required_deps(
         let ver_url = format!("{}/v2/project/{}/version{}", base, dep_pid, query_suffix);
         let Ok(resp) = http.get(&ver_url).send() else { continue; };
         let Ok(versions) = resp.json::<Vec<DepVersion>>() else { continue; };
-        let Some(target) = versions.first() else { continue; };
+        let constraints = collect_existing_constraints(mods_dir);
+        let target = versions.iter().find(|v| {
+            constraints.get(&dep_pid).map(|reqs| {
+                reqs.iter().all(|r| crate::conflict_solver::matches_range(&v.version_number, r))
+            }).unwrap_or(true)
+        }).or_else(|| versions.first());
+        let Some(target) = target else { continue; };
         let Some(file) = target.files.iter().find(|f| f.primary).or(target.files.first()) else { continue; };
 
         let exp512 = file.hashes.as_ref().and_then(|h| h.sha512.as_deref());
