@@ -9,7 +9,8 @@ impl MadnessLauncher {
  let is_cat_busy = {
  let mut st = self.catalog_task.lock().unwrap_or_else(|e| e.into_inner());
  if let Some(msg) = st.status_msg.take() { self.status = msg; }
- if let Some((pt, list)) = st.search_out.take() {
+ if let Some((pt, list, total)) = st.search_out.take() {
+ self.cat_total.insert(pt.clone(), total);
  match pt.as_str() {
  "mod"=> self.mod_results = list,
  "resourcepack"=> self.rp_results = list,
@@ -49,6 +50,7 @@ impl MadnessLauncher {
  }
  crate::ios_toggle(ui, &mut self.filter_by_selected, format!("Фильтр под {} ({})", target_gv.as_deref().unwrap_or("-"), target_ld.label())).on_hover_text("Показывать только моды/паки, совместимые с версией Minecraft и загрузчиком активной сборки.");
 
+ let mut trigger_search: Option<usize> = None;
  ui.horizontal(|ui| {
  let query = match ptype {
  "mod"=> &mut self.search_query,
@@ -56,16 +58,25 @@ impl MadnessLauncher {
  "shader"=> &mut self.shader_query,
  _ => &mut self.pack_query,
  };
- let inp = ui.add(egui::TextEdit::singleline(query).desired_width(320.0));
- if ui.add_enabled(!is_cat_busy, egui::Button::new("Найти")).clicked() || (!is_cat_busy && inp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
- let q = match ptype {
- "mod"=> self.search_query.clone(),
- "resourcepack"=> self.rp_query.clone(),
- "shader"=> self.shader_query.clone(),
- _ => self.pack_query.clone(),
+ let inp = ui.add(egui::TextEdit::singleline(query).desired_width(240.0).hint_text("Поиск на Modrinth..."));
+ let sort_label = match self.cat_sort.as_str() {
+ "relevance" => "По релевантности",
+ "updated" => "Недавно обновлённые",
+ "newest" => "Новые",
+ _ => "По популярности",
  };
- self.status = "Поиск на Modrinth...".to_owned();
- catalog_async::spawn_search(Arc::clone(&self.catalog_task), self.api_host.clone(), q, ptype.to_owned(), gv_opt.map(str::to_owned), ld_opt, self.proxy_url.clone());
+ let prev_sort = self.cat_sort.clone();
+ egui::ComboBox::from_id_salt(("sort_combo", ptype)).selected_text(sort_label).width(155.0).show_ui(ui, |ui| {
+ ui.selectable_value(&mut self.cat_sort, "downloads".to_owned(), "По популярности");
+ ui.selectable_value(&mut self.cat_sort, "relevance".to_owned(), "По релевантности");
+ ui.selectable_value(&mut self.cat_sort, "updated".to_owned(), "Недавно обновлённые");
+ ui.selectable_value(&mut self.cat_sort, "newest".to_owned(), "Новые");
+ });
+ if prev_sort != self.cat_sort && !is_cat_busy {
+ trigger_search = Some(0);
+ }
+ if ui.add_enabled(!is_cat_busy, egui::Button::new("Найти")).clicked() || (!is_cat_busy && inp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
+ trigger_search = Some(0);
  }
  if is_cat_busy { ui.spinner(); }
  });
@@ -168,5 +179,44 @@ impl MadnessLauncher {
  ui.add_space(6.0);
  }
  });
+
+ let cur_page = *self.cat_page.get(ptype).unwrap_or(&0);
+ let total_hits = *self.cat_total.get(ptype).unwrap_or(&items.len());
+ let total_pages = (total_hits.max(1) + 19) / 20;
+ if !items.is_empty() || cur_page > 0 {
+ ui.add_space(6.0);
+ ui.horizontal(|ui| {
+ if ui.add_enabled(!is_cat_busy && cur_page > 0, egui::Button::new("← Назад")).clicked() {
+ trigger_search = Some(cur_page.saturating_sub(1));
+ }
+ ui.label(egui::RichText::new(format!("Страница {} из {}  (всего: {})", cur_page + 1, total_pages.max(cur_page + 1), total_hits)).strong());
+ let has_next = (cur_page + 1) * 20 < total_hits || items.len() == 20;
+ if ui.add_enabled(!is_cat_busy && has_next, egui::Button::new("Вперёд →")).clicked() {
+ trigger_search = Some(cur_page + 1);
+ }
+ });
+ }
+
+ if let Some(next_page) = trigger_search {
+ self.cat_page.insert(ptype.to_owned(), next_page);
+ let q = match ptype {
+ "mod"=> self.search_query.clone(),
+ "resourcepack"=> self.rp_query.clone(),
+ "shader"=> self.shader_query.clone(),
+ _ => self.pack_query.clone(),
+ };
+ self.status = format!("Загрузка страницы {}...", next_page + 1);
+ catalog_async::spawn_search(
+ Arc::clone(&self.catalog_task),
+ self.api_host.clone(),
+ q,
+ ptype.to_owned(),
+ gv_opt.map(str::to_owned),
+ ld_opt,
+ next_page * 20,
+ self.cat_sort.clone(),
+ self.proxy_url.clone(),
+ );
+ }
  }
 }

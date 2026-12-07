@@ -455,39 +455,106 @@ impl MadnessLauncher {
 
  pub fn render_settings(&mut self, ui: &mut egui::Ui) {
  let flow_snap = self.auth_flow.lock().unwrap_or_else(|e| e.into_inner()).clone();
- ui.heading("Управление аккаунтами");
+ ui.heading("Настройки лаунчера");
+ ui.add_space(6.0);
+
+ egui::ScrollArea::vertical().show(ui, |ui| {
  ui.columns(2, |cols| {
  egui::Frame::group(cols[0].style()).corner_radius(egui::CornerRadius::same(10)).show(&mut cols[0], |ui| {
  ui.heading("Лицензия Microsoft");
+ ui.add_space(4.0);
  if self.account.is_microsoft {
  ui.colored_label(egui::Color32::from_rgb(27, 217, 106), format!("Активен: {}", self.account.username));
  } else if let Some(saved_ms) = Account::load_saved_ms() {
- if ui.button(format!("Активировать {}", saved_ms.username)).clicked() { self.account = saved_ms; self.account.save(); }
+ if ui.button(format!("Активировать {}", saved_ms.username)).clicked() {
+ self.account = saved_ms;
+ self.account.save();
  }
- if ui.add_enabled(!flow_snap.active, egui::Button::new("Войти через Microsoft OAuth2")).clicked() {
- { let mut st = self.auth_flow.lock().unwrap_or_else(|e| e.into_inner()); st.active = true; st.user_code.clear(); st.status = "Запрос кода...".to_owned(); }
+ }
+ if ui.add_enabled(!flow_snap.active, egui::Button::new("Войти через Microsoft (код)")).clicked() {
+ {
+ let mut st = self.auth_flow.lock().unwrap_or_else(|e| e.into_inner());
+ st.active = true;
+ st.user_code.clear();
+ st.status = "Запрос кода...".to_owned();
+ }
  auth::start_microsoft_login(self.ms_client_id.clone(), self.proxy_url.clone(), Arc::clone(&self.auth_flow));
  }
- if !flow_snap.user_code.is_empty() { ui.colored_label(egui::Color32::from_rgb(27, 217, 106), format!("Код: {}", flow_snap.user_code)); }
+ if !flow_snap.user_code.is_empty() {
+ ui.colored_label(egui::Color32::from_rgb(27, 217, 106), format!("Код: {}", flow_snap.user_code));
+ }
  });
- egui::Frame::group(cols[1].style()).corner_radius(egui::CornerRadius::same(10)).show(&mut cols[1], |ui| {
- ui.heading("‍ Оффлайн-режим");
- ui.horizontal(|ui| { ui.label("Ник:"); ui.add(egui::TextEdit::singleline(&mut self.offline_input).desired_width(140.0)); });
- if ui.button("Включить оффлайн-профиль").clicked() { self.account = Account::offline(&self.offline_input); self.account.save(); }
- });
- });
- ui.add_space(10.0);
- ui.add(egui::Slider::new(&mut self.ram_gb, 2..=12).text("ОЗУ по умолчанию (ГБ)"));
- crate::ios_toggle(ui, &mut self.allow_unofficial_ports, "Показывать вкладку неофициальных портов (на свой страх и риск)").on_hover_text("Открывает раздел поиска по сторонним каталогам (ru-minecraft, minecraft-inside, metamods) через браузер.");
-            ui.add_space(6.0);
-            crate::ios_toggle(ui, &mut self.nvidia_offload, "Дискретная NVIDIA (PRIME Offload + X11 GLX)").on_hover_text("Включает рендер на дискретной видеокарте NVIDIA через PRIME Offload и XWayland/X11. Выключите на AMD/Intel.");
- ui.horizontal(|ui| { ui.label("Java:"); ui.add(egui::TextEdit::singleline(&mut self.java_path).hint_text("авто").desired_width(240.0)); });
- ui.horizontal(|ui| { ui.label("Прокси:"); ui.add(egui::TextEdit::singleline(&mut self.proxy_url).hint_text("socks5://127.0.0.1:10808").desired_width(220.0)); });
 
+ egui::Frame::group(cols[1].style()).corner_radius(egui::CornerRadius::same(10)).show(&mut cols[1], |ui| {
+ ui.heading("Оффлайн-режим");
+ ui.add_space(4.0);
+ ui.horizontal(|ui| {
+ ui.label("Никнейм:");
+ ui.add(egui::TextEdit::singleline(&mut self.offline_input).desired_width(150.0));
+ });
+ ui.add_space(4.0);
+ if ui.button("Включить оффлайн-профиль").clicked() {
+ self.account = Account::offline(&self.offline_input);
+ self.account.save();
+ self.status = format!("Активирован оффлайн-профиль {}", self.account.username);
+ }
+ });
+ });
+
+ ui.add_space(8.0);
+ egui::Frame::group(ui.style()).corner_radius(egui::CornerRadius::same(10)).show(ui, |ui| {
+ ui.strong("Производительность и графика");
  ui.add_space(6.0);
- if ui.add(egui::Button::new(egui::RichText::new("Сохранить настройки").strong()).fill(egui::Color32::from_rgb(27, 217, 106))).clicked() {
+ ui.add(egui::Slider::new(&mut self.ram_gb, 2..=16).text("ОЗУ по умолчанию (ГБ)"));
+ ui.add_space(6.0);
+ crate::ios_toggle(ui, &mut self.nvidia_offload, "Дискретная NVIDIA (PRIME Offload + X11 GLX)")
+ .on_hover_text("Включает рендер на дискретной видеокарте NVIDIA через PRIME Offload и XWayland/X11. Выключите на AMD/Intel.");
+ ui.add_space(6.0);
+ crate::ios_toggle(ui, &mut self.allow_unofficial_ports, "Показывать вкладку неофициальных портов (на свой страх и риск)")
+ .on_hover_text("Открывает раздел поиска по сторонним каталогам (ru-minecraft, minecraft-inside, metamods) через браузер.");
+ });
+
+ ui.add_space(8.0);
+ egui::Frame::group(ui.style()).corner_radius(egui::CornerRadius::same(10)).show(ui, |ui| {
+ ui.strong("Java и сеть");
+ ui.add_space(6.0);
+ ui.horizontal(|ui| {
+ ui.label("Путь к Java:");
+ ui.add(egui::TextEdit::singleline(&mut self.java_path).hint_text("авто (Java 21 / Java 27)").desired_width(300.0));
+ });
+ ui.add_space(4.0);
+ ui.horizontal(|ui| {
+ ui.label("Прокси:");
+ ui.add(egui::TextEdit::singleline(&mut self.proxy_url).hint_text("socks5h://127.0.0.1:10808").desired_width(300.0));
+ });
+ });
+
+ ui.add_space(8.0);
+ egui::Frame::group(ui.style()).corner_radius(egui::CornerRadius::same(10)).show(ui, |ui| {
+ ui.strong("Данные и кэш");
+ ui.add_space(6.0);
+ ui.horizontal(|ui| {
+ if ui.button("Открыть папку лаунчера").clicked() {
+ let _ = open::that(crate::api::base_dir());
+ }
+ if ui.button("Очистить кэш иконок и манифестов").clicked() {
+ let cdir = crate::api::base_dir().join("cache");
+ let _ = std::fs::remove_dir_all(&cdir);
+ let _ = std::fs::create_dir_all(&cdir);
+ self.status = "Кэш иконок и манифестов очищен.".to_owned();
+ }
+ });
+ });
+
+ ui.add_space(10.0);
+ if ui.add(
+ egui::Button::new(egui::RichText::new("Сохранить настройки").size(15.0).strong().color(egui::Color32::from_rgb(12, 16, 20)))
+ .min_size(egui::vec2(210.0, 36.0))
+ .corner_radius(egui::CornerRadius::same(9))
+ .fill(egui::Color32::from_rgb(27, 217, 106)),
+ ).clicked() {
  let cfg = crate::config::LauncherConfig {
-                allow_unofficial_ports: self.allow_unofficial_ports,
+ allow_unofficial_ports: self.allow_unofficial_ports,
  ram_gb: self.ram_gb,
  nvidia_offload: self.nvidia_offload,
  java_path: self.java_path.clone(),
@@ -498,13 +565,14 @@ impl MadnessLauncher {
  api_host: self.api_host.clone(),
  };
  self.status = match cfg.save() {
- Ok(_) => "Настройки сохранены в ~/.config/madness-launcher/config.json".to_owned(),
- Err(e) => format!("Ошибка сохранения конфига: {}", e),
+ Ok(_) => "Настройки сохранены.".to_owned(),
+ Err(e) => format!("Ошибка: {}", e),
  };
  }
+ });
  }
 
-    pub fn render_unofficial_ports(&mut self, ui: &mut egui::Ui) {
+ pub fn render_unofficial_ports(&mut self, ui: &mut egui::Ui) {
         ui.heading("Неофициальные порты и сторонние каталоги");
         ui.add_space(8.0);
         egui::Frame::group(ui.style())

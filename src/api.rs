@@ -48,6 +48,8 @@ pub struct ModProject {
 #[derive(Deserialize)]
 struct SearchResponse {
     hits: Vec<ModProject>,
+    #[serde(default)]
+    total_hits: usize,
 }
 
 #[derive(Deserialize)]
@@ -224,8 +226,10 @@ pub fn search_projects(
     proj_type: &str,
     game_ver: Option<&str>,
     loader: ModLoader,
+    offset: usize,
+    sort_index: &str,
     proxy_url: &str,
-) -> Result<Vec<ModProject>, String> {
+) -> Result<(Vec<ModProject>, usize), String> {
     let base = format!("{}://{}", "https", api_host.trim().trim_start_matches("https://").trim_end_matches('/'));
     let mut facets = vec![format!("[\"project_type:{}\"]", proj_type)];
     if let Some(gv) = game_ver {
@@ -235,10 +239,11 @@ pub fn search_projects(
         facets.push(format!("[\"categories:{}\"]", ld));
     }
 
-    let url = format!("{}/v2/search?query={}&limit=20&facets=[{}]", base, query, facets.join(","));
+    let idx = if sort_index.is_empty() { "downloads" } else { sort_index };
+    let url = format!("{}/v2/search?query={}&limit=20&offset={}&index={}&facets=[{}]", base, query, offset, idx, facets.join(","));
     let c = client(proxy_url)?;
     let res: SearchResponse = c.get(&url).send().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?.json().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
-    Ok(res.hits)
+    Ok((res.hits, res.total_hits))
 }
 
 pub fn install_mod(

@@ -8,7 +8,7 @@ use std::thread;
 pub struct CatalogTaskState {
     pub busy: bool,
     pub status_msg: Option<String>,
-    pub search_out: Option<(String, Vec<ModProject>)>,
+    pub search_out: Option<(String, Vec<ModProject>, usize)>,
     pub versions_out: Option<(String, Vec<RemoteModVersion>)>,
 }
 
@@ -19,19 +19,21 @@ pub fn spawn_search(
     ptype: String,
     gv: Option<String>,
     ld: ModLoader,
+    offset: usize,
+    sort_index: String,
     proxy: String,
 ) {
     if let Ok(mut st) = state.lock() {
         st.busy = true;
     }
     thread::spawn(move || {
-        let res = api::search_projects(&api_host, &query, &ptype, gv.as_deref(), ld, &proxy);
+        let res = api::search_projects(&api_host, &query, &ptype, gv.as_deref(), ld, offset, &sort_index, &proxy);
         if let Ok(mut st) = state.lock() {
             st.busy = false;
             match res {
-                Ok(list) => {
-                    st.status_msg = Some(format!("Найдено: {}", list.len()));
-                    st.search_out = Some((ptype, list));
+                Ok((list, total)) => {
+                    st.status_msg = Some(format!("Найдено: {} (всего {})", list.len(), total));
+                    st.search_out = Some((ptype, list, total));
                 }
                 Err(e) => st.status_msg = Some(format!("❌ {}", e)),
             }
