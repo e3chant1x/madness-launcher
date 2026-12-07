@@ -368,7 +368,7 @@ impl MadnessLauncher {
         });
         ui.add_space(10.0);
         ui.add(egui::Slider::new(&mut self.ram_gb, 2..=12).text("ОЗУ по умолчанию (ГБ)"));
-        crate::ios_toggle(ui, &mut self.nvidia_offload, "Дискретная NVIDIA (PRIME Offload + X11 GLX)");
+        crate::ios_toggle(ui, &mut self.nvidia_offload, "Дискретная NVIDIA (PRIME Offload + X11 GLX)").on_hover_text("Включает рендер на дискретной видеокарте NVIDIA через PRIME Offload и XWayland/X11. Выключите на AMD/Intel.");
         ui.horizontal(|ui| { ui.label("Java:"); ui.add(egui::TextEdit::singleline(&mut self.java_path).hint_text("авто").desired_width(240.0)); });
         ui.horizontal(|ui| { ui.label("Прокси:"); ui.add(egui::TextEdit::singleline(&mut self.proxy_url).hint_text("socks5://127.0.0.1:10808").desired_width(220.0)); });
 

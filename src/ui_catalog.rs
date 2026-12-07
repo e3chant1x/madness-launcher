@@ -47,7 +47,7 @@ impl MadnessLauncher {
         if ptype != "modpack" {
             ui.label(egui::RichText::new(format!("🟢 Modrinth • Сборка: {}", target_label)).strong());
         }
-        crate::ios_toggle(ui, &mut self.filter_by_selected, format!("Фильтр под {} ({})", target_gv.as_deref().unwrap_or("-"), target_ld.label()));
+        crate::ios_toggle(ui, &mut self.filter_by_selected, format!("Фильтр под {} ({})", target_gv.as_deref().unwrap_or("-"), target_ld.label())).on_hover_text("Показывать только моды/паки, совместимые с версией Minecraft и загрузчиком активной сборки.");
 
         ui.horizontal(|ui| {
             let query = match ptype {
@@ -130,7 +130,7 @@ impl MadnessLauncher {
                                             }
                                         }
                                     });
-                                } else if ui.add_enabled(!is_cat_busy, egui::Button::new("📋 Версии").small()).clicked() {
+                                } else if ui.add_enabled(!is_cat_busy, egui::Button::new("📋 Версии").small()).on_hover_text("Загрузить список всех доступных версий файла с Modrinth").clicked() {
                                     catalog_async::spawn_fetch_versions(Arc::clone(&self.catalog_task), self.api_host.clone(), cache_key, item.project_id.clone(), item.title.clone(), gv_opt.map(str::to_owned), ld_opt, self.proxy_url.clone());
                                 }
                             }

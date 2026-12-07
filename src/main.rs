@@ -47,6 +47,8 @@ pub struct MadnessLauncher {
     pub jvm_dir: String,
     pub proxy_url: String,
     pub status: String,
+    pub error_modal: Option<String>,
+    pub last_err_shown: String,
     pub mc_versions: Vec<McVersionEntry>,
     pub selected_idx: usize,
     pub only_releases: bool,
@@ -97,6 +99,8 @@ impl Default for MadnessLauncher {
         let cfg = config::LauncherConfig::load();
 
         let mut app = Self {
+            error_modal: None,
+            last_err_shown: String::new(),
             catalog_task: Arc::new(Mutex::new(catalog_async::CatalogTaskState::default())),
             tab: Tab::Play,
             menu_open: true,
@@ -163,6 +167,20 @@ impl MadnessLauncher {
                 self.fabric_loaders = list;
                 self.fabric_idx = 0;
             }
+        }
+    }
+}
+
+impl MadnessLauncher {
+    pub fn help_hint(&self) -> Option<&'static str> {
+        if self.instances.is_empty() {
+            Some("💡 Подсказка: создайте первую сборку во вкладке «Играть» или установите модпак во вкладке «Сборки».")
+        } else if self.active_instance().is_none() {
+            Some("💡 Подсказка: кликните по сборке в списке, чтобы сделать её активной и управлять модами.")
+        } else if !self.account.is_microsoft && self.account.username == "Player" {
+            Some("💡 Подсказка: укажите свой никнейм или подключите лицензию Microsoft во вкладке «Настройки».")
+        } else {
+            None
         }
     }
 }
@@ -271,9 +289,51 @@ impl eframe::App for MadnessLauncher {
             }
         }
 
+        if (self.status.starts_with("❌") || self.status.starts_with("Ошибка")) && self.status != self.last_err_shown {
+            self.last_err_shown = self.status.clone();
+            self.error_modal = Some(self.status.clone());
+        }
+
+        if let Some(err_text) = self.error_modal.clone() {
+            let mut open = true;
+            egui::Window::new("⚠ Ошибка выполнения")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .show(ui.ctx(), |ui| {
+                    ui.set_max_width(440.0);
+                    ui.colored_label(egui::Color32::from_rgb(255, 105, 105), &err_text);
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("📋 Скопировать").clicked() {
+                            ui.ctx().copy_text(err_text.clone());
+                        }
+                        if ui.button("📜 Открыть логи").clicked() {
+                            self.tab = Tab::Logs;
+                            self.error_modal = None;
+                        }
+                        if ui.button("Закрыть").clicked() {
+                            self.error_modal = None;
+                        }
+                    });
+                });
+            if !open {
+                self.error_modal = None;
+            }
+        }
+
         egui::Panel::bottom("bottom").show(ui, |ui| {
             ui.add_space(4.0);
-            ui.label(&self.status);
+            ui.horizontal(|ui| {
+                ui.label(&self.status);
+                if !prog_snap.active {
+                    if let Some(hint) = self.help_hint() {
+                        ui.separator();
+                        ui.label(egui::RichText::new(hint).weak().small());
+                    }
+                }
+            });
             if prog_snap.active && prog_snap.total > 0 {
                 let ratio = prog_snap.done as f32 / prog_snap.total as f32;
                 ui.add(egui::ProgressBar::new(ratio).text(format!("{} / {} ({:.0}%)", prog_snap.done, prog_snap.total, ratio * 100.0)));
