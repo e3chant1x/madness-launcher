@@ -290,5 +290,22 @@ pub fn install_mod(
             },
         );
     }
-    Ok(format!("✅ «{}» ({}) установлен в {}!", project.title, target.version_number, mods_dir.display()))
+    let extra_deps = if mods_dir.file_name().and_then(|s| s.to_str()) == Some("mods") {
+        crate::deps_resolver::resolve_and_install_required_deps(
+            api_host,
+            &project.project_id,
+            &target.id,
+            game_ver,
+            loader,
+            proxy_url,
+            &mods_dir,
+        )
+    } else {
+        Vec::new()
+    };
+    if extra_deps.is_empty() {
+        Ok(format!("«{}» ({}) установлен!", project.title, target.version_number))
+    } else {
+        Ok(format!("«{}» ({}) + зависимости: {}", project.title, target.version_number, extra_deps.join(", ")))
+    }
 }

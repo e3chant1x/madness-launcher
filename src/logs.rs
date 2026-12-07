@@ -26,6 +26,7 @@ pub struct LogStore {
  pub show_error: bool,
  pub auto_scroll: bool,
  pub filter_text: String,
+ pub pending_crash_dir: Option<std::path::PathBuf>,
  writer: Option<BufWriter<File>>,
 }
 
@@ -41,6 +42,7 @@ impl Default for LogStore {
  show_error: true,
  auto_scroll: true,
  filter_text: String::new(),
+ pending_crash_dir: None,
  writer,
  }
  }

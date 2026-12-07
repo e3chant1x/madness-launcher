@@ -483,13 +483,17 @@ fn run_pipeline(
         });
     }
     let lg_wait = Arc::clone(logs);
+    let gdir_wait = game_dir.to_path_buf();
     thread::spawn(move || {
-        let code_msg = match child.wait() {
-            Ok(st) => format!("=== Процесс игры завершён (код: {}) ===", st),
-            Err(e) => format!("=== Ошибка ожидания процесса игры: {} ===", e),
+        let (code_msg, crashed) = match child.wait() {
+            Ok(st) => (format!("=== Процесс игры завершён (код: {}) ===", st), !st.success()),
+            Err(e) => (format!("=== Ошибка ожидания процесса игры: {} ===", e), true),
         };
         if let Ok(mut lg) = lg_wait.lock() {
-            lg.push_line(code_msg, false);
+            lg.push_line(code_msg, crashed);
+            if crashed {
+                lg.pending_crash_dir = Some(gdir_wait);
+            }
             lg.flush();
         }
     });

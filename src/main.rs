@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod crash_analyzer;
+mod deps_resolver;
 mod errors;
 mod logs;
 mod catalog_async;
@@ -53,6 +55,7 @@ pub struct MadnessLauncher {
  pub cat_page: HashMap<String, usize>,
  pub cat_total: HashMap<String, usize>,
  pub cat_sort: String,
+ pub crash_diagnosis: Option<crash_analyzer::CrashDiagnosis>,
  pub java_path: String,
  pub api_host: String,
  pub ms_client_id: String,
@@ -117,6 +120,7 @@ impl Default for MadnessLauncher {
  cat_page: HashMap::new(),
  cat_total: HashMap::new(),
  cat_sort: "downloads".to_owned(),
+ crash_diagnosis: None,
  error_modal: None,
  nav_pill_y: 0.0,
  last_err_shown: String::new(),
@@ -415,7 +419,7 @@ impl eframe::App for MadnessLauncher {
  Tab::ResourcePacks => self.render_catalog(ui, "resourcepack"),
  Tab::Shaders => self.render_catalog(ui, "shader"),
  Tab::InstMods => self.render_inst_mods(ui),
- Tab::Logs => crate::logs::render_logs_tab(ui, &self.logs, &mut self.status),
+ Tab::Logs => self.render_logs_screen(ui),
  Tab::UnofficialPorts => self.render_unofficial_ports(ui),
  Tab::Settings => self.render_settings(ui),
  });

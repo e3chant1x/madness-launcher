@@ -645,4 +645,56 @@ impl MadnessLauncher {
             ui.add_space(6.0);
         }
     }
+
+ pub fn render_logs_screen(&mut self, ui: &mut egui::Ui) {
+ let mut run_analysis = false;
+ ui.horizontal(|ui| {
+ if ui.button("Анализировать последний краш").clicked() { run_analysis = true; }
+ if self.crash_diagnosis.is_some() && ui.button("Скрыть отчёт").clicked() { self.crash_diagnosis = None; }
+ });
+ if run_analysis {
+ let live_lines: Vec<String> = self.logs.lock().unwrap_or_else(|e| e.into_inner()).entries.iter().map(|e| e.text.clone()).collect();
+ let inst_dir = self.active_instance().map(|i| i.dir());
+ self.crash_diagnosis = crate::crash_analyzer::analyze_latest(inst_dir.as_deref(), &live_lines);
+ if self.crash_diagnosis.is_none() { self.status = "Критических ошибок и краш-репортов не найдено.".to_owned(); }
+ }
+ if let Some(diag) = self.crash_diagnosis.clone() {
+ ui.add_space(6.0);
+ egui::Frame::group(ui.style())
+ .fill(egui::Color32::from_rgba_unmultiplied(190, 50, 50, 38))
+ .stroke(egui::Stroke::new(1.5, egui::Color32::from_rgb(240, 90, 90)))
+ .corner_radius(egui::CornerRadius::same(10))
+ .show(ui, |ui| {
+ ui.horizontal(|ui| {
+ ui.colored_label(egui::Color32::from_rgb(255, 115, 115), egui::RichText::new(&diag.title).strong().size(15.0));
+ ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| { ui.label(egui::RichText::new(&diag.source_label).weak().small()); });
+ });
+ ui.label(&diag.explanation);
+ if let Some(ref susp) = diag.suspect {
+ ui.colored_label(egui::Color32::from_rgb(255, 205, 90), format!("Подозреваемый модуль / деталь: {}", susp));
+ }
+ if let (Some(lbl), Some(act)) = (&diag.fix_label, &diag.fix_action) {
+ ui.add_space(4.0);
+ if ui.add(egui::Button::new(egui::RichText::new(lbl).strong().color(egui::Color32::from_rgb(12, 16, 20))).fill(egui::Color32::from_rgb(27, 217, 106))).clicked() {
+ match act {
+ crate::crash_analyzer::FixAction::IncreaseRam => {
+ if let Some(inst) = self.instances.get_mut(self.selected_instance) {
+ let next = (inst.ram_gb.unwrap_or(self.ram_gb) + 2).min(16);
+ inst.ram_gb = Some(next);
+ let _ = inst.save();
+ self.status = format!("ОЗУ сборки «{}» увеличено до {} ГБ.", inst.name, next);
+ }
+ }
+ crate::crash_analyzer::FixAction::SearchMissingMod(m) => { if !m.is_empty() { self.search_query = m.clone(); } self.tab = Tab::Mods; }
+ crate::crash_analyzer::FixAction::OpenInstanceMods => { self.tab = Tab::InstMods; }
+ crate::crash_analyzer::FixAction::ResetJavaAuto => { self.java_path.clear(); self.status = "Путь Java сброшен на Авто.".to_owned(); }
+ crate::crash_analyzer::FixAction::ToggleNvidiaOffload => { self.nvidia_offload = !self.nvidia_offload; }
+ }
+ }
+ }
+ });
+ ui.add_space(6.0);
+ }
+ crate::logs::render_logs_tab(ui, &self.logs, &mut self.status);
+ }
 }
