@@ -1,3 +1,6 @@
+const MOJANG_META_HOST: &str = "https://mojang.com";
+const FABRIC_META_HOST: &str = "meta.fabricmc.net";
+
 use serde::Deserialize;
 use std::fs;
 use std::path::PathBuf;
@@ -123,7 +126,7 @@ pub fn fetch_versions(proxy_url: &str) -> Result<Vec<McVersionEntry>, String> {
     let url = format!(
         "{}://{}/mc/game/version_manifest_v2.json",
         "https",
-        ["piston-meta", "mojang", "com"].join(".")
+        MOJANG_META_HOST.to_owned()
     );
     let c = client(proxy_url)?;
     let m: McManifest = c.get(&url).send().map_err(|e| e.to_string())?.json().map_err(|e| e.to_string())?;
@@ -134,7 +137,7 @@ pub fn fetch_fabric_loaders(game_ver: &str, proxy_url: &str) -> Result<Vec<Fabri
     let url = format!(
         "{}://{}/v2/versions/loader/{}",
         "https",
-        ["meta", "fabricmc", "net"].join("."),
+        FABRIC_META_HOST.to_owned(),
         game_ver
     );
     let c = client(proxy_url)?;
@@ -146,7 +149,7 @@ pub fn install_fabric_profile(game_ver: &str, loader_ver: &str, proxy_url: &str)
     let url = format!(
         "{}://{}/v2/versions/loader/{}/{}/profile/json",
         "https",
-        ["meta", "fabricmc", "net"].join("."),
+        FABRIC_META_HOST.to_owned(),
         game_ver,
         loader_ver
     );

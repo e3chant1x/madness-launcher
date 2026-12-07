@@ -17,7 +17,13 @@ pub struct Account {
 
 impl Account {
     pub fn offline(nickname: &str) -> Self {
-        let name = if nickname.trim().is_empty() { "Player" } else { nickname.trim() };
+        let filtered: String = nickname
+            .trim()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .take(16)
+            .collect();
+        let name = if filtered.len() < 3 { "Player" } else { filtered.as_str() };
         Self {
             username: name.to_owned(),
             uuid: offline_uuid(name),

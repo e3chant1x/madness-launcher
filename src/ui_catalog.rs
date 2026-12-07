@@ -77,7 +77,8 @@ impl MadnessLauncher {
             "shader" => self.shader_results.clone(),
             _ => self.pack_results.clone(),
         };
-        let web_host = ["modrinth", "com"].join(".");
+        const MODRINTH_WEB_HOST: &str = "modrinth.com";
+        let web_host = MODRINTH_WEB_HOST;
         let installed_ids: std::collections::HashSet<String> = if ptype == "mod" {
             if let Some(ref inst) = active_inst {
                 crate::mod_versions::load_manifest(&inst.dir()).into_values().map(|e| e.project_id).collect()
