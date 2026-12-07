@@ -179,7 +179,7 @@ impl MadnessLauncher {
  if prev != self.selected_idx { self.refresh_fabric(); }
  ui.horizontal(|ui| {
  ui.label("Загрузчик:");
- for ld in [ModLoader::Vanilla, ModLoader::Fabric] {
+ for ld in [ModLoader::Vanilla, ModLoader::Fabric, ModLoader::NeoForge] {
  if ui.selectable_value(&mut self.loader, ld, ld.label()).clicked() { self.refresh_fabric(); }
  }
  if self.loader == ModLoader::Fabric {
@@ -253,6 +253,15 @@ impl MadnessLauncher {
  }
  if ui.button("Добавить моды из Modrinth").clicked() {
  self.tab = Tab::Mods;
+ }
+ if ui.button("Экспортировать .mrpack").clicked() {
+ match crate::mrpack_export::export_instance_mrpack(&inst) {
+ Ok(p) => {
+ if let Some(parent) = p.parent() { let _ = open::that(parent); }
+ self.status = format!("Сборка экспортирована: {}", p.display());
+ }
+ Err(e) => self.status = format!("Ошибка экспорта: {}", e),
+ }
  }
  });
  ui.add_space(8.0);
@@ -375,12 +384,33 @@ impl MadnessLauncher {
      self.inst_conflicts_key = state_sig;
  }
 
+ let (upd_busy, upd_list) = {
+     let mut ust = self.mod_updater.lock().unwrap_or_else(|e| e.into_inner());
+     if let Some(msg) = ust.status.take() {
+         self.status = msg;
+         self.inst_conflicts_key.clear();
+     }
+     (ust.busy, ust.updates.clone())
+ };
+ if upd_busy { ui.ctx().request_repaint(); }
+
  ui.horizontal(|ui| {
-     ui.label(format!("Всего файлов: {} (с привязкой Modrinth: {})", files.len(), manifest.len()));
+     ui.label(format!("Всего файлов: {} (Modrinth: {})", files.len(), manifest.len()));
      if ui.small_button("Пересчитать граф").clicked() {
          self.inst_conflicts_key.clear();
      }
+     if ui.add_enabled(!upd_busy, egui::Button::new("Проверить обновления").small()).clicked() {
+         crate::mod_updater::spawn_check_updates(Arc::clone(&self.mod_updater), self.api_host.clone(), inst.clone(), self.proxy_url.clone());
+     }
+     if !upd_list.is_empty() && ui.add_enabled(!upd_busy, egui::Button::new(egui::RichText::new(format!("Обновить все ({})", upd_list.len())).strong().color(egui::Color32::from_rgb(12, 16, 20))).fill(egui::Color32::from_rgb(27, 217, 106)).small()).clicked() {
+         crate::mod_updater::spawn_apply_all_updates(Arc::clone(&self.mod_updater), inst.clone(), upd_list.clone(), self.proxy_url.clone());
+     }
+     if upd_busy { ui.spinner(); }
  });
+ if !upd_list.is_empty() {
+     let preview: Vec<String> = upd_list.iter().take(6).map(|u| format!("{} ({} -> {})", u.title, u.current_ver, u.new_version.version_number)).collect();
+     ui.colored_label(egui::Color32::from_rgb(130, 255, 180), format!("Доступны обновления: {}", preview.join(", ")));
+ }
 
  if self.inst_conflicts.is_empty() {
      ui.colored_label(egui::Color32::from_rgb(27, 217, 106), "Граф зависимостей чист: конфликтов версий и циклов не обнаружено.");
@@ -583,9 +613,26 @@ impl MadnessLauncher {
  ui.set_min_height(165.0);
  ui.heading("Сеть, Java и кэш");
  ui.add_space(6.0);
+ let (j_busy, j_done) = {
+ let mut jst = self.java_installer.lock().unwrap_or_else(|e| e.into_inner());
+ if let Some(msg) = jst.status.take() { self.status = msg; }
+ (jst.busy, jst.installed_path.take())
+ };
+ if j_busy { ui.ctx().request_repaint(); }
+ if let Some(jp) = j_done { self.java_path = jp; }
+
  ui.horizontal(|ui| {
  ui.label("Java:");
- ui.add(egui::TextEdit::singleline(&mut self.java_path).hint_text("авто (21 / 27)").desired_width(180.0));
+ ui.add(egui::TextEdit::singleline(&mut self.java_path).hint_text("авто (Temurin 21 / 17)").desired_width(175.0));
+ });
+ ui.horizontal(|ui| {
+ if ui.add_enabled(!j_busy, egui::Button::new("Установить Java 21").small()).clicked() {
+ crate::java_installer::spawn_install_temurin(Arc::clone(&self.java_installer), 21, self.proxy_url.clone());
+ }
+ if ui.add_enabled(!j_busy, egui::Button::new("Установить Java 17").small()).clicked() {
+ crate::java_installer::spawn_install_temurin(Arc::clone(&self.java_installer), 17, self.proxy_url.clone());
+ }
+ if j_busy { ui.spinner(); }
  });
  ui.add_space(4.0);
  ui.horizontal(|ui| {

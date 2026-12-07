@@ -2,6 +2,7 @@
 
 mod cas;
 mod conflict_solver;
+mod mod_updater;
 mod crash_analyzer;
 mod deps_resolver;
 mod errors;
@@ -12,8 +13,10 @@ mod config;
 mod mod_versions;
 mod instances;
 mod mrpack;
+mod mrpack_export;
 mod auth;
 mod icons;
+mod java_installer;
 mod api;
 mod runner;
 mod ui;
@@ -60,6 +63,8 @@ pub struct MadnessLauncher {
  pub crash_diagnosis: Option<crash_analyzer::CrashDiagnosis>,
  pub inst_conflicts: Vec<conflict_solver::ModConflict>,
  pub inst_conflicts_key: String,
+ pub mod_updater: Arc<Mutex<mod_updater::ModUpdaterState>>,
+ pub java_installer: Arc<Mutex<java_installer::JavaInstallState>>,
  pub java_path: String,
  pub api_host: String,
  pub ms_client_id: String,
@@ -127,6 +132,8 @@ impl Default for MadnessLauncher {
  crash_diagnosis: None,
  inst_conflicts: Vec::new(),
  inst_conflicts_key: String::new(),
+ mod_updater: Arc::new(Mutex::new(mod_updater::ModUpdaterState::default())),
+ java_installer: Arc::new(Mutex::new(java_installer::JavaInstallState::default())),
  error_modal: None,
  nav_pill_y: 0.0,
  last_err_shown: String::new(),
