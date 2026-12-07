@@ -91,7 +91,14 @@ impl MadnessLauncher {
 
  egui::ScrollArea::vertical().show(ui, |ui| {
  for item in &items {
- egui::Frame::group(ui.style()).corner_radius(egui::CornerRadius::same(10)).show(ui, |ui| {
+ let dom_col = item.icon_url.as_deref().and_then(|u| self.icons.dominant_color(u));
+ let mut card_frame = egui::Frame::group(ui.style()).corner_radius(egui::CornerRadius::same(10));
+ if let Some(c) = dom_col {
+ card_frame = card_frame
+ .stroke(egui::Stroke::new(1.5, c))
+ .fill(egui::Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 14));
+ }
+ card_frame.show(ui, |ui| {
  ui.horizontal(|ui| {
  let mut drew_icon = false;
  if let Some(icon) = &item.icon_url {

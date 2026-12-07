@@ -9,21 +9,21 @@ const MAX_ICONS_IN_RAM: usize = 120;
 
 #[derive(Default)]
 struct BoundedIconMap {
-    map: HashMap<String, Arc<[u8]>>,
+    map: HashMap<String, (Arc<[u8]>, Option<egui::Color32>)>,
     order: VecDeque<String>,
 }
 
 impl BoundedIconMap {
-    fn get(&mut self, url: &str) -> Option<Arc<[u8]>> {
-        let bytes = self.map.get(url)?.clone();
+    fn get(&mut self, url: &str) -> Option<(Arc<[u8]>, Option<egui::Color32>)> {
+        let entry = self.map.get(url)?.clone();
         if let Some(pos) = self.order.iter().position(|u| u == url) {
             self.order.remove(pos);
             self.order.push_back(url.to_owned());
         }
-        Some(bytes)
+        Some(entry)
     }
 
-    fn insert(&mut self, url: String, bytes: Arc<[u8]>, ctx: &egui::Context) {
+    fn insert(&mut self, url: String, bytes: Arc<[u8]>, color: Option<egui::Color32>, ctx: &egui::Context) {
         if self.map.contains_key(&url) {
             if let Some(pos) = self.order.iter().position(|u| u == &url) {
                 self.order.remove(pos);
@@ -36,7 +36,7 @@ impl BoundedIconMap {
             }
         }
         self.order.push_back(url.clone());
-        self.map.insert(url, bytes);
+        self.map.insert(url, (bytes, color));
     }
 }
 
@@ -47,8 +47,17 @@ pub struct IconCache {
 }
 
 impl IconCache {
+    pub fn dominant_color(&self, url: &str) -> Option<egui::Color32> {
+        self.loaded
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .map
+            .get(url)
+            .and_then(|(_, c)| *c)
+    }
+
     pub fn get_or_fetch(&self, ctx: &egui::Context, url: &str, proxy_url: &str) -> Option<egui::ImageSource<'static>> {
-        if let Some(bytes) = self.loaded.lock().unwrap_or_else(|e| e.into_inner()).get(url) {
+        if let Some((bytes, _)) = self.loaded.lock().unwrap_or_else(|e| e.into_inner()).get(url) {
             let uri = format!("bytes://{}", Self::hash_name(url));
             return Some(egui::ImageSource::Bytes {
                 uri: uri.into(),
@@ -72,7 +81,9 @@ impl IconCache {
         thread::spawn(move || {
             let cache_dir = base_dir().join("cache/icons");
             let _ = fs::create_dir_all(&cache_dir);
-            let file_path = cache_dir.join(Self::hash_name(&url_owned));
+            let fname = Self::hash_name(&url_owned);
+            let file_path = cache_dir.join(&fname);
+            let color_path = cache_dir.join(format!("{}.color.json", fname));
 
             let data = if file_path.exists() {
                 fs::read(&file_path).ok()
@@ -89,16 +100,52 @@ impl IconCache {
             };
 
             if let Some(bytes) = data {
+                let dom_color = Self::load_or_compute_color(&bytes, &color_path);
                 loaded_ref
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .insert(url_owned.clone(), Arc::from(bytes), &ctx_clone);
+                    .insert(url_owned.clone(), Arc::from(bytes), dom_color, &ctx_clone);
                 ctx_clone.request_repaint();
             }
             pending_ref.lock().unwrap_or_else(|e| e.into_inner()).remove(&url_owned);
         });
 
         None
+    }
+
+    fn load_or_compute_color(bytes: &[u8], color_path: &std::path::Path) -> Option<egui::Color32> {
+        if let Ok(raw) = fs::read_to_string(color_path) {
+            if let Ok([r, g, b]) = serde_json::from_str::<[u8; 3]>(&raw) {
+                return Some(egui::Color32::from_rgb(r, g, b));
+            }
+        }
+        let img = image::load_from_memory(bytes).ok()?.to_rgba8();
+        let (mut sr, mut sg, mut sb, mut count) = (0u64, 0u64, 0u64, 0u64);
+        for px in img.pixels() {
+            let [r, g, b, a] = px.0;
+            if a < 140 {
+                continue;
+            }
+            let max_c = r.max(g).max(b);
+            let min_c = r.min(g).min(b);
+            if max_c < 35 || min_c > 235 {
+                continue;
+            }
+            let weight = (max_c - min_c) as u64 + 16;
+            sr += r as u64 * weight;
+            sg += g as u64 * weight;
+            sb += b as u64 * weight;
+            count += weight;
+        }
+        let rgb = if count > 0 {
+            [(sr / count) as u8, (sg / count) as u8, (sb / count) as u8]
+        } else {
+            return None;
+        };
+        if let Ok(json) = serde_json::to_string(&rgb) {
+            let _ = fs::write(color_path, json);
+        }
+        Some(egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2]))
     }
 
     pub(crate) fn hash_name(url: &str) -> String {
