@@ -328,7 +328,7 @@ impl eframe::App for MadnessLauncher {
  }
  }
 
- if (self.status.starts_with("") || self.status.starts_with("Ошибка")) && self.status != self.last_err_shown {
+ if self.status.starts_with("Ошибка:") && self.status != self.last_err_shown {
  self.last_err_shown = self.status.clone();
  let nice = crate::errors::humanize_error_text(&self.status);
  self.status = nice.clone();
