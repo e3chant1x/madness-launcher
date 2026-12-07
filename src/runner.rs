@@ -148,7 +148,8 @@ fn resolve_java_bin(custom: &str, mc_ver: &str) -> Result<String, String> {
         return Err(format!("Указанный путь к Java не найден: {}", trimmed));
     }
 
-    let needs_modern_java = mc_ver.split('.').next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(1) >= 26;
+    let parts: Vec<u32> = mc_ver.split('.').filter_map(|s| s.parse().ok()).collect();
+    let needs_modern_java = parts.first().copied().unwrap_or(1) >= 2 || parts.get(1).copied().unwrap_or(0) >= 21;
     if let Some(p21) = crate::java_installer::find_portable_java(21) {
         return Ok(p21.to_string_lossy().into_owned());
     }

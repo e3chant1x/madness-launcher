@@ -208,12 +208,29 @@ impl MadnessLauncher {
  let fver = if self.loader == ModLoader::Fabric { self.fabric_loaders.get(self.fabric_idx).map(|f| f.loader.version.clone()) } else { None };
  let inst = Instance { id: slugify(&self.new_inst_name), name: self.new_inst_name.trim().to_owned(), mc_version: mc.id.clone(), loader_name: self.loader.label().to_owned(), fabric_version: fver.clone(), ram_gb: None, jvm_args: String::new() };
  if inst.save().is_ok() {
- if let Ok(mut msg) = api::download_client(&mc, &self.proxy_url) {
- if let Some(ref fl) = fver { if let Ok(fm) = api::install_fabric_profile(&mc.id, fl, &self.proxy_url) { msg = format!("{} + {}", msg, fm); } }
  self.instances = instances::list_instances();
- self.status = format!("Сборка «{}» готова! ({})", inst.name, msg);
  self.tab = Tab::Play;
+ let prog_c = Arc::clone(&self.progress);
+ let px_c = self.proxy_url.clone();
+ let name_c = inst.name.clone();
+ {
+ let mut p = prog_c.lock().unwrap_or_else(|e| e.into_inner());
+ p.active = true; p.done = 0; p.total = 0;
+ p.message = format!("Скачивание ядра для «{}»...", name_c);
  }
+ std::thread::spawn(move || {
+ let res = api::download_client(&mc, &px_c).and_then(|mut msg| {
+ if let Some(ref fl) = fver {
+ let fm = api::install_fabric_profile(&mc.id, fl, &px_c)?;
+ msg = format!("{} + {}", msg, fm);
+ }
+ Ok(format!("Сборка «{}» готова! ({})", name_c, msg))
+ });
+ if let Ok(mut p) = prog_c.lock() {
+ p.active = false;
+ p.message = match res { Ok(m) => m, Err(e) => format!("Ошибка ядра: {}", e) };
+ }
+ });
  }
  }
  }
@@ -355,10 +372,28 @@ impl MadnessLauncher {
  } else {
  None
  };
- let _ = download_client_by_id(&inst.mc_version, &self.proxy_url);
- if let Some(ref fl) = inst.fabric_version {
- let _ = install_fabric_profile(&inst.mc_version, fl, &self.proxy_url);
+ let prog_e = Arc::clone(&self.progress);
+ let px_e = self.proxy_url.clone();
+ let mc_e = inst.mc_version.clone();
+ let fl_e = inst.fabric_version.clone();
+ {
+ let mut p = prog_e.lock().unwrap_or_else(|e| e.into_inner());
+ p.active = true; p.done = 0; p.total = 0;
+ p.message = format!("Обновление ядра MC {}...", mc_e);
  }
+ std::thread::spawn(move || {
+ let res = download_client_by_id(&mc_e, &px_e).and_then(|mut msg| {
+ if let Some(ref fl) = fl_e {
+ let fm = install_fabric_profile(&mc_e, fl, &px_e)?;
+ msg = format!("{} + {}", msg, fm);
+ }
+ Ok(format!("Ядро обновлено: {}", msg))
+ });
+ if let Ok(mut p) = prog_e.lock() {
+ p.active = false;
+ p.message = match res { Ok(m) => m, Err(e) => format!("Ошибка ядра: {}", e) };
+ }
+ });
  }
  if let Err(e) = inst.save() {
  self.status = format!("Ошибка сохранения: {}", e);

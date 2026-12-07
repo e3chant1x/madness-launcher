@@ -141,14 +141,7 @@ fn run_install(
 
     let index: MrpackIndex = serde_json::from_str(&index_str).map_err(|e| format!("Ошибка JSON индекса: {}", e))?;
     let mc_req = index.dependencies.get("minecraft").cloned().ok_or("В сборке не указана версия minecraft")?;
-    let mut fab_req = index.dependencies.get("fabric-loader").cloned();
-    if fab_req.is_some() {
-        if let Ok(latest_list) = crate::api::fetch_fabric_loaders(&mc_req, proxy_url) {
-            if let Some(newest) = latest_list.first() {
-                fab_req = Some(newest.loader.version.clone());
-            }
-        }
-    }
+    let fab_req = index.dependencies.get("fabric-loader").cloned();
 
     let inst = Instance {
         id: slugify(&index.name),
@@ -222,7 +215,15 @@ fn run_install(
                 let next = q.lock().unwrap_or_else(|e| e.into_inner()).pop();
                 let Some((dl_url, rel_path, expected_sha1)) = next else { break };
                 if let Ok(dest) = safe_join_inside(&rt, &rel_path) {
-                    if !dest.exists() {
+                    let already_valid = dest.is_file() && expected_sha1.as_deref().map(|exp| {
+                        use sha1::{Digest, Sha1};
+                        let Ok(bytes) = fs::read(&dest) else { return false; };
+                        let mut h = Sha1::new();
+                        h.update(&bytes);
+                        let act: String = h.finalize().iter().map(|b| format!("{:02x}", b)).collect();
+                        act.eq_ignore_ascii_case(exp)
+                    }).unwrap_or(true);
+                    if !already_valid {
                         if let Some(parent) = dest.parent() {
                             let _ = fs::create_dir_all(parent);
                         }

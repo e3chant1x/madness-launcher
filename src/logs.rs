@@ -55,7 +55,7 @@ pub fn classify_line(line: &str) -> LogLevel {
  || up.contains("EXCEPTION")
  || up.contains("FATAL")
  || up.contains("CRASH")
- || up.starts_with("AT ")
+ || up.trim_start().starts_with("AT ")
  || up.starts_with("CAUSED BY:")
  {
  LogLevel::Error

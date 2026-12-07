@@ -92,11 +92,11 @@ fn check_updates_blocking(api_host: &str, inst: &Instance, proxy_url: &str) -> R
     }
 
     let base = format!("{}://{}", "https", api_host.trim().trim_start_matches("https://").trim_end_matches('/'));
-    let loader_slug = inst.mod_loader().slug().unwrap_or("fabric");
+    let loaders_vec: Vec<&str> = inst.mod_loader().slug().into_iter().collect();
     let req_body = BatchUpdateReq {
         hashes: hash_to_meta.keys().cloned().collect(),
         algorithm: "sha512",
-        loaders: vec![loader_slug],
+        loaders: loaders_vec,
         game_versions: vec![inst.mc_version.as_str()],
     };
 

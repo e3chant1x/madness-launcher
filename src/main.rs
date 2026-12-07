@@ -253,8 +253,25 @@ impl MadnessLauncher {
  }
 }
 
+impl MadnessLauncher {
+    fn poll_boot_state(&mut self, ctx: &egui::Context) {
+        let mut boot = self.boot_state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(insts) = boot.instances.take() { self.instances = insts; }
+        if let Some(vers) = boot.versions.take() {
+            self.mc_versions = vers;
+            self.selected_idx = 0;
+        }
+        if let Some(fab) = boot.fabric.take() { self.fabric_loaders = fab; self.fabric_idx = 0; }
+        if let Some(msg) = boot.status.take() { self.status = msg; }
+        let pending = boot.instances.is_some() || boot.versions.is_some();
+        drop(boot);
+        if pending { ctx.request_repaint(); }
+    }
+}
+
 impl eframe::App for MadnessLauncher {
  fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+ self.poll_boot_state(ui.ctx());
  let mut flow_snap = self.auth_flow.lock().unwrap_or_else(|e| e.into_inner()).clone();
  if flow_snap.active {
  ui.ctx().request_repaint();
@@ -472,31 +489,33 @@ impl eframe::App for MadnessLauncher {
 }
 
 pub fn build_lightning_icon() -> egui::IconData {
- let size = 32usize;
- let mut rgba = vec![0u8; size * size * 4];
- for y in 0..size {
- for x in 0..size {
- let idx = (y * size + x) * 4;
- let dx = x as f32 - 15.5;
- let dy = y as f32 - 15.5;
- if dx * dx + dy * dy <= 15.0 * 15.0 {
- rgba[idx] = 24;
- rgba[idx + 1] = 28;
- rgba[idx + 2] = 36;
- rgba[idx + 3] = 255;
- }
- let in_top = (6..=17).contains(&y) && (x >= 18 - (y - 6) / 2) && (x <= 22 - (y - 6) / 2);
- let in_mid = (15..=17).contains(&y) && (10..=22).contains(&x);
- let in_bot = (17..=26).contains(&y) && (x >= 15 - (y - 17) / 2) && (x <= 19 - (y - 17) / 2);
- if in_top || in_mid || in_bot {
- rgba[idx] = 255;
- rgba[idx + 1] = 210;
- rgba[idx + 2] = 48;
- rgba[idx + 3] = 255;
- }
- }
- }
- egui::IconData { rgba, width: size as u32, height: size as u32 }
+    let size = 32usize;
+    let mut rgba = vec![0u8; size * size * 4];
+    for y in 0..size {
+        for x in 0..size {
+            let mut acc = [0.0f32; 4];
+            for sy in 0..4 {
+                for sx in 0..4 {
+                    let fx = x as f32 + (sx as f32 + 0.5) * 0.25;
+                    let fy = y as f32 + (sy as f32 + 0.5) * 0.25;
+                    let dx = fx - 16.0;
+                    let dy = fy - 16.0;
+                    if dx * dx + dy * dy <= 15.0 * 15.0 {
+                        let in_bolt = (fy >= 6.0 && fy <= 17.5 && fx >= 16.5 - (fy - 6.0) * 0.55 && fx <= 20.5 - (fy - 6.0) * 0.35)
+                            || (fy >= 14.5 && fy <= 26.0 && fx >= 12.0 + (26.0 - fy) * 0.35 && fx <= 16.0 + (26.0 - fy) * 0.55);
+                        if in_bolt {
+                            acc[0] += 27.0; acc[1] += 217.0; acc[2] += 106.0; acc[3] += 255.0;
+                        } else {
+                            acc[0] += 24.0; acc[1] += 28.0; acc[2] += 36.0; acc[3] += 255.0;
+                        }
+                    }
+                }
+            }
+            let idx = (y * size + x) * 4;
+            for c in 0..4 { rgba[idx + c] = (acc[c] / 16.0).round() as u8; }
+        }
+    }
+    egui::IconData { rgba, width: size as u32, height: size as u32 }
 }
 
 pub fn ios_toggle(ui: &mut egui::Ui, on: &mut bool, label: impl Into<egui::WidgetText>) -> egui::Response {

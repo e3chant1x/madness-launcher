@@ -298,6 +298,7 @@ fn parse_forge_toml(raw: &str, filename: &str, _path: &Path) -> Option<JarModNod
         .to_owned();
 
     let mut depends = HashMap::new();
+    let mut conflicts = HashMap::new();
     if let Some(deps_table) = doc.get("dependencies").and_then(|v| v.as_table()) {
         let mod_deps = deps_table
             .get(&mod_id)
@@ -306,11 +307,16 @@ fn parse_forge_toml(raw: &str, filename: &str, _path: &Path) -> Option<JarModNod
             .flatten();
         for dep in mod_deps {
             let Some(dep_id) = dep.get("modId").and_then(|v| v.as_str()) else { continue; };
+            let dep_type = dep.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            let range = dep.get("versionRange").and_then(|v| v.as_str()).unwrap_or("*").to_owned();
+            if dep_type == "incompatible" || dep_type == "discouraged" {
+                conflicts.insert(dep_id.to_owned(), range);
+                continue;
+            }
             let is_req = dep.get("mandatory").and_then(|v| v.as_bool()).unwrap_or_else(|| {
-                dep.get("type").and_then(|v| v.as_str()).map(|t| t == "required").unwrap_or(true)
+                if dep_type.is_empty() { true } else { dep_type == "required" }
             });
             if is_req {
-                let range = dep.get("versionRange").and_then(|v| v.as_str()).unwrap_or("*").to_owned();
                 depends.insert(dep_id.to_owned(), range);
             }
         }
@@ -323,7 +329,7 @@ fn parse_forge_toml(raw: &str, filename: &str, _path: &Path) -> Option<JarModNod
         filename: filename.to_owned(),
         provides: HashSet::new(),
         depends,
-        conflicts: HashMap::new(),
+        conflicts,
     })
 }
 
@@ -385,6 +391,9 @@ fn matches_single_token(actual: &str, token: &str) -> bool {
     if let Some(r) = t.strip_prefix('~') {
         if cmp_ver(actual, r).is_lt() { return false; }
         let (b, a) = (parse_ver_nums(r), parse_ver_nums(actual));
+        if b.len() < 2 {
+            return a.first().unwrap_or(&0) == b.first().unwrap_or(&0);
+        }
         return a.first().unwrap_or(&0) == b.first().unwrap_or(&0) && a.get(1).unwrap_or(&0) == b.get(1).unwrap_or(&0);
     }
     if t.ends_with(".x") || t.ends_with(".*") || t.ends_with(".X") {
@@ -396,3 +405,46 @@ fn matches_single_token(actual: &str, token: &str) -> bool {
     cmp_ver(actual, t).is_eq()
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::matches_range;
+    use crate::auth::offline_uuid;
+    use crate::logs::{classify_line, LogLevel};
+
+    #[test]
+    fn test_semver_caret_zero_minor_and_patch() {
+        assert!(matches_range("0.2.3", "^0.2.3"));
+        assert!(matches_range("0.2.9", "^0.2.3"));
+        assert!(!matches_range("0.3.0", "^0.2.3"));
+        assert!(matches_range("0.0.3", "^0.0.3"));
+        assert!(!matches_range("0.0.4", "^0.0.3"));
+        assert!(matches_range("1.9.0", "^1.2.0"));
+        assert!(!matches_range("2.0.0", "^1.2.0"));
+    }
+
+    #[test]
+    fn test_semver_wildcards_and_tilde() {
+        assert!(matches_range("1.2.0", "1.2.x"));
+        assert!(matches_range("1.2.9", "1.2.x"));
+        assert!(!matches_range("1.20.1", "1.2.x"));
+        assert!(matches_range("1.5.0", "~1"));
+        assert!(!matches_range("2.0.0", "~1"));
+        assert!(matches_range("1.20.4", "[1.20.1,1.21)"));
+        assert!(!matches_range("1.21.0", "[1.20.1,1.21)"));
+    }
+
+    #[test]
+    fn test_offline_uuid_rfc4122_v3() {
+        let u = offline_uuid("Madness");
+        assert_eq!(u.len(), 36);
+        assert_eq!(&u[14..15], "3");
+    }
+
+    #[test]
+    fn test_log_classify_tab_stacktrace() {
+        assert_eq!(classify_line("\tat java.base/java.lang.Thread.run(Thread.java:1583)"), LogLevel::Error);
+        assert_eq!(classify_line("[12:00:00] [Render thread/WARN]: Low memory"), LogLevel::Warn);
+        assert_eq!(classify_line("[12:00:00] [Render thread/INFO]: Loaded 42 mods"), LogLevel::Info);
+    }
+}
