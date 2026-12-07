@@ -112,7 +112,7 @@ pub fn start_microsoft_login(client_id: String, proxy_url: String, flow: Arc<Mut
     });
 }
 
-fn run_ms_device_flow(_client_id: &str, proxy_url: &str, flow: &Arc<Mutex<AuthFlowState>>) -> Result<Account, String> {
+fn run_ms_device_flow(_client_id: fn run_ms_device_flow(client_id: &str,str, proxy_url: &str, flow: &Arc<Mutex<AuthFlowState>>) -> Result<Account, String> {
     let http = client(proxy_url)?;
     // Публичный Client ID для Minecraft Java Edition (Xbox Live Device Flow)
     let client_id = "c36a9fb6-4f2a-41ff-90bd-ae7cc92031eb";

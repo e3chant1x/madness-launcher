@@ -22,6 +22,9 @@ impl MadnessLauncher {
             }
             st.busy
         };
+        if is_cat_busy {
+            ui.ctx().request_repaint();
+        }
         let active_inst = self.active_instance();
         let sub_folder = match ptype {
             "resourcepack" => "resourcepacks",
