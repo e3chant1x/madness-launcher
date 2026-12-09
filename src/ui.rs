@@ -187,14 +187,21 @@ impl MadnessLauncher {
  }
  });
  self.instances = list_snap;
- ui.add_space(8.0);
- ui.separator();
- ui.heading("Создать новую сборку");
+ ui.add_space(10.0);
+ let ac_c = self.vfx.accent();
+ crate::ui_style::card(ui, ac_c, |ui| {
  ui.horizontal(|ui| {
- ui.label("Название:");
- ui.add(egui::TextEdit::singleline(&mut self.new_inst_name).desired_width(180.0));
+ ui.heading(egui::RichText::new("✨ Создать новую сборку").color(ac_c));
+ ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
  if crate::ios_toggle(ui, &mut self.only_releases, "Только релизы").changed() { self.selected_idx = 0; self.refresh_fabric(); }
  });
+ });
+ ui.add_space(8.0);
+ ui.horizontal(|ui| {
+ ui.label("Название:");
+ ui.add(egui::TextEdit::singleline(&mut self.new_inst_name).hint_text("Моя сборка...").desired_width(220.0));
+ });
+ ui.add_space(4.0);
  let filtered: Vec<McVersionEntry> = self.mc_versions.iter().filter(|v| !self.only_releases || v.ver_type == "release").cloned().collect();
  let mc_label = filtered.get(self.selected_idx).map(|v| v.id.clone()).unwrap_or_default();
  let prev = self.selected_idx;
@@ -245,6 +252,7 @@ impl MadnessLauncher {
  }
  }
  }
+ });
  }
 
  pub fn render_instance_editor(&mut self, ui: &mut egui::Ui, idx: usize) {
@@ -551,6 +559,7 @@ impl MadnessLauncher {
  let enabled = name.ends_with(".jar");
  let clean_name = name.trim_end_matches(".disabled").to_owned();
 
+ crate::ui_style::card(ui, ac, |ui| {
  ui.horizontal(|ui| {
  let display = if let Some(meta) = manifest.get(&clean_name) {
  format!("{} [v: {}]", clean_name, meta.version_number)
@@ -624,7 +633,8 @@ impl MadnessLauncher {
  }
  });
  });
- ui.add_space(4.0);
+ });
+ ui.add_space(6.0);
  }
  });
  }

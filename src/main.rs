@@ -41,6 +41,7 @@ mod java_installer;
 mod api;
 mod runner;
 mod ui;
+mod ui_style;
 
 use api::{FabricLoaderEntry, McVersionEntry, ModLoader, ModProject};
 use eframe::egui;

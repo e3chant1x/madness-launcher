@@ -97,7 +97,7 @@ impl MadnessLauncher {
  "shader"=> &mut self.shader_query,
  _ => &mut self.pack_query,
  };
- let inp = ui.add(egui::TextEdit::singleline(query).desired_width(240.0).hint_text("Поиск на Modrinth..."));
+ let inp = ui.add(egui::TextEdit::singleline(query).desired_width(280.0).hint_text("🔍 Поиск модов, сборок, шейдеров..."));
  let sort_label = match self.cat_sort.as_str() {
  "relevance" => "По релевантности",
  "updated" => "Недавно обновлённые",
