@@ -330,6 +330,10 @@ impl MadnessLauncher {
  });
 
  ui.add_space(8.0);
+ let ac_j = self.vfx.accent();
+ ui.columns(2, |cols| {
+ {
+ let ui = &mut cols[0];
  egui::Frame::group(ui.style()).corner_radius(egui::CornerRadius::same(10)).show(ui, |ui| {
  ui.strong("Версия ядра и загрузчика");
  let filtered: Vec<McVersionEntry> = self.mc_versions.iter().filter(|v| !self.only_releases || v.ver_type == "release").cloned().collect();
@@ -415,6 +419,11 @@ impl MadnessLauncher {
  self.editing_instance = None;
  }
  }
+ }
+ {
+ crate::java_panel::render_java_sidebar(&mut cols[1], &mut self.java_path, &self.java_installer, &self.proxy_url, &mut self.status, ac_j);
+ }
+ });
  }
 
  pub fn render_inst_mods(&mut self, ui: &mut egui::Ui) {

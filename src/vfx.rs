@@ -117,6 +117,10 @@ pub struct VfxEngine {
     pub auto_backup_on_launch: bool,
     pub sfx_enabled: bool,
     pub settings_subtab: usize,
+    pub icicles: crate::icicles::IcicleEngine,
+    pub player_expanded: bool,
+    pub cursor_style: crate::cursor_fx::CursorStyle,
+    pub cursor_trail: Vec<Pos2>,
 }
 
 impl Default for VfxEngine {
@@ -135,6 +139,10 @@ impl Default for VfxEngine {
             auto_backup_on_launch: true,
             sfx_enabled: true,
             settings_subtab: 0,
+            icicles: crate::icicles::IcicleEngine::default(),
+            player_expanded: false,
+            cursor_style: crate::cursor_fx::CursorStyle::default(),
+            cursor_trail: Vec::new(),
         }
     }
 }

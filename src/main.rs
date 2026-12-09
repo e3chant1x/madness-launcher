@@ -2,6 +2,10 @@
 #![allow(dead_code)]
 
 mod audio;
+mod cursor_fx;
+mod icicles;
+mod java_panel;
+mod side_player;
 mod bytecode_patcher;
 mod local_server;
 mod schematic_viewer;
@@ -405,7 +409,7 @@ impl eframe::App for MadnessLauncher {
                         egui::ScrollArea::vertical().id_salt("side_nav_scroll").auto_shrink([false, false]).show(ui, |ui| {
                             let game_items = [(Tab::QuickLaunch, "▶", "Играть"), (Tab::Instances, "📦", "Сборки")];
                             let content_items = [(Tab::Mods, "🧩", "Моды"), (Tab::Modpacks, "🗂", "Модпаки"), (Tab::ResourcePacks, "🎨", "Ресурспаки"), (Tab::Shaders, "✨", "Шейдеры"), (Tab::InstMods, "🔧", "Моды сборки")];
-                            let mut sys_items = vec![(Tab::Graph, "🕸", "Граф"), (Tab::Tools, "🌐", "Сервер & 3D")];
+                            let mut sys_items = vec![(Tab::Graph, "🕸", "Граф")];
                             if self.allow_unofficial_ports { sys_items.push((Tab::UnofficialPorts, "🔌", "Порты (Риск)")); }
                             sys_items.push((Tab::Logs, "📜", "Логи"));
                             sys_items.push((Tab::Settings, "⚙", "Настройки"));
@@ -477,29 +481,7 @@ impl eframe::App for MadnessLauncher {
                 if !prog_snap.active {
                     if let Some(hint) = self.help_hint() { ui.separator(); ui.label(egui::RichText::new(hint).weak().small()); }
                 }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let (has_tracks, is_playing, muted, track_title) = {
-                        let st = self.audio.state.lock().unwrap_or_else(|e| e.into_inner());
-                        let title = st.playlist.get(st.current_idx).map(|t| t.title.clone()).unwrap_or_else(|| "Нет треков".to_owned());
-                        (!st.playlist.is_empty(), st.is_playing, st.muted, title)
-                    };
-                    if has_tracks {
-                        if ui.small_button(if muted { "🔇" } else { "🔊" }).on_hover_text("Звук вкл/выкл").clicked() {
-                            self.audio.toggle_mute();
-                        }
-                        if ui.small_button("⏭").on_hover_text("Следующий трек").clicked() {
-                            self.audio.next_track();
-                        }
-                        if ui.small_button(if is_playing { "⏸" } else { "▶" }).on_hover_text("Пауза / Воспроизвести").clicked() {
-                            self.audio.toggle_play_pause();
-                        }
-                        if ui.small_button("⏮").on_hover_text("Предыдущий трек").clicked() {
-                            self.audio.prev_track();
-                        }
-                        let short: String = track_title.chars().take(24).collect();
-                        ui.label(egui::RichText::new(format!("🎵 {}", short)).small().color(theme_accent));
-                    }
-                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| { ui.label(egui::RichText::new("v2.1.0").weak().small()); });
             });
             if prog_snap.active && prog_snap.total > 0 {
                 let ratio = prog_snap.done as f32 / prog_snap.total as f32;
@@ -525,7 +507,10 @@ impl eframe::App for MadnessLauncher {
         });
         hud::render_hud_overlay(ui.ctx(), &self.hw_metrics, self.vfx.show_hw_hud, theme_accent, self.vfx.hw_hud_top);
         self.vfx.paint_foreground_fx(ui.ctx());
-        if self.vfx.custom_cursor { vfx::paint_custom_cursor(ui.ctx(), theme_accent); }
+        side_player::render_side_player(ui.ctx(), &self.audio, &mut self.vfx.player_expanded, theme_accent);
+        let ac_i = self.vfx.accent();
+        self.vfx.icicles.update_and_paint(ui.ctx(), ac_i, &mut self.vfx.particles, &self.audio);
+        if self.vfx.custom_cursor { cursor_fx::paint_cursor(ui.ctx(), self.vfx.cursor_style, theme_accent, &mut self.vfx.cursor_trail); }
     }
 }
 
@@ -555,7 +540,7 @@ fn main() -> eframe::Result<()> {
         viewport: egui::ViewportBuilder::default().with_inner_size([960.0, 620.0]).with_icon(std::sync::Arc::new(build_lightning_icon())),
         ..Default::default()
     };
-    eframe::run_native("Madness Launcher v2.0", options, Box::new(|cc| {
+    eframe::run_native("Madness Launcher v2.1", options, Box::new(|cc| {
         egui_extras::install_image_loaders(&cc.egui_ctx);
         apply_madness_theme(&cc.egui_ctx);
         Ok(Box::new(MadnessLauncher::default()))

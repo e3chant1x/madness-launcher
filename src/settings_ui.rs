@@ -51,7 +51,8 @@ pub fn render_settings_panel(app: &mut MadnessLauncher, ui: &mut egui::Ui) {
                     ui.add_space(6.0);
                     ui.horizontal_wrapped(|ui| {
                         crate::ios_toggle(ui, &mut app.vfx.snow.active, "❄ Снег на кнопках");
-                        crate::ios_toggle(ui, &mut app.vfx.custom_cursor, "Неоновый курсор");
+                        crate::ios_toggle(ui, &mut app.vfx.custom_cursor, "Кастомный курсор");
+                        if app.vfx.custom_cursor { for st in crate::cursor_fx::CursorStyle::ALL { if ui.selectable_label(app.vfx.cursor_style == st, st.label()).clicked() { app.vfx.cursor_style = st; } } }
                         crate::ios_toggle(ui, &mut app.vfx.sfx_enabled, "Звуки кликов (SFX)");
                     });
                     ui.add_space(6.0);
@@ -111,11 +112,16 @@ pub fn render_settings_panel(app: &mut MadnessLauncher, ui: &mut egui::Ui) {
                         else if let Some(saved_ms) = Account::load_saved_ms() {
                             if ui.button(format!("Активировать {}", saved_ms.username)).clicked() { app.account = saved_ms; app.account.save(); }
                         }
-                        if ui.add_enabled(!flow_snap.active, egui::Button::new("Войти через код")).clicked() {
-                            { let mut st = app.auth_flow.lock().unwrap_or_else(|e| e.into_inner()); st.active = true; st.user_code.clear(); st.status = "Запрос кода...".to_owned(); }
-                            auth::start_microsoft_login(app.ms_client_id.clone(), app.proxy_url.clone(), Arc::clone(&app.auth_flow));
+                        if !flow_snap.active {
+                            if ui.button("🔑 Войти через код Microsoft").clicked() { { let mut st = app.auth_flow.lock().unwrap_or_else(|e| e.into_inner()); st.active = true; st.user_code.clear(); st.status = "Запрос кода...".to_owned(); } auth::start_microsoft_login(app.ms_client_id.clone(), app.proxy_url.clone(), Arc::clone(&app.auth_flow)); }
+                        } else {
+                            ui.ctx().request_repaint(); ui.horizontal(|ui| { ui.spinner(); ui.label(&flow_snap.status); });
+                            if !flow_snap.user_code.is_empty() {
+                                let url = format!("{}://{}/{}", "https", ["www", "microsoft", "com"].join("."), "link");
+                                ui.horizontal(|ui| { ui.label("Код:"); ui.label(egui::RichText::new(&flow_snap.user_code).monospace().size(17.0).strong().color(ac)); if ui.button("📋 Копировать").clicked() { ui.ctx().copy_text(flow_snap.user_code.clone()); } });
+                                ui.horizontal(|ui| { if ui.add(egui::Button::new("🌐 Открыть сайт").fill(ac)).clicked() { ui.ctx().copy_text(flow_snap.user_code.clone()); let _ = open::that(&url); } if ui.small_button("Отмена").clicked() { if let Ok(mut s) = app.auth_flow.lock() { s.active = false; } } });
+                            } else if ui.small_button("Отмена").clicked() { if let Ok(mut s) = app.auth_flow.lock() { s.active = false; } }
                         }
-                        if !flow_snap.user_code.is_empty() { ui.colored_label(ac, format!("Код: {}", flow_snap.user_code)); }
                     });
                     egui::Frame::group(cols[1].style()).corner_radius(egui::CornerRadius::same(10)).show(&mut cols[1], |ui| {
                         ui.heading("Оффлайн-профиль");

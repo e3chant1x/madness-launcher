@@ -37,10 +37,33 @@ jobs:
         run: cargo build --release
       - name: Rename binary
         run: copy target\release\madness-launcher.exe madness-launcher-windows-x86_64.exe
+      - name: Build Installer
+        shell: pwsh
+        run: |
+          @"
+          [Setup]
+          AppName=Madness Launcher
+          AppVersion=2.1.0
+          DefaultDirName={autopf}\Madness Launcher
+          DefaultGroupName=Madness Launcher
+          OutputDir=.
+          OutputBaseFilename=MadnessLauncher-Setup-windows-x86_64
+          Compression=lzma2
+          [Files]
+          Source: "target\release\madness-launcher.exe"; DestDir: "{app}"; Flags: ignoreversion
+          [Icons]
+          Name: "{group}\Madness Launcher"; Filename: "{app}\madness-launcher.exe"
+          Name: "{autodesktop}\Madness Launcher"; Filename: "{app}\madness-launcher.exe"
+          [Run]
+          Filename: "{app}\madness-launcher.exe"; Description: "Запустить"; Flags: nowait postinstall skipifsilent
+          "@ | Set-Content -Encoding UTF8 installer.iss
+          iscc installer.iss
       - uses: actions/upload-artifact@v4
         with:
           name: madness-launcher-windows-x86_64
-          path: madness-launcher-windows-x86_64.exe
+          path: |
+            madness-launcher-windows-x86_64.exe
+            MadnessLauncher-Setup-windows-x86_64.exe
 
   publish-release:
     needs: [build-linux, build-windows]
@@ -55,4 +78,5 @@ jobs:
           files: |
             artifacts/madness-launcher-linux-x86_64/madness-launcher-linux-x86_64
             artifacts/madness-launcher-windows-x86_64/madness-launcher-windows-x86_64.exe
+            artifacts/madness-launcher-windows-x86_64/MadnessLauncher-Setup-windows-x86_64.exe
           generate_release_notes: true
