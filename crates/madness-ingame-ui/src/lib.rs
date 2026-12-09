@@ -214,7 +214,7 @@ fn default_popular_servers() -> Vec<ServerEntry> {
         ("ReallyWorld", "mc.reallyworld.ru"),
         ("HolyWorld", "mc.holyworld.ru"),
     ];
-    list.iter().map(|(n, ip)| ServerEntry { name: (*n).to_owned(), ip: (*ip).to_owned(), ping_ms: ping_server_tcp(ip) }).collect()
+    list.iter().map(|(n, ip)| ServerEntry { name: (*n).to_owned(), ip: (*ip).to_owned(), ping_ms: None }).collect()
 }
 
 fn load_my_servers(gdir: &PathBuf) -> Vec<ServerEntry> {
@@ -224,7 +224,7 @@ fn load_my_servers(gdir: &PathBuf) -> Vec<ServerEntry> {
             if let Some((n, ip)) = line.split_once('|') {
                 let ip_t = ip.trim();
                 if !ip_t.is_empty() {
-                    out.push(ServerEntry { name: n.trim().to_owned(), ip: ip_t.to_owned(), ping_ms: ping_server_tcp(ip_t) });
+                    out.push(ServerEntry { name: n.trim().to_owned(), ip: ip_t.to_owned(), ping_ms: None });
                 }
             }
         }
@@ -494,6 +494,7 @@ fn sidebar_item(ui: &mut egui::Ui, width: f32, label: &str, active: bool, accent
 
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_e3chant1x_madnessui_MadnessNative_renderFrame(_env: JNIEnv, _cls: JClass, width: jint, height: jint, scale: jfloat, screen_mode: jint) -> jint {
+    if screen_mode == 5 { return 0; }
     let mut guard = match ENGINE.lock() { Ok(g) => g, Err(_) => return 0 };
     let eng = match guard.as_mut() { Some(e) => e, None => return 0 };
     eng.pending_action = 0;
@@ -708,13 +709,45 @@ pub extern "system" fn Java_com_e3chant1x_madnessui_MadnessNative_renderFrame(_e
                     ui.vertical(|ui| {
                         ui.set_width(cw);
                 ui.vertical(|ui| {
-                    if screen_mode == 3 || screen_mode == 4 {
-                        let load_r = ui.allocate_exact_size(egui::vec2(cw, 130.0), egui::Sense::hover()).0;
+                    if screen_mode == 6 {
+                        let warn_r = ui.allocate_exact_size(egui::vec2(cw, 165.0), egui::Sense::hover()).0;
+                        glass_card(ui.painter(), warn_r, 12.0, false, true, egui::Color32::from_rgb(245, 158, 11));
+                        ui.painter().text(egui::pos2(warn_r.left() + 24.0, warn_r.top() + 34.0), egui::Align2::LEFT_CENTER, "⚠  ПОДТВЕРЖДЕНИЕ ЗАГРУЗКИ МИРА", egui::FontId::proportional(19.0), egui::Color32::from_rgb(245, 158, 11));
+                        ui.painter().text(egui::pos2(warn_r.left() + 24.0, warn_r.top() + 68.0), egui::Align2::LEFT_CENTER, "Мир использует экспериментальные функции или контент-моды сборки.", egui::FontId::proportional(13.0), egui::Color32::from_rgb(200, 212, 230));
+                        ui.add_space(14.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 12.0;
+                            if mc_btn(ui, egui::vec2(230.0, 38.0), "✔  Я знаю, что делаю (Войти)", neon, true) {
+                                eng.pending_action = 7;
+                            }
+                            if mc_btn(ui, egui::vec2(170.0, 38.0), "✖  Отмена", egui::Color32::from_rgb(240, 85, 85), false) {
+                                eng.pending_action = 6;
+                            }
+                        });
+                    } else if screen_mode == 3 || screen_mode >= 400 {
+                        let is_world = screen_mode >= 400;
+                        let pct = if is_world { (screen_mode - 400).clamp(0, 100) } else { 0 };
+                        let load_r = ui.allocate_exact_size(egui::vec2(cw, 150.0), egui::Sense::hover()).0;
                         glass_card(ui.painter(), load_r, 12.0, false, true, neon);
-                        ui.painter().text(egui::pos2(load_r.left() + 24.0, load_r.top() + 36.0), egui::Align2::LEFT_CENTER, if screen_mode == 4 { "ЗАГРУЗКА МИРА..." } else { "ЗАГРУЗКА СБОРКИ MINECRAFT..." }, egui::FontId::proportional(20.0), egui::Color32::WHITE);
-                        ui.painter().text(egui::pos2(load_r.left() + 24.0, load_r.top() + 68.0), egui::Align2::LEFT_CENTER, "Инициализация чанков, датапаков и модов Fabric 1.21.1", egui::FontId::proportional(13.0), egui::Color32::from_rgb(175, 190, 210));
+                        let title = if is_world {
+                            if pct > 0 { format!("ГЕНЕРАЦИЯ МИРА... {}%", pct) } else { "ПОДГОТОВКА СЕРВЕРА И ДАТАПАКОВ...".to_owned() }
+                        } else {
+                            "ЗАГРУЗКА СБОРКИ MINECRAFT...".to_owned()
+                        };
+                        ui.painter().text(egui::pos2(load_r.left() + 24.0, load_r.top() + 34.0), egui::Align2::LEFT_CENTER, title, egui::FontId::proportional(20.0), egui::Color32::WHITE);
+                        ui.painter().text(egui::pos2(load_r.left() + 24.0, load_r.top() + 64.0), egui::Align2::LEFT_CENTER, "Инициализация чанков, датапаков и модов Fabric 1.21.1", egui::FontId::proportional(13.0), egui::Color32::from_rgb(175, 190, 210));
+                        let bar_bg = egui::Rect::from_min_size(egui::pos2(load_r.left() + 24.0, load_r.top() + 92.0), egui::vec2((cw - 48.0).max(120.0), 12.0));
+                        ui.painter().rect_filled(bar_bg, 6.0, egui::Color32::from_rgb(20, 26, 38));
+                        let fill_frac = if pct > 0 { pct as f32 / 100.0 } else { ((t * 0.7).sin() * 0.5 + 0.5) * 0.35 + 0.1 };
+                        ui.painter().rect_filled(egui::Rect::from_min_size(bar_bg.min, egui::vec2(bar_bg.width() * fill_frac, 12.0)), 6.0, neon);
                         ui.add_space(12.0);
-                        ui.spinner();
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.add_space(16.0);
+                            if mc_btn(ui, egui::vec2(190.0, 34.0), "✖  Отмена / В меню", egui::Color32::from_rgb(240, 85, 85), false) {
+                                eng.pending_action = 6;
+                            }
+                        });
                     } else if screen_mode == 2 && eng.sub_page == 0 {
                         ui.label(egui::RichText::new("ИГРА НА ПАУЗЕ").size(22.0).strong().color(egui::Color32::WHITE));
                         ui.add_space(12.0);
@@ -811,7 +844,7 @@ pub extern "system" fn Java_com_e3chant1x_madnessui_MadnessNative_renderFrame(_e
                                 if mc_btn(ui, egui::vec2(120.0, 30.0), "+ Добавить", neon, true) && !eng.ip_input.trim().is_empty() {
                                     let ip = eng.ip_input.trim().to_owned();
                                     let nm = if eng.srv_name_input.trim().is_empty() { "Сервер".to_owned() } else { eng.srv_name_input.trim().to_owned() };
-                                    eng.my_servers.push(ServerEntry { name: nm, ip: ip.clone(), ping_ms: ping_server_tcp(&ip) });
+                                    eng.my_servers.push(ServerEntry { name: nm, ip: ip.clone(), ping_ms: None });
                                     save_my_servers(&eng.game_dir, &eng.my_servers);
                                     eng.ip_input.clear();
                                 }
@@ -884,6 +917,20 @@ pub extern "system" fn Java_com_e3chant1x_madnessui_MadnessNative_renderFrame(_e
                                 ui.add(egui::Slider::new(&mut eng.opt_sens, 0.0..=1.0).text("Чувствительность мыши"));
                                 ui.add_space(8.0);
                                 if mc_btn(ui, egui::vec2(340.0, 34.0), &format!("Автопрыжок: {}", if eng.opt_autojump { "ВКЛ" } else { "ВЫКЛ" }), neon, eng.opt_autojump) { eng.opt_autojump = !eng.opt_autojump; }
+                                ui.add_space(10.0);
+                                ui.label(egui::RichText::new("Горячие клавиши клиента:").size(13.0).color(neon));
+                                ui.label(egui::RichText::new("  WASD — Движение  |  E — Инвентарь  |  ESC — Пауза  |  T — Чат").size(12.0).color(egui::Color32::from_rgb(185, 200, 220)));
+                                ui.add_space(6.0);
+                                if mc_btn(ui, egui::vec2(340.0, 34.0), "⌨  Сбросить клавиши на стандарт (WASD)", neon, false) {
+                                    let opt_p = eng.game_dir.join("options.txt");
+                                    if let Ok(raw) = std::fs::read_to_string(&opt_p) {
+                                        let filtered: Vec<&str> = raw.lines().filter(|l| !l.starts_with("key_key.")).collect();
+                                        let _ = std::fs::write(&opt_p, filtered.join("
+") + "
+");
+                                    }
+                                    eng.pending_cmd = "RELOAD_OPTS".to_owned();
+                                }
                             } else {
                                 if mc_btn(ui, egui::vec2(340.0, 34.0), &format!("Покачивание камеры: {}", if eng.opt_bobbing { "ВКЛ" } else { "ВЫКЛ" }), neon, eng.opt_bobbing) { eng.opt_bobbing = !eng.opt_bobbing; }
                                 ui.add_space(6.0);

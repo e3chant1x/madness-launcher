@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "id": "madness-ui-bridge",
+  "version": "2.0.0",
+  "name": "Madness Native Rust UI Bridge",
+  "environment": "client",
+  "mixins": ["madness-ui-bridge.mixins.json"],
+  "depends": { "fabricloader": ">=0.15.0" }
+}

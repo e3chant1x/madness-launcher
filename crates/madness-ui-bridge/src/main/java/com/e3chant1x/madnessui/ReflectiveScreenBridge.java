@@ -10,7 +10,7 @@ public final class ReflectiveScreenBridge {
     private static Method setScreenMethod, executeMethod, stopMethod;
     public static volatile boolean gameEverLoaded = false;
     private static volatile long lastCmdMs = 0L;
-    private static volatile boolean worldLoadingInProgress = false;
+    private static volatile long worldLoadingStartMs = 0L;
     private static volatile String lastLoggedScreen = "";
 
     private static Class<?> findFirstClass(String[] c) {
@@ -128,8 +128,9 @@ public final class ReflectiveScreenBridge {
                     if (setScreenMethod != null) {
                         try { setScreenMethod.invoke(mcInstance, new Object[]{null}); } catch (Throwable ignored) {}
                     }
+                    return 0;
                 }
-                return 0;
+                return 5;
             }
             if (scr == null) return gameEverLoaded ? 0 : 3;
             String n = scr.getClass().getName();
@@ -137,16 +138,67 @@ public final class ReflectiveScreenBridge {
                 gameEverLoaded = true;
                 return 1;
             }
-            if (n.endsWith("LevelLoadingScreen") || n.endsWith("class_3928") || n.endsWith("ProgressScreen") || n.endsWith("class_435") || n.endsWith("ReceivingLevelScreen") || n.endsWith("class_434")) {
+            if (n.endsWith("ConfirmScreen") || n.endsWith("class_410") || n.endsWith("BackupConfirmScreen") || n.endsWith("class_405")) {
+                try {
+                    for (Class<?> c = scr.getClass(); c != null; c = c.getSuperclass()) {
+                        for (Field f : c.getDeclaredFields()) {
+                            f.setAccessible(true);
+                            Object val = f.get(scr);
+                            if (val instanceof java.util.List) {
+                                for (Object item : (java.util.List<?>) val) {
+                                    if (item != null && item.getClass().getName().contains("class_4185")) {
+                                        Method press = item.getClass().getMethod("method_25306");
+                                        press.setAccessible(true);
+                                        logS1("[Java] Auto-confirming world warning screen: " + n);
+                                        press.invoke(item);
+                                        return 4;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } catch (Throwable ignored) {}
                 return 4;
             }
-            if (!gameEverLoaded) return 3;
             if (!n.equals(lastLoggedScreen)) {
                 lastLoggedScreen = n;
-                logS1("[Java] Active vanilla screen (lvl==null): " + n);
+                logS1("[Java] Screen while lvl==null: " + n);
             }
+            if (n.endsWith("LevelLoadingScreen") || n.endsWith("class_3928")) {
+                int pct = 0;
+                try {
+                    for (Field f : scr.getClass().getDeclaredFields()) {
+                        if (f.getType().getName().endsWith("class_3953") || f.getType().getName().contains("ProgressTracker")) {
+                            f.setAccessible(true);
+                            Object tracker = f.get(scr);
+                            if (tracker != null) {
+                                Method mp = tracker.getClass().getMethod("method_17739");
+                                mp.setAccessible(true);
+                                pct = ((Number) mp.invoke(tracker)).intValue();
+                            }
+                            break;
+                        }
+                    }
+                } catch (Throwable ignored) {}
+                return 400 + Math.max(0, Math.min(100, pct));
+            }
+            if (n.endsWith("ProgressScreen") || n.endsWith("class_435") || n.endsWith("ReceivingLevelScreen") || n.endsWith("class_434") || n.endsWith("ConnectScreen") || n.endsWith("class_412")) {
+                return 400;
+            }
+            if (!gameEverLoaded) return 3;
+            if (n.endsWith("DisconnectedScreen") || n.endsWith("class_419") || n.endsWith("MultiplayerScreen") || n.endsWith("class_500")) {
+                Class<?> ts = findFirstClass(new String[]{"net.minecraft.client.gui.screens.TitleScreen", "net.minecraft.class_442"});
+                if (ts != null && setScreenMethod != null) {
+                    setScreenMethod.invoke(mcInstance, ts.getConstructor().newInstance());
+                }
+            }
+            if (!n.equals(lastLoggedScreen)) {
+                lastLoggedScreen = n;
+                logS1("[Java] Vanilla screen outside world (lvl==null) -> returning mode 1: " + n);
+            }
+            return 1;
         } catch (Throwable ignored) { if (!gameEverLoaded) return 3; }
-        return 0;
+        return 1;
     }
 
     private static void logS1(String msg) {
@@ -164,45 +216,84 @@ public final class ReflectiveScreenBridge {
     }
 
     private static void doJoinWorld(String folder) throws Throwable {
-        if (worldLoadingInProgress) return;
-        worldLoadingInProgress = true;
+        if (System.currentTimeMillis() - worldLoadingStartMs < 1000L) return;
+        worldLoadingStartMs = System.currentTimeMillis();
         logS1("[Java] joinWorld called for: " + folder);
         Class<?> mcCls = mcInstance.getClass();
-        Runnable noop = new Runnable() { public void run() { worldLoadingInProgress = false; } };
+        Runnable onCancel = new Runnable() {
+            public void run() {
+                worldLoadingStartMs = 0L;
+                logS1("[Java] World load cancelled/returned by Minecraft");
+                try {
+                    Class<?> ts = findFirstClass(new String[]{"net.minecraft.client.gui.screens.TitleScreen", "net.minecraft.class_442"});
+                    if (ts != null && setScreenMethod != null) setScreenMethod.invoke(mcInstance, ts.getConstructor().newInstance());
+                } catch (Throwable ignored) {}
+            }
+        };
 
         Object flows = null;
         for (Method gm : mcCls.getDeclaredMethods()) {
-            if (gm.getParameterCount() == 0) {
-                String rt = gm.getReturnType().getName();
-                if (rt.endsWith("WorldOpenFlows") || rt.endsWith("class_7196")) {
+            if (gm.getParameterCount() == 0 && gm.getReturnType().getName().endsWith("class_7196")) {
+                gm.setAccessible(true);
+                flows = gm.invoke(mcInstance);
+                break;
+            }
+        }
+        if (flows == null) {
+            worldLoadingStartMs = 0L;
+            throw new IllegalStateException("WorldOpenFlows not found");
+        }
+
+        // Способ 1 (1.21.1): открываем LevelStorage.Session (class_32 -> class_5143) и вызываем method_57782(Session, Runnable)
+        try {
+            Object levelStorage = null;
+            for (Method gm : mcCls.getDeclaredMethods()) {
+                if (gm.getParameterCount() == 0 && gm.getReturnType().getName().endsWith("class_32")) {
                     gm.setAccessible(true);
-                    flows = gm.invoke(mcInstance);
-                    logS1("[Java] Obtained WorldOpenFlows via " + gm.getName());
+                    levelStorage = gm.invoke(mcInstance);
                     break;
                 }
             }
-        }
-        if (flows != null) {
-            try {
-                Method fm1 = flows.getClass().getDeclaredMethod("method_41901", String.class);
-                fm1.setAccessible(true);
-                logS1("[Java] Invoking WorldOpenFlows.method_41901(" + folder + ")");
-                fm1.invoke(flows, folder);
+            if (levelStorage != null) {
+                Method createSession = null;
+                for (Method sm : levelStorage.getClass().getDeclaredMethods()) {
+                    if (sm.getParameterCount() == 1 && sm.getParameterTypes()[0] == String.class && sm.getReturnType().getName().endsWith("class_5143")) {
+                        createSession = sm;
+                        break;
+                    }
+                }
+                if (createSession != null) {
+                    createSession.setAccessible(true);
+                    Object session = createSession.invoke(levelStorage, folder);
+                    for (Method wm : flows.getClass().getDeclaredMethods()) {
+                        Class<?>[] pts = wm.getParameterTypes();
+                        if (!Modifier.isStatic(wm.getModifiers()) && pts.length == 2 && pts[0].isInstance(session) && pts[1] == Runnable.class && wm.getName().equals("method_57782")) {
+                            wm.setAccessible(true);
+                            logS1("[Java] Invoking WorldOpenFlows.method_57782(Session, onCancel) for " + folder);
+                            wm.invoke(flows, session, onCancel);
+                            return;
+                        }
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            logS1("[Java] Session open attempt note: " + t + " | cause=" + t.getCause());
+            if (String.valueOf(t.getCause()).contains("OverlappingFileLockException")) {
+                worldLoadingStartMs = 0L;
                 return;
-            } catch (NoSuchMethodException ignored) {}
-            Method fm4 = flows.getClass().getDeclaredMethod("method_41896", String.class, Runnable.class, boolean.class, boolean.class);
-            fm4.setAccessible(true);
-            logS1("[Java] Invoking WorldOpenFlows.method_41896(" + folder + ", noop, false, false)");
-            fm4.invoke(flows, folder, noop, false, false);
-            return;
+            }
         }
-        worldLoadingInProgress = false;
-        throw new IllegalStateException("WorldOpenFlows not found");
+
+        // Способ 2: method_57784(String, Runnable)
+        Method fm = flows.getClass().getDeclaredMethod("method_57784", String.class, Runnable.class);
+        fm.setAccessible(true);
+        logS1("[Java] Invoking WorldOpenFlows.method_57784(" + folder + ", onCancel)");
+        fm.invoke(flows, folder, onCancel);
     }
 
     private static void doCreateNewWorld(String payload, Object curScreen) throws Throwable {
-        if (worldLoadingInProgress) return;
-        worldLoadingInProgress = true;
+        if (System.currentTimeMillis() - worldLoadingStartMs < 1000L) return;
+        worldLoadingStartMs = System.currentTimeMillis();
         // payload = name|modeIdx(0=Surv,1=Creat,2=Hardcore)|diffIdx(0..3)|cheats(0/1)
         String[] parts = payload.split("\\|", -1);
         String worldName = parts.length > 0 && !parts[0].trim().isEmpty() ? parts[0].trim() : "New World";
@@ -275,21 +366,30 @@ public final class ReflectiveScreenBridge {
             folderName = folderName + "_" + (System.currentTimeMillis() % 10000);
         }
 
+        if (curScreen == null || curScreen.getClass().getName().endsWith("class_424")) {
+            Class<?> tsCls = findFirstClass(new String[]{"net.minecraft.client.gui.screens.TitleScreen", "net.minecraft.class_442"});
+            if (tsCls != null) { try { curScreen = tsCls.getConstructor().newInstance(); } catch (Throwable ignored) {} }
+        }
         Method target = null;
         for (Method m : flows.getClass().getDeclaredMethods()) {
             Class<?>[] pts = m.getParameterTypes();
-            if (!Modifier.isStatic(m.getModifiers()) && pts.length == 4 && pts[0] == String.class && pts[1] == levelSettingsCls && pts[2] == worldOptsCls) {
+            if (!Modifier.isStatic(m.getModifiers()) && (pts.length == 4 || pts.length == 5) && pts[0] == String.class && pts[1] == levelSettingsCls && pts[2] == worldOptsCls) {
                 target = m;
                 break;
             }
         }
         if (target == null) {
             dumpMethods("WorldOpenFlows", flows.getClass());
-            throw new NoSuchMethodException("4-arg createFreshLevel not found on class_7196");
+            throw new NoSuchMethodException("createFreshLevel not found on class_7196");
         }
         target.setAccessible(true);
-        logS1("[Java] Invoking WorldOpenFlows." + target.getName() + " (4 args) for folder=" + folderName);
-        target.invoke(flows, folderName, levelSettings, worldOpts, dimsFn);
+        if (target.getParameterCount() == 5) {
+            logS1("[Java] Invoking WorldOpenFlows." + target.getName() + " (5 args) for folder=" + folderName);
+            target.invoke(flows, folderName, levelSettings, worldOpts, dimsFn, curScreen);
+        } else {
+            logS1("[Java] Invoking WorldOpenFlows." + target.getName() + " (4 args) for folder=" + folderName);
+            target.invoke(flows, folderName, levelSettings, worldOpts, dimsFn);
+        }
     }
 
     private static void doCreateWorld(Object curScreen) throws Throwable {
@@ -324,6 +424,18 @@ public final class ReflectiveScreenBridge {
         throw new NoSuchMethodException("No CreateWorldScreen.openFresh matched");
     }
 
+    private static Object defaultPrimitive(Class<?> t) {
+        if (t == boolean.class) return Boolean.FALSE;
+        if (t == int.class) return Integer.valueOf(0);
+        if (t == long.class) return Long.valueOf(0L);
+        if (t == float.class) return Float.valueOf(0.0f);
+        if (t == double.class) return Double.valueOf(0.0d);
+        if (t == short.class) return Short.valueOf((short) 0);
+        if (t == byte.class) return Byte.valueOf((byte) 0);
+        if (t == char.class) return Character.valueOf('\0');
+        return null;
+    }
+
     private static void doJoinServer(String addr, Object curScreen) throws Throwable {
         logS1("[Java] joinServer called for: " + addr);
         Class<?> connectCls = findFirstClass(new String[]{"net.minecraft.client.gui.screens.ConnectScreen", "net.minecraft.class_412"});
@@ -333,53 +445,84 @@ public final class ReflectiveScreenBridge {
             throw new ClassNotFoundException("ConnectScreen/ServerAddress/ServerData missing");
         }
 
+        if (curScreen == null || curScreen.getClass().getName().endsWith("class_424")) {
+            Class<?> tsCls = findFirstClass(new String[]{"net.minecraft.client.gui.screens.TitleScreen", "net.minecraft.class_442"});
+            if (tsCls != null) {
+                try { curScreen = tsCls.getConstructor().newInstance(); } catch (Throwable ignored) {}
+            }
+        }
+
         Object parsedAddr = null;
         for (String pm : new String[]{"parseString", "method_2950"}) {
             try {
                 Method m = serverAddrCls.getDeclaredMethod(pm, String.class);
                 m.setAccessible(true);
                 parsedAddr = m.invoke(null, addr);
-                break;
-            } catch (NoSuchMethodException ignored) {}
+                if (parsedAddr != null) break;
+            } catch (Throwable ignored) {}
         }
         if (parsedAddr == null) {
             for (Method m : serverAddrCls.getDeclaredMethods()) {
-                if (Modifier.isStatic(m.getModifiers()) && m.getParameterCount() == 1 && m.getParameterTypes()[0] == String.class) {
+                if (Modifier.isStatic(m.getModifiers()) && m.getParameterCount() == 1 && m.getParameterTypes()[0] == String.class && m.getReturnType() == serverAddrCls) {
                     m.setAccessible(true);
                     parsedAddr = m.invoke(null, addr);
-                    break;
+                    if (parsedAddr != null) break;
                 }
             }
+        }
+        if (parsedAddr == null) {
+            String host = addr;
+            int port = 25565;
+            int colon = addr.lastIndexOf(':');
+            if (colon > 0 && colon < addr.length() - 1) {
+                host = addr.substring(0, colon);
+                try { port = Integer.parseInt(addr.substring(colon + 1)); } catch (Throwable ignored) {}
+            }
+            Constructor<?> c = serverAddrCls.getConstructor(String.class, int.class);
+            c.setAccessible(true);
+            parsedAddr = c.newInstance(host, port);
         }
 
         Object srvData = null;
         for (Constructor<?> c : serverDataCls.getConstructors()) {
             Class<?>[] pts = c.getParameterTypes();
             if (pts.length == 3 && pts[0] == String.class && pts[1] == String.class) {
-                Object[] ec = pts[2].getEnumConstants();
-                srvData = c.newInstance("Minecraft Server", addr, ec != null && ec.length > 0 ? ec[0] : null);
-                break;
-            } else if (pts.length == 3 && pts[0] == String.class && pts[1] == String.class && pts[2] == boolean.class) {
-                srvData = c.newInstance("Minecraft Server", addr, Boolean.FALSE);
-                break;
+                if (pts[2].isEnum()) {
+                    Object[] ec = pts[2].getEnumConstants();
+                    srvData = c.newInstance("Minecraft Server", addr, ec != null && ec.length > 0 ? ec[0] : null);
+                    break;
+                } else if (pts[2] == boolean.class) {
+                    srvData = c.newInstance("Minecraft Server", addr, Boolean.FALSE);
+                    break;
+                }
             }
         }
 
+        // Выбираем метод startConnecting с наименьшим числом аргументов (избегаем перегрузок с лишними int/Cookie)
+        Method bestMethod = null;
         for (Method m : connectCls.getDeclaredMethods()) {
             Class<?>[] pts = m.getParameterTypes();
-            if (Modifier.isStatic(m.getModifiers()) && pts.length >= 4 && pts[0] == screenCls && pts[1].isInstance(mcInstance)) {
-                m.setAccessible(true);
-                Object[] args = new Object[pts.length];
-                args[0] = curScreen;
-                args[1] = mcInstance;
-                args[2] = parsedAddr;
-                args[3] = srvData;
-                if (pts.length >= 5 && pts[4] == boolean.class) args[4] = Boolean.FALSE;
-                if (pts.length >= 6) args[5] = null;
-                logS1("[Java] Trying to invoke: ConnectScreen." + m.getName() + " with args: " + Arrays.toString(args));
-                m.invoke(null, args);
-                return;
+            if (Modifier.isStatic(m.getModifiers()) && pts.length >= 4 && pts[0] == screenCls && pts[1].isInstance(mcInstance) && pts[2] == serverAddrCls && pts[3] == serverDataCls) {
+                if (bestMethod == null || pts.length < bestMethod.getParameterCount()) {
+                    bestMethod = m;
+                }
             }
+        }
+
+        if (bestMethod != null) {
+            bestMethod.setAccessible(true);
+            Class<?>[] pts = bestMethod.getParameterTypes();
+            Object[] args = new Object[pts.length];
+            args[0] = curScreen;
+            args[1] = mcInstance;
+            args[2] = parsedAddr;
+            args[3] = srvData;
+            for (int i = 4; i < pts.length; i++) {
+                if (pts[i].isPrimitive()) args[i] = defaultPrimitive(pts[i]);
+            }
+            logS1("[Java] Invoking ConnectScreen." + bestMethod.getName() + " (" + pts.length + " args): " + Arrays.toString(args));
+            bestMethod.invoke(null, args);
+            return;
         }
         dumpMethods("ConnectScreen", connectCls);
         throw new NoSuchMethodException("No ConnectScreen.startConnecting matched");
@@ -409,7 +552,7 @@ public final class ReflectiveScreenBridge {
                         }
                     }
                 } catch (Throwable t) {
-                    worldLoadingInProgress = false;
+                    worldLoadingStartMs = 0L;
                     logS1("[Java] Command error (" + cmd + "): " + t + " | cause=" + t.getCause());
                     t.printStackTrace();
                 }
@@ -428,7 +571,43 @@ public final class ReflectiveScreenBridge {
                     switch (action) {
                         case 4: if (stopMethod != null) stopMethod.invoke(mcInstance); break;
                         case 5: setScreenMethod.invoke(mcInstance, new Object[]{null}); break;
-                        case 6: { worldLoadingInProgress = false; Class<?> c = findFirstClass(new String[]{"net.minecraft.client.gui.screens.TitleScreen", "net.minecraft.class_442"}); if (c != null) setScreenMethod.invoke(mcInstance, c.getConstructor().newInstance()); break; }
+                        case 6: {
+                            worldLoadingStartMs = 0L;
+                            if (levelField != null && levelField.get(mcInstance) != null) {
+                                for (String dm : new String[]{"disconnect", "method_18099", "method_18096"}) {
+                                    try {
+                                        Method m = mcInstance.getClass().getMethod(dm);
+                                        m.setAccessible(true);
+                                        m.invoke(mcInstance);
+                                        break;
+                                    } catch (Throwable ignored) {}
+                                }
+                            }
+                            Class<?> c = findFirstClass(new String[]{"net.minecraft.client.gui.screens.TitleScreen", "net.minecraft.class_442"});
+                            if (c != null) setScreenMethod.invoke(mcInstance, c.getConstructor().newInstance());
+                            break;
+                        }
+                        case 7: {
+                            Object cur = currentScreenField != null ? currentScreenField.get(mcInstance) : null;
+                            if (cur != null) {
+                                // Ищем BooleanConsumer (callback.accept(true)) в полях ConfirmScreen
+                                for (Class<?> c = cur.getClass(); c != null; c = c.getSuperclass()) {
+                                    for (Field f : c.getDeclaredFields()) {
+                                        if (it.unimi.dsi.fastutil.booleans.BooleanConsumer.class.isAssignableFrom(f.getType())) {
+                                            f.setAccessible(true);
+                                            Object cb = f.get(cur);
+                                            if (cb != null) {
+                                                Method acc = cb.getClass().getMethod("accept", boolean.class);
+                                                acc.setAccessible(true);
+                                                acc.invoke(cb, true);
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            break;
+                        }
                         default: break;
                     }
                 } catch (Throwable t) { logS1("[MadnessUI] Dispatch error: " + t); }

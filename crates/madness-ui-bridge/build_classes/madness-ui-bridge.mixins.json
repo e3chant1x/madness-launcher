@@ -1,0 +1,7 @@
+{
+  "required": true,
+  "package": "com.e3chant1x.madnessui.mixin",
+  "compatibilityLevel": "JAVA_8",
+  "client": ["GameRenderHookMixin", "VanillaRenderSuppressorMixin"],
+  "injectors": { "defaultRequire": 0 }
+}

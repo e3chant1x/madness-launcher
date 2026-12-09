@@ -75,7 +75,7 @@ public abstract class GameRenderHookMixin {
         int mode = ReflectiveScreenBridge.detectScreenMode();
         if (mode == 0 && madness$lastMode != 0) {
             madness$lastMode = 0;
-            madness$syncBlaze3dFbo();
+            // FBO managed cleanly by Rust GlStateGuard
         } else {
             madness$lastMode = mode;
         }
@@ -91,7 +91,7 @@ public abstract class GameRenderHookMixin {
         if (!madness$charHooked) {
             madness$charHooked = true;
             madness$prevCharCb = GLFW.glfwSetCharCallback(window, (win, codepoint) -> {
-                if (ReflectiveScreenBridge.detectScreenMode() != 0) {
+                if ((ReflectiveScreenBridge.detectScreenMode() != 0 && ReflectiveScreenBridge.detectScreenMode() != 5)) {
                     MadnessNative.onCharInput(codepoint);
                 } else if (madness$prevCharCb != null) {
                     madness$prevCharCb.invoke(win, codepoint);

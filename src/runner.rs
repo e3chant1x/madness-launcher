@@ -574,8 +574,19 @@ fn run_pipeline(
         }
         let mods_dst = game_dir.join("mods");
         let _ = fs::create_dir_all(&mods_dst);
+        let shared_dir = crate::api::base_dir().join("shared");
+        let _ = fs::create_dir_all(&shared_dir);
+        let master_jar = shared_dir.join("madness-ui-bridge.jar");
         let bridge_bytes: &[u8] = include_bytes!("../assets/madness-ui-bridge.jar");
-        let _ = fs::write(mods_dst.join("madness-ui-bridge.jar"), bridge_bytes);
+        let need_write = fs::metadata(&master_jar).map(|m| m.len() != bridge_bytes.len() as u64).unwrap_or(true);
+        if need_write {
+            let _ = fs::write(&master_jar, bridge_bytes);
+        }
+        let target_jar = mods_dst.join("madness-ui-bridge.jar");
+        let _ = fs::remove_file(&target_jar);
+        if fs::hard_link(&master_jar, &target_jar).is_err() {
+            let _ = fs::copy(&master_jar, &target_jar);
+        }
     }
 
     let use_nv = crate::config::LauncherConfig::load().nvidia_offload;
