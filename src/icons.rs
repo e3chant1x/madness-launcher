@@ -143,6 +143,111 @@ impl IconCache {
         None
     }
 
+    /// Возвращает чёткую 64x64 голову скина (Nearest-Neighbor без мыла + 2-й слой шлема)
+    pub fn get_or_fetch_crisp_head(
+        &self,
+        ctx: &egui::Context,
+        username: &str,
+        skin_url: Option<&str>,
+        proxy_url: &str,
+    ) -> Option<egui::ImageSource<'static>> {
+        let key = format!("head_crisp://{}|{}", username, skin_url.unwrap_or("offline"));
+        if let Some((bytes, _)) = self.loaded.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+            let uri = format!("bytes://{}", Self::hash_name(&key));
+            return Some(egui::ImageSource::Bytes { uri: uri.into(), bytes: bytes.into() });
+        }
+        let mut pend = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if pend.contains(&key) { return None; }
+        pend.insert(key.clone());
+        drop(pend);
+
+        let skin_owned = skin_url.map(|s| s.to_owned());
+        let user_owned = username.to_owned();
+        let proxy_owned = proxy_url.to_owned();
+        let loaded_ref = Arc::clone(&self.loaded);
+        let pending_ref = Arc::clone(&self.pending);
+        let ctx_clone = ctx.clone();
+
+        thread::spawn(move || {
+            let fetch_url = skin_owned.unwrap_or_else(|| format!("https://minotar.net{}", user_owned));
+            let raw_skin = client(&proxy_owned)
+                .ok()
+                .and_then(|c| c.get(&fetch_url).send().ok())
+                .and_then(|r| r.bytes().ok())
+                .map(|b| b.to_vec());
+
+            let png_bytes = raw_skin.and_then(|b| {
+                let img = image::load_from_memory(&b).ok()?.to_rgba8();
+                if img.width() < 64 || img.height() < 32 { return None; }
+                let mut out = image::RgbaImage::new(64, 64);
+                for y in 0..8u32 {
+                    for x in 0..8u32 {
+                        let mut px = *img.get_pixel(8 + x, 8 + y);
+                        // Накладываем второй слой (шлем/волосы) с координат (40+x, 8+y)
+                        let hat = *img.get_pixel(40 + x, 8 + y);
+                        if hat.0[3] > 20 {
+                            let a = hat.0[3] as f32 / 255.0;
+                            for c in 0..3 {
+                                px.0[c] = (px.0[c] as f32 * (1.0 - a) + hat.0[c] as f32 * a).round() as u8;
+                            }
+                            px.0[3] = 255;
+                        }
+                        for dy in 0..8u32 {
+                            for dx in 0..8u32 {
+                                out.put_pixel(x * 8 + dx, y * 8 + dy, px);
+                            }
+                        }
+                    }
+                }
+                let mut buf = std::io::Cursor::new(Vec::new());
+                image::DynamicImage::ImageRgba8(out).write_to(&mut buf, image::ImageFormat::Png).ok()?;
+                Some(buf.into_inner())
+            });
+
+            if let Some(bytes) = png_bytes {
+                loaded_ref.lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone(), Arc::from(bytes), None, &ctx_clone);
+                ctx_clone.request_repaint();
+            }
+            pending_ref.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+        });
+        None
+    }
+
+    pub fn compute_server_accent_color(rgba: &[u8], fallback: egui::Color32) -> egui::Color32 {
+        let (mut sr, mut sg, mut sb, mut total_w) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+        for px in rgba.chunks_exact(4) {
+            let a = px[3] as f64 / 255.0;
+            if a < 0.4 { continue; }
+            let (r, g, b) = (px[0] as f64 / 255.0, px[1] as f64 / 255.0, px[2] as f64 / 255.0);
+            let max_c = r.max(g).max(b);
+            let min_c = r.min(g).min(b);
+            let delta = max_c - min_c;
+            if max_c < 0.14 || (max_c > 0.94 && delta < 0.08) { continue; }
+            let sat = if max_c > 0.0 { delta / max_c } else { 0.0 };
+            let w = a * (0.15 + sat.powi(2) * 4.5) * (0.4 + 0.6 * max_c);
+            sr += px[0] as f64 * w; sg += px[1] as f64 * w; sb += px[2] as f64 * w;
+            total_w += w;
+        }
+        if total_w <= 0.001 { return fallback; }
+        let (mut r, mut g, mut b) = ((sr / total_w) as u8, (sg / total_w) as u8, (sb / total_w) as u8);
+        let lum = 0.2126 * (r as f32) + 0.7152 * (g as f32) + 0.0722 * (b as f32);
+        if lum < 75.0 && lum > 1.0 {
+            let boost = (75.0 / lum).min(2.2);
+            r = ((r as f32) * boost).min(255.0) as u8;
+            g = ((g as f32) * boost).min(255.0) as u8;
+            b = ((b as f32) * boost).min(255.0) as u8;
+        }
+        egui::Color32::from_rgb(r, g, b)
+    }
+
+    pub fn paint_server_card_bg(p: &egui::Painter, rect: egui::Rect, server_accent: egui::Color32, hovered: bool, selected: bool) {
+        let fill_alpha = if selected { 36 } else if hovered { 24 } else { 14 };
+        let stroke_alpha = if selected { 235 } else if hovered { 175 } else { 95 };
+        p.rect_filled(rect, 10.0, egui::Color32::from_rgb(17, 22, 32));
+        p.rect_filled(rect, 10.0, egui::Color32::from_rgba_unmultiplied(server_accent.r(), server_accent.g(), server_accent.b(), fill_alpha));
+        p.rect_stroke(rect, 10.0, egui::Stroke::new(if selected { 1.6 } else { 1.1 }, egui::Color32::from_rgba_unmultiplied(server_accent.r(), server_accent.g(), server_accent.b(), stroke_alpha)), egui::StrokeKind::Inside);
+    }
+
     fn load_or_compute_color(bytes: &[u8], color_path: &std::path::Path) -> Option<egui::Color32> {
         if let Ok(raw) = fs::read_to_string(color_path) {
             if let Ok([r, g, b]) = serde_json::from_str::<[u8; 3]>(&raw) {

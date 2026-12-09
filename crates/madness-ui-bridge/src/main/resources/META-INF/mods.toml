@@ -1,0 +1,8 @@
+modLoader="javafml"
+loaderVersion="[36,)"
+license="MIT"
+[[mods]]
+modId="madness_ui_bridge"
+version="2.0.0"
+displayName="Madness Native Rust UI Bridge"
+description="Universal Rust + OpenGL Native UI Engine"

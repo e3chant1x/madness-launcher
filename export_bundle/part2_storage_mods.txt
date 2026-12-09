@@ -1,0 +1,1897 @@
+=== FILE: cas.rs ===
+use crate::api::{base_dir, client};
+use sha1::{Digest, Sha1};
+use sha2::Sha512;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+pub fn cas_root() -> PathBuf {
+    base_dir().join("cache").join("mods")
+}
+
+fn objects_dir() -> PathBuf {
+    cas_root().join("objects")
+}
+
+fn by_name_dir() -> PathBuf {
+    cas_root().join("by-name")
+}
+
+fn blob_path_for_sha512(sha512_hex: &str) -> PathBuf {
+    let clean = sha512_hex.trim().to_ascii_lowercase();
+    let shard = if clean.len() >= 2 { &clean[..2] } else { "00" };
+    objects_dir().join(shard).join(format!("{}.jar", clean))
+}
+
+fn compute_sha512(bytes: &[u8]) -> String {
+    let mut h = Sha512::new();
+    h.update(bytes);
+    h.finalize().iter().map(|b| format!("{:02x}", b)).collect()
+}
+
+fn compute_sha1(bytes: &[u8]) -> String {
+    let mut h = Sha1::new();
+    h.update(bytes);
+    h.finalize().iter().map(|b| format!("{:02x}", b)).collect()
+}
+
+fn verify_blob_file(path: &Path, expected_sha512: &str) -> bool {
+    let Ok(bytes) = fs::read(path) else { return false; };
+    compute_sha512(&bytes).eq_ignore_ascii_case(expected_sha512)
+}
+
+pub fn link_or_copy_from_cache(blob_path: &Path, target_path: &Path) -> Result<bool, String> {
+    if let Some(parent) = target_path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+    }
+
+    #[cfg(unix)]
+    if let (Ok(m_src), Ok(m_dst)) = (fs::metadata(blob_path), fs::metadata(target_path)) {
+        use std::os::unix::fs::MetadataExt;
+        if m_src.dev() == m_dst.dev() && m_src.ino() == m_dst.ino() {
+            return Ok(true);
+        }
+    }
+
+    if target_path.exists() {
+        let _ = fs::remove_file(target_path);
+    }
+
+    if fs::hard_link(blob_path, target_path).is_ok() {
+        return Ok(true);
+    }
+
+    // Фоллбэк: разные диски/разделы (EXDEV) или non-NTFS на Windows
+    let tmp = target_path.with_extension("jar.tmp");
+    fs::copy(blob_path, &tmp)
+        .map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+    fs::rename(&tmp, target_path)
+        .map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+    Ok(false)
+}
+
+pub fn install_mod_via_cas(
+    url: &str,
+    filename: &str,
+    expected_sha512: Option<&str>,
+    expected_sha1: Option<&str>,
+    proxy_url: &str,
+    target_dir: &Path,
+) -> Result<(PathBuf, bool), String> {
+    fs::create_dir_all(target_dir)
+        .map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+    let target_path = target_dir.join(filename);
+
+    // 1. Быстрый путь по контентному адресу SHA-512 (без сетевого запроса вообще)
+    if let Some(sha512) = expected_sha512 {
+        let blob = blob_path_for_sha512(sha512);
+        if blob.is_file() && verify_blob_file(&blob, sha512) {
+            let linked = link_or_copy_from_cache(&blob, &target_path)?;
+            record_name_index(filename, &blob);
+            return Ok((target_path, linked));
+        }
+    }
+
+    // 2. Вторичный поиск по имени файла в CAS-индексе (если API не отдал SHA-512)
+    if expected_sha512.is_none() {
+        let idx_link = by_name_dir().join(filename);
+        if idx_link.is_file() {
+            let linked = link_or_copy_from_cache(&idx_link, &target_path)?;
+            return Ok((target_path, linked));
+        }
+    }
+
+    // 3. Cache miss: скачиваем байты, проверяем криптографический хэш, атомарно кладём в CAS
+    let http = client(proxy_url)?;
+    let bytes = http
+        .get(url)
+        .send()
+        .map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?
+        .bytes()
+        .map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+
+    let actual_sha512 = compute_sha512(&bytes);
+    if let Some(exp512) = expected_sha512 {
+        if !actual_sha512.eq_ignore_ascii_case(exp512) {
+            return Err(crate::errors::LauncherError::HashMismatch.to_user_string());
+        }
+    } else if let Some(exp1) = expected_sha1 {
+        if !compute_sha1(&bytes).eq_ignore_ascii_case(exp1) {
+            return Err(crate::errors::LauncherError::HashMismatch.to_user_string());
+        }
+    }
+
+    let blob = blob_path_for_sha512(&actual_sha512);
+    if let Some(parent) = blob.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+    }
+    let tmp_blob = blob.with_extension("jar.tmp");
+    fs::write(&tmp_blob, &bytes)
+        .map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+    fs::rename(&tmp_blob, &blob)
+        .map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+
+    record_name_index(filename, &blob);
+    let linked = link_or_copy_from_cache(&blob, &target_path)?;
+    Ok((target_path, linked))
+}
+
+fn record_name_index(filename: &str, blob_path: &Path) {
+    let dir = by_name_dir();
+    let _ = fs::create_dir_all(&dir);
+    let idx_path = dir.join(filename);
+    if idx_path.exists() {
+        let _ = fs::remove_file(&idx_path);
+    }
+    let _ = fs::hard_link(blob_path, &idx_path);
+}
+
+pub fn gc_unreferenced_blobs() -> usize {
+    let mut removed = 0usize;
+
+    // Сначала чистим индекс по именам, если ссылка осталась только внутри cache/mods
+    if let Ok(entries) = fs::read_dir(by_name_dir()) {
+        for e in entries.flatten() {
+            let p = e.path();
+            if is_orphan_in_cas(&p, 2) {
+                let _ = fs::remove_file(&p);
+            }
+        }
+    }
+
+    // Затем удаляем осиротевшие блобы в objects/<shard>/<sha512>.jar (nlink == 1)
+    if let Ok(shards) = fs::read_dir(objects_dir()) {
+        for shard in shards.flatten() {
+            if let Ok(files) = fs::read_dir(shard.path()) {
+                for f in files.flatten() {
+                    let p = f.path();
+                    if is_orphan_in_cas(&p, 1) && fs::remove_file(&p).is_ok() {
+                        removed += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    removed
+}
+
+fn is_orphan_in_cas(path: &Path, threshold: u64) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(meta) = fs::metadata(path) {
+            return meta.nlink() <= threshold;
+        }
+        false
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, threshold);
+        false
+    }
+}
+
+pub fn cas_dedup_stats() -> (usize, u64) {
+    let mut saved_links = 0usize;
+    let mut saved_bytes = 0u64;
+    if let Ok(shards) = fs::read_dir(objects_dir()) {
+        for shard in shards.flatten() {
+            if let Ok(files) = fs::read_dir(shard.path()) {
+                for f in files.flatten() {
+                    #[cfg(unix)]
+                    if let Ok(meta) = f.metadata() {
+                        use std::os::unix::fs::MetadataExt;
+                        let links = meta.nlink();
+                        if links > 1 {
+                            let extra = (links - 1) as usize;
+                            saved_links += extra;
+                            saved_bytes += (links - 1) * meta.len();
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (saved_links, saved_bytes)
+}
+
+pub fn format_bytes_human(bytes: u64) -> String {
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    if bytes as f64 >= GB {
+        format!("{:.2} ГБ", bytes as f64 / GB)
+    } else {
+        format!("{:.1} МБ", bytes as f64 / MB)
+    }
+}
+
+=== FILE: instances.rs ===
+use crate::api::{base_dir, ModLoader};
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::PathBuf;
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Instance {
+    pub id: String,
+    pub name: String,
+    pub mc_version: String,
+    pub loader_name: String,
+    pub fabric_version: Option<String>,
+    #[serde(default)]
+    pub ram_gb: Option<u32>,
+    #[serde(default)]
+    pub jvm_args: String,
+}
+
+impl Instance {
+    pub fn dir(&self) -> PathBuf {
+        base_dir().join("instances").join(&self.id)
+    }
+
+    pub fn icon_path(&self) -> PathBuf {
+        self.dir().join("icon.png")
+    }
+
+    pub fn mod_loader(&self) -> ModLoader {
+        match self.loader_name.as_str() {
+            "Fabric" => ModLoader::Fabric,
+            "Forge" => ModLoader::Forge,
+            "NeoForge" => ModLoader::NeoForge,
+            _ => ModLoader::Vanilla,
+        }
+    }
+
+    pub fn save(&self) -> Result<(), String> {
+        let d = self.dir();
+        fs::create_dir_all(d.join("mods")).map_err(|e| e.to_string())?;
+        let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
+        fs::write(d.join("instance.json"), json).map_err(|e| e.to_string())
+    }
+}
+
+pub fn slugify(name: &str) -> String {
+    let s: String = name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
+        .collect();
+    let trimmed = s.trim_matches('-');
+    if trimmed.is_empty() { "default".to_owned() } else { trimmed.to_owned() }
+}
+
+pub fn list_instances() -> Vec<Instance> {
+    let root = base_dir().join("instances");
+    let mut out = Vec::new();
+    if let Ok(entries) = fs::read_dir(&root) {
+        for e in entries.flatten() {
+            let meta = e.path().join("instance.json");
+            if let Ok(raw) = fs::read_to_string(&meta) {
+                if let Ok(inst) = serde_json::from_str::<Instance>(&raw) {
+                    out.push(inst);
+                }
+            }
+        }
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
+pub fn delete_instance(inst: &Instance) -> Result<(), String> {
+    let res = fs::remove_dir_all(inst.dir()).map_err(|e| e.to_string());
+    let _ = crate::cas::gc_unreferenced_blobs();
+    res
+}
+
+=== FILE: mod_versions.rs ===
+use crate::api::{client, ModLoader};
+use crate::instances::Instance;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::fs;
+use std::path::Path;
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct InstalledModMeta {
+    pub project_id: String,
+    pub title: String,
+    pub version_id: String,
+    pub version_number: String,
+    pub filename: String,
+}
+
+#[derive(Deserialize, Debug, Clone)]
+pub struct RemoteModFile {
+    pub url: String,
+    pub filename: String,
+    pub primary: bool,
+    pub hashes: HashMap<String, String>,
+}
+
+#[derive(Deserialize, Debug, Clone)]
+pub struct RemoteModVersion {
+    pub id: String,
+    pub name: String,
+    pub version_number: String,
+    pub game_versions: Vec<String>,
+    pub loaders: Vec<String>,
+    pub files: Vec<RemoteModFile>,
+}
+
+pub fn load_manifest(inst_dir: &Path) -> HashMap<String, InstalledModMeta> {
+    let p = inst_dir.join("mods_manifest.json");
+    fs::read_to_string(p)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_manifest(inst_dir: &Path, map: &HashMap<String, InstalledModMeta>) -> Result<(), String> {
+    let json = serde_json::to_string_pretty(map).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+    fs::write(inst_dir.join("mods_manifest.json"), json).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())
+}
+
+pub fn record_installed_mod(inst_dir: &Path, meta: InstalledModMeta) {
+    let mut map = load_manifest(inst_dir);
+    map.insert(meta.filename.clone(), meta);
+    let _ = save_manifest(inst_dir, &map);
+}
+
+pub fn fetch_compatible_versions(
+    api_host: &str,
+    project_id: &str,
+    mc_ver: &str,
+    loader: ModLoader,
+    proxy_url: &str,
+) -> Result<Vec<RemoteModVersion>, String> {
+    let base = format!("{}://{}", "https", api_host.trim().trim_start_matches("https://").trim_end_matches('/'));
+    let mut params = vec![format!("game_versions=[\"{}\"]", mc_ver)];
+    if let Some(ld) = loader.slug() {
+        params.push(format!("loaders=[\"{}\"]", ld));
+    }
+    let url = format!("{}/v2/project/{}/version?{}", base, project_id, params.join("&"));
+    let http = client(proxy_url)?;
+    let list: Vec<RemoteModVersion> = http
+        .get(&url)
+        .send()
+        .map_err(|e| format!("Ошибка сети при запросе версий: {}", e))?
+        .json()
+        .map_err(|e| format!("Ошибка ответа API: {}", e))?;
+    if list.is_empty() {
+        return Err(format!("Нет версий мода, совместимых с MC {} ({})", mc_ver, loader.label()));
+    }
+    Ok(list)
+}
+
+pub fn switch_mod_version(
+    inst: &Instance,
+    old_filename: &str,
+    project_id: &str,
+    title: &str,
+    target_ver: &RemoteModVersion,
+    proxy_url: &str,
+) -> Result<String, String> {
+    let file = target_ver
+        .files
+        .iter()
+        .find(|f| f.primary)
+        .or(target_ver.files.first())
+        .ok_or("В выбранной версии нет .jar файла")?;
+
+    let mods_dir = inst.dir().join("mods");
+    let exp512 = file.hashes.get("sha512").map(String::as_str);
+    let exp1 = file.hashes.get("sha1").map(String::as_str);
+    let (_, linked) = crate::cas::install_mod_via_cas(&file.url, &file.filename, exp512, exp1, proxy_url, &mods_dir)?;
+
+    if old_filename != file.filename {
+        let _ = fs::remove_file(mods_dir.join(old_filename));
+        let _ = fs::remove_file(mods_dir.join(format!("{}.disabled", old_filename)));
+        let _ = crate::cas::gc_unreferenced_blobs();
+    }
+
+    let mut manifest = load_manifest(&inst.dir());
+    manifest.remove(old_filename);
+    manifest.insert(
+        file.filename.clone(),
+        InstalledModMeta {
+            project_id: project_id.to_owned(),
+            title: title.to_owned(),
+            version_id: target_ver.id.clone(),
+            version_number: target_ver.version_number.clone(),
+            filename: file.filename.clone(),
+        },
+    );
+    save_manifest(&inst.dir(), &manifest)?;
+
+    Ok(format!("Мод «{}» обновлён до {} ({})", title, target_ver.version_number, if linked { "CAS hard-link" } else { "CAS copy" }))
+}
+
+pub fn install_specific_version(
+    target_dir: &Path,
+    project_id: &str,
+    title: &str,
+    target_ver: &RemoteModVersion,
+    proxy_url: &str,
+    record_to_manifest: bool,
+) -> Result<String, String> {
+    let file = target_ver
+        .files
+        .iter()
+        .find(|f| f.primary)
+        .or(target_ver.files.first())
+        .ok_or("В выбранной версии нет файла")?;
+
+    let exp512 = file.hashes.get("sha512").map(String::as_str);
+    let exp1 = file.hashes.get("sha1").map(String::as_str);
+    let (_, linked) = crate::cas::install_mod_via_cas(&file.url, &file.filename, exp512, exp1, proxy_url, target_dir)?;
+
+    if record_to_manifest {
+        if let Some(inst_dir) = target_dir.parent() {
+            record_installed_mod(
+                inst_dir,
+                InstalledModMeta {
+                    project_id: project_id.to_owned(),
+                    title: title.to_owned(),
+                    version_id: target_ver.id.clone(),
+                    version_number: target_ver.version_number.clone(),
+                    filename: file.filename.clone(),
+                },
+            );
+        }
+    }
+
+    Ok(format!("«{}» ({}) установлен ({})!", title, target_ver.version_number, if linked { "CAS hard-link" } else { "CAS copy" }))
+}
+
+=== FILE: deps_resolver.rs ===
+use crate::api::{client, ModLoader};
+use crate::mod_versions::{load_manifest, record_installed_mod, InstalledModMeta};
+use serde::Deserialize;
+use std::collections::{HashSet, VecDeque};
+use std::path::Path;
+
+const MAX_DEP_DEPTH: usize = 3;
+const MAX_TOTAL_DEPS: usize = 24;
+
+#[derive(Deserialize, Clone, Debug)]
+struct DepItem {
+    project_id: Option<String>,
+    dependency_type: String,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+struct DepFileHashes {
+    sha512: Option<String>,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+struct DepFile {
+    url: String,
+    filename: String,
+    primary: bool,
+    #[serde(default)]
+    hashes: Option<DepFileHashes>,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+struct DepVersion {
+    id: String,
+    project_id: String,
+    version_number: String,
+    files: Vec<DepFile>,
+    #[serde(default)]
+    dependencies: Vec<DepItem>,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+struct ProjectTitle {
+    title: String,
+}
+
+fn collect_existing_constraints(mods_dir: &Path) -> std::collections::HashMap<String, Vec<String>> {
+    let mut map: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+    let Ok(entries) = std::fs::read_dir(mods_dir) else { return map; };
+    for e in entries.flatten() {
+        let p = e.path();
+        if !p.is_file() || !e.file_name().to_string_lossy().ends_with(".jar") { continue; }
+        let Ok(f) = std::fs::File::open(&p) else { continue; };
+        let Ok(mut zip) = zip::ZipArchive::new(f) else { continue; };
+        let Ok(mut entry) = zip.by_name("fabric.mod.json") else { continue; };
+        let mut raw = String::new();
+        if std::io::Read::read_to_string(&mut entry, &mut raw).is_ok() {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if let Some(deps) = val.get("depends").and_then(|v| v.as_object()) {
+                    for (k, v) in deps {
+                        let req = match v {
+                            serde_json::Value::String(s) => s.clone(),
+                            serde_json::Value::Array(arr) => arr.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(" || "),
+                            _ => "*".to_owned(),
+                        };
+                        map.entry(k.clone()).or_default().push(req);
+                    }
+                }
+            }
+        }
+    }
+    map
+}
+
+pub fn resolve_and_install_required_deps(
+    api_host: &str,
+    root_project_id: &str,
+    root_version_id: &str,
+    game_ver: Option<&str>,
+    loader: ModLoader,
+    proxy_url: &str,
+    mods_dir: &Path,
+) -> Vec<String> {
+    let mut installed_names = Vec::new();
+    let base = format!("{}://{}", "https", api_host.trim().trim_start_matches("https://").trim_end_matches('/'));
+    let Ok(http) = client(proxy_url) else { return installed_names; };
+
+    let mut visited: HashSet<String> = HashSet::new();
+    visited.insert(root_project_id.to_owned());
+
+    if let Some(inst_dir) = mods_dir.parent() {
+        for entry in load_manifest(inst_dir).into_values() {
+            visited.insert(entry.project_id);
+        }
+    }
+
+    let mut queue: VecDeque<(String, usize)> = VecDeque::new();
+    if let Ok(resp) = http.get(format!("{}/v2/version/{}", base, root_version_id)).send() {
+        if let Ok(ver) = resp.json::<DepVersion>() {
+            for d in ver.dependencies {
+                if d.dependency_type == "required" {
+                    if let Some(pid) = d.project_id {
+                        if visited.insert(pid.clone()) {
+                            queue.push_back((pid, 1));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut params = Vec::new();
+    if let Some(gv) = game_ver {
+        if !gv.is_empty() {
+            params.push(format!("game_versions=[\"{}\"]", gv));
+        }
+    }
+    if let Some(slug) = loader.slug() {
+        params.push(format!("loaders=[\"{}\"]", slug));
+    }
+    let query_suffix = if params.is_empty() { String::new() } else { format!("?{}", params.join("&")) };
+
+    while let Some((dep_pid, depth)) = queue.pop_front() {
+        if installed_names.len() >= MAX_TOTAL_DEPS {
+            break;
+        }
+        let ver_url = format!("{}/v2/project/{}/version{}", base, dep_pid, query_suffix);
+        let Ok(resp) = http.get(&ver_url).send() else { continue; };
+        let Ok(versions) = resp.json::<Vec<DepVersion>>() else { continue; };
+        let constraints = collect_existing_constraints(mods_dir);
+        let target = versions.iter().find(|v| {
+            constraints.get(&dep_pid).map(|reqs| {
+                reqs.iter().all(|r| crate::conflict_solver::matches_range(&v.version_number, r))
+            }).unwrap_or(true)
+        }).or_else(|| versions.first());
+        let Some(target) = target else { continue; };
+        let Some(file) = target.files.iter().find(|f| f.primary).or(target.files.first()) else { continue; };
+
+        let exp512 = file.hashes.as_ref().and_then(|h| h.sha512.as_deref());
+        if crate::cas::install_mod_via_cas(&file.url, &file.filename, exp512, None, proxy_url, mods_dir).is_ok() {
+            let title = http
+                .get(format!("{}/v2/project/{}", base, dep_pid))
+                .send()
+                .ok()
+                .and_then(|r| r.json::<ProjectTitle>().ok())
+                .map(|p| p.title)
+                .unwrap_or_else(|| dep_pid.clone());
+
+            if let Some(inst_dir) = mods_dir.parent() {
+                record_installed_mod(
+                    inst_dir,
+                    InstalledModMeta {
+                        project_id: target.project_id.clone(),
+                        title: title.clone(),
+                        version_id: target.id.clone(),
+                        version_number: target.version_number.clone(),
+                        filename: file.filename.clone(),
+                    },
+                );
+            }
+            installed_names.push(title);
+
+            if depth < MAX_DEP_DEPTH {
+                for sub in &target.dependencies {
+                    if sub.dependency_type == "required" {
+                        if let Some(ref sub_pid) = sub.project_id {
+                            if visited.insert(sub_pid.clone()) {
+                                queue.push_back((sub_pid.clone(), depth + 1));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    installed_names
+}
+
+=== FILE: conflict_solver.rs ===
+use serde_json::Value;
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::{Cursor, Read};
+use std::path::Path;
+use zip::ZipArchive;
+
+#[derive(Clone, Debug)]
+pub struct JarModNode {
+    pub mod_id: String,
+    pub name: String,
+    pub version: String,
+    pub filename: String,
+    pub provides: HashSet<String>,
+    pub depends: HashMap<String, String>,
+    pub conflicts: HashMap<String, String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConflictKind {
+    VersionMismatch,
+    IncompatibleMod,
+    MissingDependency,
+    CyclicDependency,
+}
+
+#[derive(Clone, Debug)]
+pub struct ModConflict {
+    pub kind: ConflictKind,
+    pub summary: String,
+    pub detail: String,
+    pub culprit_filename: String,
+    pub culprit_name: String,
+    pub target_mod_id: String,
+}
+
+pub fn analyze_instance_mods(inst_dir: &Path, mc_version: &str) -> Vec<ModConflict> {
+    let mods_dir = inst_dir.join("mods");
+    let mut nodes: Vec<JarModNode> = Vec::new();
+    let mut embedded_ids: HashSet<String> = HashSet::new();
+
+    if let Ok(entries) = fs::read_dir(&mods_dir) {
+        for e in entries.flatten() {
+            let p = e.path();
+            let fname = e.file_name().to_string_lossy().into_owned();
+            if p.is_file() && fname.ends_with(".jar") {
+                if let Some((node, nested)) = inspect_jar_deep(&p, &fname) {
+                    embedded_ids.extend(nested);
+                    nodes.push(node);
+                }
+            }
+        }
+    }
+
+    let mut id_index: HashMap<String, Vec<usize>> = HashMap::new();
+    for (idx, n) in nodes.iter().enumerate() {
+        id_index.entry(n.mod_id.clone()).or_default().push(idx);
+        for p_id in &n.provides {
+            id_index.entry(p_id.clone()).or_default().push(idx);
+        }
+    }
+
+    let builtin: HashSet<&str> = [
+        "minecraft", "java", "fabricloader", "fabric-loader", "fabric",
+        "forge", "neoforge", "mixinextras", "org_jetbrains_kotlin_kotlin-stdlib",
+    ].into_iter().collect();
+
+    let mut conflicts = Vec::new();
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
+
+    for (u, m) in nodes.iter().enumerate() {
+        for (bad_id, bad_range) in &m.conflicts {
+            if let Some(targets) = id_index.get(bad_id) {
+                for &v in targets {
+                    if u != v && matches_range(&nodes[v].version, bad_range) {
+                        conflicts.push(ModConflict {
+                            kind: ConflictKind::IncompatibleMod,
+                            summary: format!("Несовместимость: «{}» конфликтует с «{}» ({})", m.name, nodes[v].name, nodes[v].version),
+                            detail: format!("Мод «{}» ({}) объявляет конфликт с {} {}.", m.name, m.filename, bad_id, bad_range),
+                            culprit_filename: m.filename.clone(),
+                            culprit_name: m.name.clone(),
+                            target_mod_id: nodes[v].mod_id.clone(),
+                        });
+                    }
+                }
+            }
+        }
+
+        for (dep_id, req_range) in &m.depends {
+            if dep_id == "minecraft" {
+                if !mc_version.is_empty() && !matches_range(mc_version, req_range) {
+                    conflicts.push(ModConflict {
+                        kind: ConflictKind::VersionMismatch,
+                        summary: format!("«{}» требует MC {}, а сборка на {}", m.name, req_range, mc_version),
+                        detail: format!("Файл «{}» несовместим с версией ядра {}.", m.filename, mc_version),
+                        culprit_filename: m.filename.clone(),
+                        culprit_name: m.name.clone(),
+                        target_mod_id: m.mod_id.clone(),
+                    });
+                }
+                continue;
+            }
+            if builtin.contains(dep_id.as_str()) || embedded_ids.contains(dep_id) {
+                continue;
+            }
+            if let Some(providers) = id_index.get(dep_id) {
+                let mut satisfied = false;
+                for &v in providers {
+                    if u != v { adj[u].push(v); }
+                    if matches_range(&nodes[v].version, req_range) { satisfied = true; }
+                }
+                if !satisfied {
+                    let present = &nodes[providers[0]];
+                    let co_users: Vec<String> = nodes.iter()
+                        .filter(|o| o.mod_id != m.mod_id && o.depends.contains_key(dep_id))
+                        .map(|o| format!("«{}»", o.name))
+                        .collect();
+                    let co_note = if co_users.is_empty() { String::new() } else { format!(" (версию {} используют: {})", present.version, co_users.join(", ")) };
+                    conflicts.push(ModConflict {
+                        kind: ConflictKind::VersionMismatch,
+                        summary: format!("Конфликт версий: «{}» требует {} {}, но стоит {}", m.name, present.name, req_range, present.version),
+                        detail: format!("Мод «{}» ({}) не подходит к версии {}{}.", m.name, m.filename, present.version, co_note),
+                        culprit_filename: m.filename.clone(),
+                        culprit_name: m.name.clone(),
+                        target_mod_id: dep_id.clone(),
+                    });
+                }
+            } else {
+                conflicts.push(ModConflict {
+                    kind: ConflictKind::MissingDependency,
+                    summary: format!("Отсутствует зависимость: «{}» требует «{}» ({})", m.name, dep_id, req_range),
+                    detail: format!("Без библиотеки «{}» мод «{}» ({}) вызовет краш при запуске.", dep_id, m.name, m.filename),
+                    culprit_filename: m.filename.clone(),
+                    culprit_name: m.name.clone(),
+                    target_mod_id: dep_id.clone(),
+                });
+            }
+        }
+    }
+
+    for scc in find_strongly_connected_components(&adj) {
+        if scc.len() > 1 {
+            let chain: Vec<String> = scc.iter().map(|&i| format!("«{}»", nodes[i].name)).collect();
+            conflicts.push(ModConflict {
+                kind: ConflictKind::CyclicDependency,
+                summary: format!("Циклическая зависимость: {}", chain.join(" -> ")),
+                detail: "Замкнутый цикл в графе зависимостей. Отключите один из модов.".to_owned(),
+                culprit_filename: nodes[scc[0]].filename.clone(),
+                culprit_name: nodes[scc[0]].name.clone(),
+                target_mod_id: nodes[scc[0]].mod_id.clone(),
+            });
+        }
+    }
+    conflicts
+}
+
+fn find_strongly_connected_components(adj: &[Vec<usize>]) -> Vec<Vec<usize>> {
+    struct Tarjan<'a> {
+        adj: &'a [Vec<usize>],
+        index: usize,
+        indices: Vec<Option<usize>>,
+        lowlink: Vec<usize>,
+        on_stack: Vec<bool>,
+        stack: Vec<usize>,
+        sccs: Vec<Vec<usize>>,
+    }
+    impl<'a> Tarjan<'a> {
+        fn strongconnect(&mut self, v: usize) {
+            self.indices[v] = Some(self.index);
+            self.lowlink[v] = self.index;
+            self.index += 1;
+            self.stack.push(v);
+            self.on_stack[v] = true;
+            for &w in &self.adj[v] {
+                if self.indices[w].is_none() {
+                    self.strongconnect(w);
+                    self.lowlink[v] = self.lowlink[v].min(self.lowlink[w]);
+                } else if self.on_stack[w] {
+                    self.lowlink[v] = self.lowlink[v].min(self.indices[w].unwrap_or(0));
+                }
+            }
+            if self.lowlink[v] == self.indices[v].unwrap_or(0) {
+                let mut comp = Vec::new();
+                while let Some(w) = self.stack.pop() {
+                    self.on_stack[w] = false;
+                    comp.push(w);
+                    if w == v { break; }
+                }
+                self.sccs.push(comp);
+            }
+        }
+    }
+    let n = adj.len();
+    let mut t = Tarjan { adj, index: 0, indices: vec![None; n], lowlink: vec![0; n], on_stack: vec![false; n], stack: Vec::new(), sccs: Vec::new() };
+    for v in 0..n {
+        if t.indices[v].is_none() { t.strongconnect(v); }
+    }
+    t.sccs
+}
+
+fn inspect_jar_deep(path: &Path, filename: &str) -> Option<(JarModNode, HashSet<String>)> {
+    let file = File::open(path).ok()?;
+    let mut archive = ZipArchive::new(file).ok()?;
+    let mut nested_ids = HashSet::new();
+
+    let fabric_raw = {
+        let mut raw = String::new();
+        match archive.by_name("fabric.mod.json") {
+            Ok(mut entry) => { entry.read_to_string(&mut raw).ok()?; Some(raw) }
+            Err(_) => None,
+        }
+    };
+    if let Some(raw) = fabric_raw {
+        let val: Value = serde_json::from_str(&raw).ok()?;
+        let mod_id = val.get("id")?.as_str()?.to_owned();
+        let name = val.get("name").and_then(|v| v.as_str()).unwrap_or(&mod_id).to_owned();
+        let version = val.get("version").and_then(|v| v.as_str()).unwrap_or("0.0.0").to_owned();
+
+        let mut provides = HashSet::new();
+        if let Some(arr) = val.get("provides").and_then(|v| v.as_array()) {
+            for item in arr {
+                if let Some(s) = item.as_str() { provides.insert(s.to_owned()); }
+            }
+        }
+        let mut depends = HashMap::new();
+        if let Some(obj) = val.get("depends").and_then(|v| v.as_object()) {
+            for (k, v) in obj {
+                let req = match v {
+                    Value::String(s) => s.clone(),
+                    Value::Array(arr) => arr.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(" || "),
+                    _ => "*".to_owned(),
+                };
+                depends.insert(k.clone(), req);
+            }
+        }
+        let mut conflicts = HashMap::new();
+        for key in ["breaks", "conflicts"] {
+            if let Some(obj) = val.get(key).and_then(|v| v.as_object()) {
+                for (k, v) in obj {
+                    let req = match v {
+                        Value::String(s) => s.clone(),
+                        Value::Array(arr) => arr.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(" || "),
+                        _ => "*".to_owned(),
+                    };
+                    conflicts.insert(k.clone(), req);
+                }
+            }
+        }
+        let jar_paths: Vec<String> = val.get("jars").and_then(|v| v.as_array())
+            .map(|arr| arr.iter().filter_map(|i| i.get("file").and_then(|f| f.as_str()).map(str::to_owned)).collect())
+            .unwrap_or_default();
+
+        for jp in jar_paths {
+            if let Ok(mut je) = archive.by_name(&jp) {
+                let mut buf = Vec::new();
+                if je.read_to_end(&mut buf).is_ok() {
+                    if let Ok(mut sub_zip) = ZipArchive::new(Cursor::new(buf)) {
+                        if let Ok(mut sub_f) = sub_zip.by_name("fabric.mod.json") {
+                            let mut sub_raw = String::new();
+                            if sub_f.read_to_string(&mut sub_raw).is_ok() {
+                                if let Ok(sv) = serde_json::from_str::<Value>(&sub_raw) {
+                                    if let Some(sid) = sv.get("id").and_then(|x| x.as_str()) { nested_ids.insert(sid.to_owned()); }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return Some((JarModNode { mod_id, name, version, filename: filename.to_owned(), provides, depends, conflicts }, nested_ids));
+    }
+
+    for toml_path in ["META-INF/neoforge.mods.toml", "META-INF/mods.toml"] {
+        if let Ok(mut entry) = archive.by_name(toml_path) {
+            let mut raw = String::new();
+            if entry.read_to_string(&mut raw).is_ok() {
+                if let Some(node) = parse_forge_toml(&raw, filename, path) { return Some((node, nested_ids)); }
+            }
+        }
+    }
+    None
+}
+
+fn parse_forge_toml(raw: &str, filename: &str, _path: &Path) -> Option<JarModNode> {
+    let doc: toml::Value = toml::from_str(raw).ok()?;
+    let first_mod = doc.get("mods")?.as_array()?.first()?;
+    let mod_id = first_mod.get("modId")?.as_str()?.to_owned();
+    let name = first_mod
+        .get("displayName")
+        .and_then(|v| v.as_str())
+        .unwrap_or(&mod_id)
+        .to_owned();
+    let version = first_mod
+        .get("version")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.starts_with("${"))
+        .unwrap_or("0.0.0")
+        .to_owned();
+
+    let mut depends = HashMap::new();
+    let mut conflicts = HashMap::new();
+    if let Some(deps_table) = doc.get("dependencies").and_then(|v| v.as_table()) {
+        let mod_deps = deps_table
+            .get(&mod_id)
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten();
+        for dep in mod_deps {
+            let Some(dep_id) = dep.get("modId").and_then(|v| v.as_str()) else { continue; };
+            let dep_type = dep.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            let range = dep.get("versionRange").and_then(|v| v.as_str()).unwrap_or("*").to_owned();
+            if dep_type == "incompatible" || dep_type == "discouraged" {
+                conflicts.insert(dep_id.to_owned(), range);
+                continue;
+            }
+            let is_req = dep.get("mandatory").and_then(|v| v.as_bool()).unwrap_or_else(|| {
+                if dep_type.is_empty() { true } else { dep_type == "required" }
+            });
+            if is_req {
+                depends.insert(dep_id.to_owned(), range);
+            }
+        }
+    }
+
+    Some(JarModNode {
+        mod_id,
+        name,
+        version,
+        filename: filename.to_owned(),
+        provides: HashSet::new(),
+        depends,
+        conflicts,
+    })
+}
+
+fn parse_ver_nums(v: &str) -> Vec<u64> {
+    let clean = v.split('+').next().unwrap_or(v).split('-').next().unwrap_or(v);
+    clean.split('.').filter_map(|p| {
+        let d: String = p.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if d.is_empty() { None } else { d.parse::<u64>().ok() }
+    }).collect()
+}
+
+fn cmp_ver(a: &str, b: &str) -> std::cmp::Ordering {
+    let (va, vb) = (parse_ver_nums(a), parse_ver_nums(b));
+    for i in 0..va.len().max(vb.len()) {
+        let (x, y) = (*va.get(i).unwrap_or(&0), *vb.get(i).unwrap_or(&0));
+        if x != y { return x.cmp(&y); }
+    }
+    let pre_a = a.split('+').next().unwrap_or(a).split_once('-').map(|(_, p)| p);
+    let pre_b = b.split('+').next().unwrap_or(b).split_once('-').map(|(_, p)| p);
+    match (pre_a, pre_b) {
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (Some(pa), Some(pb)) => pa.cmp(pb),
+        (None, None) => std::cmp::Ordering::Equal,
+    }
+}
+
+pub fn matches_range(actual: &str, req: &str) -> bool {
+    let r = req.trim();
+    if r.is_empty() || r == "*" { return true; }
+    if r.contains("||") { return r.split("||").any(|p| matches_range(actual, p)); }
+    if (r.starts_with('[') || r.starts_with('(')) && (r.ends_with(']') || r.ends_with(')')) {
+        return matches_maven_interval(actual, r);
+    }
+    r.split_whitespace().all(|tok| matches_single_token(actual, tok))
+}
+
+fn matches_maven_interval(actual: &str, interval: &str) -> bool {
+    let (inc_l, inc_h) = (interval.starts_with('['), interval.ends_with(']'));
+    let inner = &interval[1..interval.len() - 1];
+    let Some((low, high)) = inner.split_once(',') else { return cmp_ver(actual, inner.trim()).is_eq(); };
+    let (low, high) = (low.trim(), high.trim());
+    let l_ok = low.is_empty() || if inc_l { cmp_ver(actual, low).is_ge() } else { cmp_ver(actual, low).is_gt() };
+    let h_ok = high.is_empty() || if inc_h { cmp_ver(actual, high).is_le() } else { cmp_ver(actual, high).is_lt() };
+    l_ok && h_ok
+}
+
+fn matches_single_token(actual: &str, token: &str) -> bool {
+    let t = token.trim();
+    if t.is_empty() || t == "*" { return true; }
+    if let Some(r) = t.strip_prefix("!=") { return !cmp_ver(actual, r).is_eq(); }
+    if let Some(r) = t.strip_prefix(">=") { return cmp_ver(actual, r).is_ge(); }
+    if let Some(r) = t.strip_prefix("<=") { return cmp_ver(actual, r).is_le(); }
+    if let Some(r) = t.strip_prefix('>') { return cmp_ver(actual, r).is_gt(); }
+    if let Some(r) = t.strip_prefix('<') { return cmp_ver(actual, r).is_lt(); }
+    if let Some(r) = t.strip_prefix('=') { return cmp_ver(actual, r).is_eq(); }
+    if let Some(r) = t.strip_prefix('^') {
+        if cmp_ver(actual, r).is_lt() { return false; }
+        let (b, a) = (parse_ver_nums(r), parse_ver_nums(actual));
+        let (b0, b1, b2) = (*b.first().unwrap_or(&0), *b.get(1).unwrap_or(&0), *b.get(2).unwrap_or(&0));
+        let (a0, a1, a2) = (*a.first().unwrap_or(&0), *a.get(1).unwrap_or(&0), *a.get(2).unwrap_or(&0));
+        if b0 > 0 { return a0 == b0; }
+        if b1 > 0 { return a0 == 0 && a1 == b1; }
+        return a0 == 0 && a1 == 0 && a2 == b2;
+    }
+    if let Some(r) = t.strip_prefix('~') {
+        if cmp_ver(actual, r).is_lt() { return false; }
+        let (b, a) = (parse_ver_nums(r), parse_ver_nums(actual));
+        if b.len() < 2 {
+            return a.first().unwrap_or(&0) == b.first().unwrap_or(&0);
+        }
+        return a.first().unwrap_or(&0) == b.first().unwrap_or(&0) && a.get(1).unwrap_or(&0) == b.get(1).unwrap_or(&0);
+    }
+    if t.ends_with(".x") || t.ends_with(".*") || t.ends_with(".X") {
+        let prefix_str = t.trim_end_matches(".x").trim_end_matches(".*").trim_end_matches(".X");
+        let req_parts = parse_ver_nums(prefix_str);
+        let act_parts = parse_ver_nums(actual);
+        return req_parts.iter().enumerate().all(|(i, v)| act_parts.get(i).unwrap_or(&0) == v);
+    }
+    cmp_ver(actual, t).is_eq()
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::{cmp_ver, matches_range};
+    use crate::auth::offline_uuid;
+    use crate::logs::{classify_line, LogLevel};
+
+    #[test]
+    fn test_semver_caret_zero_minor_and_patch() {
+        assert!(matches_range("0.2.3", "^0.2.3"));
+        assert!(matches_range("0.2.9", "^0.2.3"));
+        assert!(!matches_range("0.3.0", "^0.2.3"));
+        assert!(matches_range("0.0.3", "^0.0.3"));
+        assert!(!matches_range("0.0.4", "^0.0.3"));
+        assert!(matches_range("1.9.0", "^1.2.0"));
+        assert!(!matches_range("2.0.0", "^1.2.0"));
+    }
+
+    #[test]
+    fn test_semver_wildcards_and_tilde() {
+        assert!(matches_range("1.2.0", "1.2.x"));
+        assert!(matches_range("1.2.9", "1.2.x"));
+        assert!(!matches_range("1.20.1", "1.2.x"));
+        assert!(matches_range("1.5.0", "~1"));
+        assert!(!matches_range("2.0.0", "~1"));
+        assert!(matches_range("1.20.4", "[1.20.1,1.21)"));
+        assert!(!matches_range("1.21.0", "[1.20.1,1.21)"));
+        assert!(cmp_ver("1.0.0-beta", "1.0.0").is_lt());
+    }
+
+    #[test]
+    fn test_offline_uuid_rfc4122_v3() {
+        let u = offline_uuid("Madness");
+        assert_eq!(u.len(), 36);
+        assert_eq!(&u[14..15], "3");
+    }
+
+    #[test]
+    fn test_log_classify_tab_stacktrace() {
+        assert_eq!(classify_line("\tat java.base/java.lang.Thread.run(Thread.java:1583)"), LogLevel::Error);
+        assert_eq!(classify_line("[12:00:00] [Render thread/WARN]: Low memory"), LogLevel::Warn);
+        assert_eq!(classify_line("[12:00:00] [Render thread/INFO]: Loaded 42 mods"), LogLevel::Info);
+    }
+}
+
+pub fn build_mod_graph(inst_dir: &Path) -> Vec<JarModNode> {
+    let mut nodes = Vec::new();
+    if let Ok(entries) = fs::read_dir(inst_dir.join("mods")) {
+        for e in entries.flatten() {
+            let p = e.path();
+            let fname = e.file_name().to_string_lossy().into_owned();
+            if p.is_file() && fname.ends_with(".jar") {
+                if let Some((node, _)) = inspect_jar_deep(&p, &fname) { nodes.push(node); }
+            }
+        }
+    }
+    nodes
+}
+
+=== FILE: mod_updater.rs ===
+use crate::api::client;
+use crate::instances::Instance;
+use crate::mod_versions::{load_manifest, save_manifest, InstalledModMeta, RemoteModVersion};
+use serde::Serialize;
+use sha2::{Digest, Sha512};
+use std::collections::HashMap;
+use std::fs;
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+#[derive(Clone, Debug)]
+pub struct ModUpdateItem {
+    pub old_filename: String,
+    pub project_id: String,
+    pub title: String,
+    pub current_ver: String,
+    pub new_version: RemoteModVersion,
+}
+
+#[derive(Default)]
+pub struct ModUpdaterState {
+    pub busy: bool,
+    pub status: Option<String>,
+    pub updates: Vec<ModUpdateItem>,
+}
+
+#[derive(Serialize)]
+struct BatchUpdateReq<'a> {
+    hashes: Vec<String>,
+    algorithm: &'a str,
+    loaders: Vec<&'a str>,
+    game_versions: Vec<&'a str>,
+}
+
+pub fn spawn_check_updates(
+    state: Arc<Mutex<ModUpdaterState>>,
+    api_host: String,
+    inst: Instance,
+    proxy_url: String,
+) {
+    if let Ok(mut st) = state.lock() {
+        st.busy = true;
+        st.updates.clear();
+        st.status = Some("Проверка обновлений через Modrinth Batch API...".to_owned());
+    }
+    thread::spawn(move || {
+        let res = check_updates_blocking(&api_host, &inst, &proxy_url);
+        if let Ok(mut st) = state.lock() {
+            st.busy = false;
+            match res {
+                Ok(list) => {
+                    st.status = Some(if list.is_empty() {
+                        "Все моды сборки обновлены до последних версий.".to_owned()
+                    } else {
+                        format!("Доступно обновлений: {}", list.len())
+                    });
+                    st.updates = list;
+                }
+                Err(e) => st.status = Some(format!("Ошибка проверки обновлений: {}", e)),
+            }
+        }
+    });
+}
+
+fn check_updates_blocking(api_host: &str, inst: &Instance, proxy_url: &str) -> Result<Vec<ModUpdateItem>, String> {
+    let manifest = load_manifest(&inst.dir());
+    let mods_dir = inst.dir().join("mods");
+    let mut hash_to_meta: HashMap<String, (String, InstalledModMeta)> = HashMap::new();
+
+    if let Ok(entries) = fs::read_dir(&mods_dir) {
+        for e in entries.flatten() {
+            let fname = e.file_name().to_string_lossy().into_owned();
+            if !fname.ends_with(".jar") { continue; }
+            if let Ok(bytes) = fs::read(e.path()) {
+                let mut h = Sha512::new();
+                h.update(&bytes);
+                let hex: String = h.finalize().iter().map(|b| format!("{:02x}", b)).collect();
+                let meta = manifest.get(&fname).cloned().unwrap_or(InstalledModMeta {
+                    project_id: String::new(),
+                    title: fname.trim_end_matches(".jar").to_owned(),
+                    version_id: String::new(),
+                    version_number: "local".to_owned(),
+                    filename: fname.clone(),
+                });
+                hash_to_meta.insert(hex, (fname, meta));
+            }
+        }
+    }
+
+    if hash_to_meta.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let base = format!("{}://{}", "https", api_host.trim().trim_start_matches("https://").trim_end_matches('/'));
+    let loaders_vec: Vec<&str> = inst.mod_loader().slug().into_iter().collect();
+    let req_body = BatchUpdateReq {
+        hashes: hash_to_meta.keys().cloned().collect(),
+        algorithm: "sha512",
+        loaders: loaders_vec,
+        game_versions: vec![inst.mc_version.as_str()],
+    };
+
+    let http = client(proxy_url)?;
+    let resp_map: HashMap<String, RemoteModVersion> = http
+        .post(format!("{}/v2/version_files/update", base))
+        .json(&req_body)
+        .send()
+        .map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?
+        .json()
+        .map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+
+    let mut out = Vec::new();
+    for (old_hash, new_ver) in resp_map {
+        if let Some((old_fname, meta)) = hash_to_meta.get(&old_hash) {
+            let new_primary_hash = new_ver.files.iter().find(|f| f.primary).or(new_ver.files.first()).and_then(|f| f.hashes.get("sha512"));
+            if new_primary_hash.map(|h| !h.eq_ignore_ascii_case(&old_hash)).unwrap_or(false) {
+                out.push(ModUpdateItem {
+                    old_filename: old_fname.clone(),
+                    project_id: meta.project_id.clone(),
+                    title: meta.title.clone(),
+                    current_ver: meta.version_number.clone(),
+                    new_version: new_ver,
+                });
+            }
+        }
+    }
+    out.sort_by(|a, b| a.title.cmp(&b.title));
+    Ok(out)
+}
+
+pub fn spawn_apply_all_updates(
+    state: Arc<Mutex<ModUpdaterState>>,
+    inst: Instance,
+    items: Vec<ModUpdateItem>,
+    proxy_url: String,
+) {
+    if let Ok(mut st) = state.lock() {
+        st.busy = true;
+        st.status = Some(format!("Обновление {} модов через CAS...", items.len()));
+    }
+    thread::spawn(move || {
+        let mods_dir = inst.dir().join("mods");
+        let mut manifest = load_manifest(&inst.dir());
+        let mut updated = 0usize;
+
+        for item in &items {
+            let Some(file) = item.new_version.files.iter().find(|f| f.primary).or(item.new_version.files.first()) else { continue; };
+            let exp512 = file.hashes.get("sha512").map(String::as_str);
+            let exp1 = file.hashes.get("sha1").map(String::as_str);
+            if crate::cas::install_mod_via_cas(&file.url, &file.filename, exp512, exp1, &proxy_url, &mods_dir).is_ok() {
+                if item.old_filename != file.filename {
+                    let _ = fs::remove_file(mods_dir.join(&item.old_filename));
+                    let _ = fs::remove_file(mods_dir.join(format!("{}.disabled", item.old_filename)));
+                }
+                manifest.remove(&item.old_filename);
+                manifest.insert(
+                    file.filename.clone(),
+                    InstalledModMeta {
+                        project_id: item.project_id.clone(),
+                        title: item.title.clone(),
+                        version_id: item.new_version.id.clone(),
+                        version_number: item.new_version.version_number.clone(),
+                        filename: file.filename.clone(),
+                    },
+                );
+                updated += 1;
+            }
+        }
+
+        let _ = save_manifest(&inst.dir(), &manifest);
+        let _ = crate::cas::gc_unreferenced_blobs();
+
+        if let Ok(mut st) = state.lock() {
+            st.busy = false;
+            st.updates.clear();
+            st.status = Some(format!("Обновлено модов: {} из {} (CAS hard-link).", updated, items.len()));
+        }
+    });
+}
+
+=== FILE: mrpack.rs ===
+static PACK_INSTALL_LOCK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+use crate::api::{client, download_client_by_id, install_fabric_profile, ModLoader, ModProject};
+use crate::instances::{slugify, Instance};
+use crate::runner::LaunchProgress;
+use serde::Deserialize;
+use std::collections::HashMap;
+use std::fs;
+use std::io::{Cursor, Read};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use zip::ZipArchive;
+
+#[derive(Deserialize)]
+struct PackEnv {
+    client: Option<String>,
+}
+
+use std::path::{Component, Path, PathBuf};
+
+fn safe_join_inside(root: &Path, rel: &str) -> Result<PathBuf, String> {
+    let rel_path = Path::new(rel);
+    let mut clean = PathBuf::new();
+    for comp in rel_path.components() {
+        match comp {
+            Component::Normal(p) => clean.push(p),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(format!("Небезопасный путь в архиве .mrpack (Path Traversal): {}", rel));
+            }
+        }
+    }
+    let joined = root.join(&clean);
+    if !joined.starts_with(root) {
+        return Err(format!("Путь выходит за пределы инстанса: {}", rel));
+    }
+    Ok(joined)
+}
+
+#[derive(Deserialize)]
+struct PackFile {
+    path: String,
+    #[serde(default)]
+    hashes: HashMap<String, String>,
+    downloads: Vec<String>,
+    env: Option<PackEnv>,
+}
+
+#[derive(Deserialize)]
+struct MrpackIndex {
+    name: String,
+    dependencies: HashMap<String, String>,
+    files: Vec<PackFile>,
+}
+
+#[derive(Deserialize)]
+struct VerFile {
+    url: String,
+    primary: bool,
+}
+
+#[derive(Deserialize)]
+struct VerInfo {
+    id: String,
+    files: Vec<VerFile>,
+}
+
+pub fn install_modpack_async(
+    api_host: String,
+    project: ModProject,
+    game_ver: Option<String>,
+    loader: ModLoader,
+    preferred_ver_id: Option<String>,
+    proxy_url: String,
+    prog: Arc<Mutex<LaunchProgress>>,
+) {
+    if PACK_INSTALL_LOCK.swap(true, Ordering::SeqCst) {
+        if let Ok(mut p) = prog.lock() {
+            p.active = false;
+            p.message = "⏳ Другая сборка уже устанавливается. Дождись завершения.".to_owned();
+        }
+        return;
+    }
+    thread::spawn(move || {
+        struct LockGuard;
+        impl Drop for LockGuard { fn drop(&mut self) { PACK_INSTALL_LOCK.store(false, Ordering::SeqCst); } }
+        let _guard = LockGuard;
+        let res = run_install(&api_host, &project, game_ver.as_deref(), loader, preferred_ver_id.as_deref(), &proxy_url, &prog);
+        if let Ok(mut p) = prog.lock() {
+            p.active = false;
+            p.message = match res {
+                Ok(msg) => msg,
+                Err(e) => format!("❌ Ошибка установки модпака: {}", e),
+            };
+        }
+    });
+}
+
+fn run_install(
+    api_host: &str,
+    project: &ModProject,
+    game_ver: Option<&str>,
+    loader: ModLoader,
+    preferred_ver_id: Option<&str>,
+    proxy_url: &str,
+    prog: &Arc<Mutex<LaunchProgress>>,
+) -> Result<String, String> {
+    let base = format!("{}://{}", "https", api_host.trim().trim_start_matches("https://").trim_end_matches('/'));
+    let mut params = Vec::new();
+    if let Some(gv) = game_ver {
+        params.push(format!("game_versions=[\"{}\"]", gv));
+    }
+    if let Some(ld) = loader.slug() {
+        params.push(format!("loaders=[\"{}\"]", ld));
+    }
+    let url = if params.is_empty() {
+        format!("{}/v2/project/{}/version", base, project.project_id)
+    } else {
+        format!("{}/v2/project/{}/version?{}", base, project.project_id, params.join("&"))
+    };
+
+    let http = client(proxy_url)?;
+    let versions: Vec<VerInfo> = http.get(&url).send().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?.json().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+    let target = preferred_ver_id.and_then(|pid| versions.iter().find(|v| v.id == pid)).or_else(|| versions.first()).ok_or("Нет версии сборки под выбранный MC/загрузчик")?;
+    let file = target.files.iter().find(|f| f.primary).or(target.files.first()).ok_or("Нет .mrpack файла")?;
+
+    if let Ok(mut p) = prog.lock() {
+        p.message = format!("Скачивание архива сборки «{}»...", project.title);
+    }
+
+    let zip_bytes = http.get(&file.url).send().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?.bytes().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+    let mut archive = ZipArchive::new(Cursor::new(zip_bytes)).map_err(|e| format!("Ошибка ZIP: {}", e))?;
+
+    let mut index_str = String::new();
+    archive
+        .by_name("modrinth.index.json")
+        .map_err(|_| "В архиве нет modrinth.index.json".to_owned())?
+        .read_to_string(&mut index_str)
+        .map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+
+    let index: MrpackIndex = serde_json::from_str(&index_str).map_err(|e| format!("Ошибка JSON индекса: {}", e))?;
+    let mc_req = index.dependencies.get("minecraft").cloned().ok_or("В сборке не указана версия minecraft")?;
+    let fab_req = index.dependencies.get("fabric-loader").cloned();
+
+    let inst = Instance {
+        id: slugify(&index.name),
+        name: index.name.clone(),
+        mc_version: mc_req.clone(),
+        loader_name: if fab_req.is_some() { "Fabric".to_owned() } else { "Vanilla".to_owned() },
+        fabric_version: fab_req.clone(),
+        ram_gb: None,
+        jvm_args: String::new(),
+    };
+    inst.save()?;
+    let inst_dir = inst.dir();
+
+    if let Ok(mut p) = prog.lock() {
+        p.message = format!("Установка ядра MC {} для «{}»...", mc_req, index.name);
+    }
+    let _ = download_client_by_id(&mc_req, proxy_url);
+    if let Some(ref fl) = fab_req {
+        let _ = install_fabric_profile(&mc_req, fl, proxy_url);
+    }
+
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+        let name = entry.name().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?.into_owned();
+        if let Some(rel) = name.strip_prefix("overrides/") {
+            if !rel.is_empty() && !name.ends_with('/') {
+                let dest = safe_join_inside(&inst_dir, rel)?;
+                if let Some(parent) = dest.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                let mut buf = Vec::new();
+                if entry.read_to_end(&mut buf).is_ok() {
+                    let _ = fs::write(dest, buf);
+                }
+            }
+        }
+    }
+
+    let tasks: Vec<(String, String, Option<String>)> = index
+        .files
+        .into_iter()
+        .filter(|f| f.env.as_ref().and_then(|e| e.client.as_deref()) != Some("unsupported"))
+        .filter_map(|f| {
+            let sha = f.hashes.get("sha1").cloned();
+            f.downloads.into_iter().next().map(|u| (u, f.path, sha))
+        })
+        .collect();
+
+    let total = tasks.len();
+    if let Ok(mut p) = prog.lock() {
+        p.total = total;
+        p.done = 0;
+        p.message = format!("Установка модов сборки «{}»: 0 / {}", index.name, total);
+    }
+
+    let queue = Arc::new(Mutex::new(tasks));
+    let counter = Arc::new(AtomicUsize::new(0));
+    let mut handles = Vec::new();
+
+    for _ in 0..4 {
+        let q = Arc::clone(&queue);
+        let cnt = Arc::clone(&counter);
+        let pr = Arc::clone(prog);
+        let px = proxy_url.to_owned();
+        let rt = inst_dir.clone();
+        let pack_name = index.name.clone();
+
+        handles.push(thread::spawn(move || {
+            let Ok(hc) = client(&px) else { return };
+            loop {
+                let next = q.lock().unwrap_or_else(|e| e.into_inner()).pop();
+                let Some((dl_url, rel_path, expected_sha1)) = next else { break };
+                if let Ok(dest) = safe_join_inside(&rt, &rel_path) {
+                    let already_valid = dest.is_file() && expected_sha1.as_deref().map(|exp| {
+                        use sha1::{Digest, Sha1};
+                        let Ok(bytes) = fs::read(&dest) else { return false; };
+                        let mut h = Sha1::new();
+                        h.update(&bytes);
+                        let act: String = h.finalize().iter().map(|b| format!("{:02x}", b)).collect();
+                        act.eq_ignore_ascii_case(exp)
+                    }).unwrap_or(true);
+                    if !already_valid {
+                        if let Some(parent) = dest.parent() {
+                            let _ = fs::create_dir_all(parent);
+                        }
+                        if let Ok(resp) = hc.get(&dl_url).send() {
+                            if let Ok(b) = resp.bytes() {
+                                let hash_ok = if let Some(ref exp) = expected_sha1 {
+                                    use sha1::{Digest, Sha1};
+                                    let mut h = Sha1::new();
+                                    h.update(&b);
+                                    let act: String = h.finalize().iter().map(|byte| format!("{:02x}", byte)).collect();
+                                    &act == exp
+                                } else {
+                                    true
+                                };
+                                if hash_ok {
+                                    let _ = fs::write(&dest, &b);
+                                } else {
+                                    eprintln!("[MRPACK SHA1 MISMATCH]: {}", dest.display());
+                                }
+                            }
+                        }
+                    }
+                }
+                let done = cnt.fetch_add(1, Ordering::Relaxed) + 1;
+                if let Ok(mut p) = pr.lock() {
+                    p.done = done;
+                    p.message = format!("Сборка «{}»: {} / {} модов", pack_name, done, total);
+                }
+            }
+        }));
+    }
+
+    for h in handles {
+        let _ = h.join();
+    }
+
+    let mut manifest = crate::mod_versions::load_manifest(&inst_dir);
+    if let Ok(idx_again) = serde_json::from_str::<MrpackIndex>(&index_str) {
+        for pf in idx_again.files {
+            if let Some(dl) = pf.downloads.first() {
+                let parts: Vec<&str> = dl.split('/').collect();
+                if let Some(pos) = parts.iter().position(|&s| s == "data") {
+                    if let (Some(&pid), Some(&vid)) = (parts.get(pos + 1), parts.get(pos + 3)) {
+                        let fname = std::path::Path::new(&pf.path)
+                            .file_name()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        if fname.ends_with(".jar") {
+                            let title = fname.split('-').next().unwrap_or(&fname).to_owned();
+                            manifest.insert(
+                                fname.clone(),
+                                crate::mod_versions::InstalledModMeta {
+                                    project_id: pid.to_owned(),
+                                    title,
+                                    version_id: vid.to_owned(),
+                                    version_number: "из сборки".to_owned(),
+                                    filename: fname,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        let _ = crate::mod_versions::save_manifest(&inst_dir, &manifest);
+    }
+
+    Ok(format!("✅ Сборка «{}» (MC {}) добавлена во вкладку Играть!", index.name, mc_req))
+}
+
+=== FILE: mrpack_export.rs ===
+use crate::api::base_dir;
+use crate::instances::Instance;
+use crate::mod_versions::load_manifest;
+use serde::Serialize;
+use sha1::{Digest, Sha1};
+use sha2::Sha512;
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use zip::write::SimpleFileOptions;
+use zip::ZipWriter;
+
+#[derive(Serialize)]
+struct MrpackHashes {
+    sha1: String,
+    sha512: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MrpackIndexFile {
+    path: String,
+    hashes: MrpackHashes,
+    downloads: Vec<String>,
+    file_size: u64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MrpackIndex {
+    format_version: u32,
+    game: &'static str,
+    version_id: String,
+    name: String,
+    summary: String,
+    files: Vec<MrpackIndexFile>,
+    dependencies: HashMap<String, String>,
+}
+
+pub fn export_instance_mrpack(inst: &Instance, pack_ver: &str) -> Result<PathBuf, String> {
+    let out_dir = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).map(|h| PathBuf::from(h).join("Downloads")).ok().filter(|d| d.is_dir()).unwrap_or_else(|| base_dir().join("exports"));
+    fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
+    let clean_ver = if pack_ver.trim().is_empty() { "1.0.0" } else { pack_ver.trim() };
+    let out_path = out_dir.join(format!("{}-{}.mrpack", inst.id, clean_ver));
+
+    let file = File::create(&out_path).map_err(|e| e.to_string())?;
+    let mut zip = ZipWriter::new(file);
+    let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+
+    let manifest = load_manifest(&inst.dir());
+    let mods_dir = inst.dir().join("mods");
+    let mut index_files = Vec::new();
+
+    if let Ok(entries) = fs::read_dir(&mods_dir) {
+        for e in entries.flatten() {
+            let p = e.path();
+            let fname = e.file_name().to_string_lossy().into_owned();
+            if !p.is_file() || !fname.ends_with(".jar") { continue; }
+            let Ok(bytes) = fs::read(&p) else { continue; };
+
+            if let Some(meta) = manifest.get(&fname).filter(|m| !m.project_id.is_empty() && !m.version_id.is_empty()) {
+                let mut h1 = Sha1::new();
+                h1.update(&bytes);
+                let sha1: String = h1.finalize().iter().map(|b| format!("{:02x}", b)).collect();
+
+                let mut h512 = Sha512::new();
+                h512.update(&bytes);
+                let sha512: String = h512.finalize().iter().map(|b| format!("{:02x}", b)).collect();
+
+                let dl_url = format!("https://cdn.modrinth.com/data/{}/versions/{}/{}", meta.project_id, meta.version_id, fname);
+                index_files.push(MrpackIndexFile {
+                    path: format!("mods/{}", fname),
+                    hashes: MrpackHashes { sha1, sha512 },
+                    downloads: vec![dl_url],
+                    file_size: bytes.len() as u64,
+                });
+            } else {
+                zip.start_file(format!("overrides/mods/{}", fname), opts).map_err(|e| e.to_string())?;
+                zip.write_all(&bytes).map_err(|e| e.to_string())?;
+            }
+        }
+    }
+
+    for extra in ["options.txt", "icon.png"] {
+        let ep = inst.dir().join(extra);
+        if ep.is_file() {
+            if let Ok(b) = fs::read(&ep) {
+                zip.start_file(format!("overrides/{}", extra), opts).map_err(|e| e.to_string())?;
+                zip.write_all(&b).map_err(|e| e.to_string())?;
+            }
+        }
+    }
+    let cfg_dir = inst.dir().join("config");
+    if cfg_dir.is_dir() {
+        add_dir_to_zip(&mut zip, &cfg_dir, "overrides/config", opts)?;
+    }
+
+    let mut deps = HashMap::new();
+    deps.insert("minecraft".to_owned(), inst.mc_version.clone());
+    if let Some(ref fl) = inst.fabric_version {
+        deps.insert("fabric-loader".to_owned(), fl.clone());
+    }
+
+    let index = MrpackIndex {
+        format_version: 1,
+        game: "minecraft",
+        version_id: clean_ver.to_owned(),
+        name: inst.name.clone(),
+        summary: format!("Exported from Madness Launcher (MC {})", inst.mc_version),
+        files: index_files,
+        dependencies: deps,
+    };
+
+    let json = serde_json::to_string_pretty(&index).map_err(|e| e.to_string())?;
+    zip.start_file("modrinth.index.json", opts).map_err(|e| e.to_string())?;
+    zip.write_all(json.as_bytes()).map_err(|e| e.to_string())?;
+    zip.finish().map_err(|e| e.to_string())?;
+    Ok(out_path)
+}
+
+fn add_dir_to_zip(zip: &mut ZipWriter<File>, dir: &Path, prefix: &str, opts: SimpleFileOptions) -> Result<(), String> {
+    let Ok(entries) = fs::read_dir(dir) else { return Ok(()); };
+    for e in entries.flatten() {
+        let p = e.path();
+        let name = e.file_name().to_string_lossy().into_owned();
+        let rel = format!("{}/{}", prefix, name);
+        if p.is_dir() {
+            add_dir_to_zip(zip, &p, &rel, opts)?;
+        } else if p.is_file() {
+            if let Ok(b) = fs::read(&p) {
+                zip.start_file(&rel, opts).map_err(|e| e.to_string())?;
+                zip.write_all(&b).map_err(|e| e.to_string())?;
+            }
+        }
+    }
+    Ok(())
+}
+
+=== FILE: backup.rs ===
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[derive(Clone, Debug)]
+pub struct BackupSnapshot {
+    pub id: String,
+    pub path: PathBuf,
+    pub label: String,
+    pub mods_count: usize,
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
+    if !src.exists() {
+        return Ok(());
+    }
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)?.flatten() {
+        let p = entry.path();
+        let target = dst.join(entry.file_name());
+        if p.is_dir() {
+            copy_dir_recursive(&p, &target)?;
+        } else {
+            fs::copy(&p, &target)?;
+        }
+    }
+    Ok(())
+}
+
+pub fn create_snapshot(inst_dir: &Path, reason: &str) -> Result<String, String> {
+    let backups_root = inst_dir.join(".backups");
+    fs::create_dir_all(&backups_root).map_err(|e| e.to_string())?;
+    let ts = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let clean_reason: String = reason
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .take(20)
+        .collect();
+    let snap_name = format!("snap_{}_{}", ts, clean_reason);
+    let snap_dir = backups_root.join(&snap_name);
+    fs::create_dir_all(&snap_dir).map_err(|e| e.to_string())?;
+
+    copy_dir_recursive(&inst_dir.join("mods"), &snap_dir.join("mods")).map_err(|e| e.to_string())?;
+    copy_dir_recursive(&inst_dir.join("config"), &snap_dir.join("config")).map_err(|e| e.to_string())?;
+
+    // Храним только последние 3 бэкапа
+    let mut snaps = list_snapshots(inst_dir);
+    if snaps.len() > 3 {
+        snaps.sort_by(|a, b| b.id.cmp(&a.id));
+        for old in snaps.into_iter().skip(3) {
+            let _ = fs::remove_dir_all(&old.path);
+        }
+    }
+    Ok(snap_name)
+}
+
+pub fn list_snapshots(inst_dir: &Path) -> Vec<BackupSnapshot> {
+    let backups_root = inst_dir.join(".backups");
+    let Ok(entries) = fs::read_dir(&backups_root) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_dir() {
+            continue;
+        }
+        let id = entry.file_name().to_string_lossy().to_string();
+        if !id.starts_with("snap_") {
+            continue;
+        }
+        let mods_count = fs::read_dir(p.join("mods"))
+            .map(|rd| rd.flatten().filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("jar")).count())
+            .unwrap_or(0);
+        let parts: Vec<&str> = id.splitn(3, '_').collect();
+        let reason_txt = parts.get(2).copied().unwrap_or("auto").replace('_', " ");
+        out.push(BackupSnapshot {
+            id: id.clone(),
+            path: p,
+            label: format!("Снимок ({}) • {} модов", reason_txt, mods_count),
+            mods_count,
+        });
+    }
+    out.sort_by(|a, b| b.id.cmp(&a.id));
+    out
+}
+
+pub fn restore_snapshot(inst_dir: &Path, snap_path: &Path) -> Result<(), String> {
+    if !snap_path.is_dir() {
+        return Err("Точка восстановления не найдена".to_owned());
+    }
+    let _ = fs::remove_dir_all(inst_dir.join("mods"));
+    let _ = fs::remove_dir_all(inst_dir.join("config"));
+    copy_dir_recursive(&snap_path.join("mods"), &inst_dir.join("mods")).map_err(|e| e.to_string())?;
+    copy_dir_recursive(&snap_path.join("config"), &inst_dir.join("config")).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+=== FILE: scheduler.rs ===
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub struct LaunchScheduler {
+    pub enabled: bool,
+    pub target_hour: u32,
+    pub target_min: u32,
+    pub last_fired_day: u64,
+}
+
+impl Default for LaunchScheduler {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            target_hour: 18,
+            target_min: 0,
+            last_fired_day: u64::MAX,
+        }
+    }
+}
+
+impl LaunchScheduler {
+    /// Возвращает (текущий_день, текущий_час, текущая_минута, текущая_секунда) по локальному времени (UTC+6)
+    pub fn local_hms() -> (u64, u32, u32, u32) {
+        let secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0)
+            + 6 * 3600;
+        let day = (secs.div_euclid(86400)) as u64;
+        let rem = secs.rem_euclid(86400) as u32;
+        (day, rem / 3600, (rem % 3600) / 60, rem % 60)
+    }
+
+    pub fn countdown_text(&self) -> String {
+        let (_, h, m, s) = Self::local_hms();
+        let now_sec = h * 3600 + m * 60 + s;
+        let tgt_sec = (self.target_hour % 24) * 3600 + (self.target_min % 60) * 60;
+        let diff = if tgt_sec >= now_sec {
+            tgt_sec - now_sec
+        } else {
+            86400 - now_sec + tgt_sec
+        };
+        format!("{:02}:{:02}:{:02}", diff / 3600, (diff % 3600) / 60, diff % 60)
+    }
+
+    /// Проверяет, не наступило ли время запуска. Возвращает true ровно один раз при срабатывании.
+    pub fn poll_should_launch(&mut self) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        let (day, h, m, _) = Self::local_hms();
+        if h == (self.target_hour % 24) && m == (self.target_min % 60) && self.last_fired_day != day {
+            self.last_fired_day = day;
+            self.enabled = false;
+            return true;
+        }
+        false
+    }
+}
+

@@ -456,3 +456,17 @@ mod tests {
         assert_eq!(classify_line("[12:00:00] [Render thread/INFO]: Loaded 42 mods"), LogLevel::Info);
     }
 }
+
+pub fn build_mod_graph(inst_dir: &Path) -> Vec<JarModNode> {
+    let mut nodes = Vec::new();
+    if let Ok(entries) = fs::read_dir(inst_dir.join("mods")) {
+        for e in entries.flatten() {
+            let p = e.path();
+            let fname = e.file_name().to_string_lossy().into_owned();
+            if p.is_file() && fname.ends_with(".jar") {
+                if let Some((node, _)) = inspect_jar_deep(&p, &fname) { nodes.push(node); }
+            }
+        }
+    }
+    nodes
+}

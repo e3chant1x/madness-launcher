@@ -45,10 +45,22 @@ impl MadnessLauncher {
  let gv_opt = if self.filter_by_selected { target_gv.as_deref() } else { None };
  let ld_opt = if self.filter_by_selected { target_ld } else { ModLoader::Vanilla };
 
- if ptype != "modpack"{
- ui.label(egui::RichText::new(format!("Modrinth • Сборка: {}", target_label)).strong());
- }
- crate::ios_toggle(ui, &mut self.filter_by_selected, format!("Фильтр под {} ({})", target_gv.as_deref().unwrap_or("-"), target_ld.label())).on_hover_text("Показывать только моды/паки, совместимые с версией Minecraft и загрузчиком активной сборки.");
+ let ac = self.vfx.accent();
+ egui::Frame::group(ui.style())
+     .fill(egui::Color32::from_rgb(18, 22, 30))
+     .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(ac.r(), ac.g(), ac.b(), 70)))
+     .corner_radius(egui::CornerRadius::same(10))
+     .show(ui, |ui| {
+         ui.horizontal_wrapped(|ui| {
+             if ptype != "modpack" {
+                 ui.colored_label(ac, egui::RichText::new(format!("◆ Modrinth • {}", target_label)).strong());
+                 ui.separator();
+             }
+             crate::ios_toggle(ui, &mut self.filter_by_selected, format!("Совместимость: {} ({})", target_gv.as_deref().unwrap_or("-"), target_ld.label()))
+                 .on_hover_text("Показывать только моды/паки, совместимые с версией Minecraft и загрузчиком активной сборки.");
+         });
+     });
+ ui.add_space(4.0);
 
  let mut trigger_search: Option<usize> = None;
  ui.horizontal(|ui| {
@@ -82,12 +94,16 @@ impl MadnessLauncher {
  });
  ui.separator();
 
- let items = match ptype {
+ let mut items = match ptype {
  "mod"=> self.mod_results.clone(),
  "resourcepack"=> self.rp_results.clone(),
  "shader"=> self.shader_results.clone(),
  _ => self.pack_results.clone(),
  };
+ let q_now = match ptype { "mod" => &self.search_query, "resourcepack" => &self.rp_query, "shader" => &self.shader_query, _ => &self.pack_query };
+ if !q_now.trim().is_empty() {
+     items.sort_by_key(|it| std::cmp::Reverse(crate::qol::fuzzy_score(q_now, &it.title).unwrap_or(-1000)));
+ }
  const MODRINTH_WEB_HOST: &str = "modrinth.com";
  let web_host = MODRINTH_WEB_HOST;
  let installed_ids: std::collections::HashSet<String> = if ptype == "mod"{
@@ -111,29 +127,22 @@ impl MadnessLauncher {
  .fill(egui::Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 14));
  }
  card_frame.show(ui, |ui| {
+ ui.set_width((ui.available_width() - 6.0).max(200.0));
  ui.horizontal(|ui| {
- let mut drew_icon = false;
- if let Some(icon) = &item.icon_url {
- if let Some(src) = self.icons.get_or_fetch(ui.ctx(), icon, &self.proxy_url) {
- ui.add(egui::Image::new(src).max_size(egui::vec2(48.0, 48.0)).corner_radius(8.0));
- drew_icon = true;
- }
- }
- if !drew_icon {
- let (ph_rect, _) = ui.allocate_exact_size(egui::vec2(48.0, 48.0), egui::Sense::hover());
- ui.painter().rect_filled(ph_rect, 8.0, egui::Color32::from_rgb(38, 44, 56));
+ let icon_src = item.icon_url.as_deref().and_then(|u| self.icons.get_or_fetch(ui.ctx(), u, &self.proxy_url));
  let ch = item.title.chars().next().unwrap_or('M').to_uppercase().to_string();
- ui.painter().text(ph_rect.center(), egui::Align2::CENTER_CENTER, ch, egui::FontId::proportional(20.0), egui::Color32::from_rgb(160, 175, 195));
- }
- ui.vertical(|ui| {
+ crate::vfx::glowing_icon(ui, &mut self.vfx, icon_src, &ch, 48.0, dom_col);
+ let text_max_w = (ui.available_width() - 220.0).max(160.0);
+ ui.allocate_ui_with_layout(egui::vec2(text_max_w, 54.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+ ui.set_max_width(text_max_w);
  ui.horizontal(|ui| {
- let title_btn = egui::Button::new(egui::RichText::new(&item.title).size(15.0).strong().color(egui::Color32::from_rgb(100, 220, 255))).frame(false);
+ let title_btn = egui::Button::new(egui::RichText::new(&item.title).size(14.5).strong().color(egui::Color32::from_rgb(100, 220, 255))).frame(false);
  if ui.add(title_btn).clicked() {
  let _ = open::that(format!("{}://{}/{}/{}", "https", web_host, item.project_type, item.slug));
  }
- ui.label(format!("• {}", item.downloads));
+ ui.label(egui::RichText::new(format!("• {}", item.downloads)).weak().small());
  });
- ui.label(&item.description);
+ ui.add(egui::Label::new(egui::RichText::new(&item.description).small().color(egui::Color32::from_rgb(195, 202, 215))).wrap());
  });
 
  ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -144,7 +153,7 @@ impl MadnessLauncher {
 
  if ptype == "modpack"{
  let is_busy = self.progress.lock().unwrap_or_else(|e| e.into_inner()).active;
- if ui.add_enabled(!is_busy, egui::Button::new("Установить сборку")).clicked() {
+ if ui.add_enabled(!is_busy, egui::Button::new("Установить").small()).clicked() {
  {
  let mut p = self.progress.lock().unwrap_or_else(|e| e.into_inner());
  p.active = true; p.done = 0; p.total = 0;
@@ -155,7 +164,7 @@ impl MadnessLauncher {
  } else if {
  let is_inst = installed_ids.contains(&item.project_id);
  let btn_lbl = if is_inst { "Установлен"} else { "Скачать"};
- ui.add_enabled(!is_cat_busy, egui::Button::new(btn_lbl)).clicked()
+ ui.add_enabled(!is_cat_busy, egui::Button::new(btn_lbl).small()).clicked()
  } {
  catalog_async::spawn_download(Arc::clone(&self.catalog_task), self.api_host.clone(), item.clone(), chosen_ver, gv_opt.map(str::to_owned), ld_opt, self.proxy_url.clone(), target_dir.clone(), ptype == "mod");
  }
@@ -163,7 +172,7 @@ impl MadnessLauncher {
  {
  if let Some(ref ver_list) = cached_vers {
  let cur_lbl = ver_list.get(sel_ver_idx).map(|v| v.version_number.as_str()).unwrap_or("Авто");
- egui::ComboBox::from_id_salt(&cache_key).selected_text(cur_lbl).width(115.0).show_ui(ui, |ui| {
+ egui::ComboBox::from_id_salt(&cache_key).selected_text(cur_lbl).width(95.0).show_ui(ui, |ui| {
  for (i, rv) in ver_list.iter().enumerate() {
  if ui.selectable_label(i == sel_ver_idx, format!("{} ({})", rv.version_number, rv.name)).clicked() {
  self.selected_catalog_ver.insert(cache_key.clone(), i);

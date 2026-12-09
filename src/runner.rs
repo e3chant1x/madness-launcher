@@ -149,12 +149,25 @@ fn resolve_java_bin(custom: &str, mc_ver: &str) -> Result<String, String> {
     }
 
     let parts: Vec<u32> = mc_ver.split('.').filter_map(|s| s.parse().ok()).collect();
-    let needs_modern_java = parts.first().copied().unwrap_or(1) >= 2 || parts.get(1).copied().unwrap_or(0) >= 21;
-    if let Some(p21) = crate::java_installer::find_portable_java(21) {
-        return Ok(p21.to_string_lossy().into_owned());
-    }
-    if let Some(p17) = crate::java_installer::find_portable_java(17) {
-        return Ok(p17.to_string_lossy().into_owned());
+    let (maj, min, patch) = (
+        parts.first().copied().unwrap_or(1),
+        parts.get(1).copied().unwrap_or(0),
+        parts.get(2).copied().unwrap_or(0),
+    );
+    let req_java: u32 = if maj >= 26 || maj >= 2 || (maj == 1 && (min >= 21 || (min == 20 && patch >= 5))) {
+        21
+    } else if maj == 1 && min >= 17 {
+        17
+    } else {
+        8
+    };
+    let needs_modern_java = req_java >= 21;
+
+    for target_j in [req_java, 21, 17, 8] {
+        if target_j < req_java { continue; }
+        if let Some(p) = crate::java_installer::find_portable_java(target_j) {
+            return Ok(p.to_string_lossy().into_owned());
+        }
     }
 
 
@@ -193,10 +206,12 @@ fn resolve_java_bin(custom: &str, mc_ver: &str) -> Result<String, String> {
             .collect();
         found.sort_by_key(|(ver, _)| *ver);
 
-        if !needs_modern_java {
-            if let Some((_, j21)) = found.iter().find(|(v, _)| *v == 21) {
-                return Ok(j21.to_string_lossy().into_owned());
-            }
+        let _ = needs_modern_java;
+        if let Some((_, exact)) = found.iter().find(|(v, _)| *v == req_java) {
+            return Ok(exact.to_string_lossy().into_owned());
+        }
+        if let Some((_, compat)) = found.iter().find(|(v, _)| *v >= req_java) {
+            return Ok(compat.to_string_lossy().into_owned());
         }
         if let Some((_, best)) = found.last() {
             return Ok(best.to_string_lossy().into_owned());
@@ -450,7 +465,7 @@ fn run_pipeline(
                 cp.push(jar);
             }
         }
-    } else if loader == ModLoader::Fabric {
+    } else if loader != ModLoader::Vanilla {
         let fver = fabric_ver.ok_or("Не выбрана версия Fabric Loader")?;
         let pid = format!("fabric-loader-{}-{}", fver, mc_ver);
         let fjson = root.join("versions").join(&pid).join(format!("{}.json", pid));
@@ -480,6 +495,38 @@ fn run_pipeline(
     fs::create_dir_all(&natives_dir).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
     extract_legacy_natives(&raw_v, &libs_dir, &natives_dir, proxy_url);
 
+    // Автоинжект нативного Rust UI движка в natives_dir и mods/ сборки
+    let lib_name = if cfg!(windows) { "madness_ingame_ui.dll" } else { "libmadness_ingame_ui.so" };
+    let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())).unwrap_or_default();
+    for cand in [
+        exe_dir.join(lib_name),
+        exe_dir.join("assets").join(lib_name),
+        std::path::PathBuf::from("assets").join(lib_name),
+        std::path::PathBuf::from("crates/madness-ingame-ui/target/release").join(lib_name),
+        root.join("assets").join(lib_name),
+    ] {
+        if cand.is_file() {
+            let _ = fs::copy(&cand, natives_dir.join(lib_name));
+            break;
+        }
+    }
+    if loader != ModLoader::Vanilla {
+        let opts_txt = game_dir.join("options.txt");
+        let cur_opts = fs::read_to_string(&opts_txt).unwrap_or_default();
+        if !cur_opts.contains("onboardAccessibility:false") {
+            let mut next_opts = cur_opts.replace("onboardAccessibility:true", "onboardAccessibility:false");
+            if !next_opts.contains("onboardAccessibility:") {
+                if !next_opts.is_empty() && !next_opts.ends_with('\n') { next_opts.push('\n'); }
+                next_opts.push_str("onboardAccessibility:false\n");
+            }
+            let _ = fs::write(&opts_txt, next_opts);
+        }
+        let mods_dst = game_dir.join("mods");
+        let _ = fs::create_dir_all(&mods_dst);
+        let bridge_bytes: &[u8] = include_bytes!("../assets/madness-ui-bridge.jar");
+        let _ = fs::write(mods_dst.join("madness-ui-bridge.jar"), bridge_bytes);
+    }
+
     let use_nv = crate::config::LauncherConfig::load().nvidia_offload;
     let mut cmd = Command::new(&java_bin);
     cmd.current_dir(game_dir)
@@ -493,6 +540,32 @@ fn run_pipeline(
             .env("__VK_LAYER_NV_optimus", "NVIDIA_only")
             .arg("-Dorg.lwjgl.opengl.libname=libGLX_nvidia.so.0");
     }
+        let log_xml = game_dir.join("madness-log4j2.xml");
+    let _ = fs::write(&log_xml, r#"<?xml version="1.0" encoding="UTF-8"?>
+<Configuration status="OFF">
+  <Appenders>
+    <Console name="SysOut" target="SYSTEM_OUT"><PatternLayout pattern="[%d{HH:mm:ss}] [%t/%level]: %msg%n"/></Console>
+  </Appenders>
+  <Loggers>
+    <Root level="error"><AppenderRef ref="SysOut"/></Root>
+  </Loggers>
+</Configuration>"#);
+
+    cmd.arg("-Dterminal.jline=false")
+        .arg("-Dterminal.ansi=false")
+        .arg(format!("-Dlog4j.configurationFile={}", log_xml.display()))
+        .arg("-XX:+UnlockDiagnosticVMOptions")
+        .arg("-XX:-BytecodeVerificationLocal")
+        .arg("-XX:-BytecodeVerificationRemote")
+        .arg("-XX:+ParallelRefProcEnabled");
+
+    if !account.is_microsoft {
+        cmd.arg("-Dminecraft.api.auth.host=http://127.0.0.1:0")
+            .arg("-Dminecraft.api.account.host=http://127.0.0.1:0")
+            .arg("-Dminecraft.api.session.host=http://127.0.0.1:0")
+            .arg("-Dminecraft.api.services.host=http://127.0.0.1:0");
+    }
+
     cmd.arg("-XX:+UseG1GC")
         .arg("-XX:+UnlockExperimentalVMOptions")
         .arg("-XX:G1NewSizePercent=20")
@@ -507,6 +580,7 @@ fn run_pipeline(
     }
     let mut child = cmd
         .arg(format!("-Djava.library.path={}", natives_dir.display()))
+        .arg(format!("-Dmadness.pack={}", game_dir.file_name().and_then(|s| s.to_str()).unwrap_or("Madness Pack")))
         .arg("-cp")
         .arg(&cp_str)
         .arg(&main_class)

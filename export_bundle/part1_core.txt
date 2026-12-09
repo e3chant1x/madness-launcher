@@ -1,0 +1,1376 @@
+=== FILE: main.rs ===
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![allow(dead_code)]
+
+mod audio;
+mod bytecode_patcher;
+mod local_server;
+mod schematic_viewer;
+mod discord_rpc;
+mod social_sync;
+mod cas;
+mod graph_ui;
+mod hud;
+mod qol;
+mod backup;
+mod panorama;
+mod scheduler;
+mod settings_ui;
+mod snow;
+mod vfx;
+mod conflict_solver;
+mod mod_updater;
+mod crash_analyzer;
+mod deps_resolver;
+mod errors;
+mod logs;
+mod catalog_async;
+mod ui_catalog;
+mod config;
+mod mod_versions;
+mod instances;
+mod mrpack;
+mod mrpack_export;
+mod neoforge;
+mod auth;
+mod icons;
+mod java_installer;
+mod api;
+mod runner;
+mod ui;
+
+use api::{FabricLoaderEntry, McVersionEntry, ModLoader, ModProject};
+use eframe::egui;
+use auth::{Account, AuthFlowState};
+use icons::IconCache;
+use instances::Instance;
+use runner::LaunchProgress;
+use mod_versions::RemoteModVersion;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+#[derive(PartialEq, Clone, Copy)]
+pub enum Tab {
+    UnofficialPorts,
+    QuickLaunch,
+    Instances,
+    Play,
+    Mods,
+    Modpacks,
+    ResourcePacks,
+    Shaders,
+    InstMods,
+    Graph,
+    Tools,
+    Logs,
+    Settings,
+}
+
+#[derive(Default)]
+pub struct AsyncBootState {
+    pub versions: Option<Vec<McVersionEntry>>,
+    pub fabric: Option<Vec<FabricLoaderEntry>>,
+    pub instances: Option<Vec<Instance>>,
+    pub status: Option<String>,
+}
+
+pub struct MadnessLauncher {
+    pub tab: Tab,
+    pub menu_open: bool,
+    pub nav_pill_y: f32,
+    pub account: Account,
+    pub offline_input: String,
+    pub auth_flow: Arc<Mutex<AuthFlowState>>,
+    pub ram_gb: u32,
+    pub nvidia_offload: bool,
+    pub allow_unofficial_ports: bool,
+    pub port_query: String,
+    pub inst_icon_input: String,
+    pub mrpack_ver_input: String,
+    pub cat_page: HashMap<String, usize>,
+    pub cat_total: HashMap<String, usize>,
+    pub cat_sort: String,
+    pub crash_diagnosis: Option<crash_analyzer::CrashDiagnosis>,
+    pub inst_conflicts: Vec<conflict_solver::ModConflict>,
+    pub inst_conflicts_key: String,
+    pub mod_updater: Arc<Mutex<mod_updater::ModUpdaterState>>,
+    pub java_installer: Arc<Mutex<java_installer::JavaInstallState>>,
+    pub boot_state: Arc<Mutex<AsyncBootState>>,
+    pub cas_saved_label: String,
+    pub java_path: String,
+    pub api_host: String,
+    pub ms_client_id: String,
+    pub jvm_dir: String,
+    pub proxy_url: String,
+    pub status: String,
+    pub error_modal: Option<String>,
+    pub last_err_shown: String,
+    pub mc_versions: Vec<McVersionEntry>,
+    pub selected_idx: usize,
+    pub only_releases: bool,
+    pub loader: ModLoader,
+    pub fabric_loaders: Vec<FabricLoaderEntry>,
+    pub fabric_idx: usize,
+    pub search_query: String,
+    pub pack_query: String,
+    pub rp_query: String,
+    pub shader_query: String,
+    pub filter_by_selected: bool,
+    pub mod_results: Vec<ModProject>,
+    pub pack_results: Vec<ModProject>,
+    pub rp_results: Vec<ModProject>,
+    pub shader_results: Vec<ModProject>,
+    pub selected_catalog_ver: HashMap<String, usize>,
+    pub progress: Arc<Mutex<LaunchProgress>>,
+    pub logs: logs::SharedLogs,
+    pub instances: Vec<Instance>,
+    pub selected_instance: usize,
+    pub editing_instance: Option<usize>,
+    pub mod_versions_cache: HashMap<String, Vec<RemoteModVersion>>,
+    pub catalog_task: Arc<Mutex<catalog_async::CatalogTaskState>>,
+    pub new_inst_name: String,
+    pub icons: IconCache,
+    pub vfx: vfx::VfxEngine,
+    pub panorama: panorama::PanoramaState,
+    pub scheduler: scheduler::LaunchScheduler,
+    pub audio: audio::AudioEngine,
+    pub discord: discord_rpc::DiscordRpc,
+    pub github_token: String,
+    pub share_code_input: String,
+    pub hw_metrics: Arc<Mutex<hud::HardwareMetrics>>,
+    pub dep_graph: graph_ui::DependencyGraphState,
+    pub local_srv: Arc<Mutex<local_server::LocalServerState>>,
+    pub schem_view: schematic_viewer::SchematicViewerState,
+}
+
+fn apply_madness_theme(ctx: &egui::Context) {
+    ctx.set_theme(egui::Theme::Dark);
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert("madness_jb".to_owned(), std::sync::Arc::new(egui::FontData::from_static(include_bytes!("../assets/JetBrainsMono-Regular.ttf"))));
+    fonts.families.entry(egui::FontFamily::Proportional).or_default().insert(0, "madness_jb".to_owned());
+    fonts.families.entry(egui::FontFamily::Monospace).or_default().insert(0, "madness_jb".to_owned());
+    ctx.set_fonts(fonts);
+    vfx::sync_theme_visuals(ctx, &vfx::VfxEngine::default());
+}
+
+impl Default for MadnessLauncher {
+    fn default() -> Self {
+        let cfg = config::LauncherConfig::load();
+        let app = Self {
+            allow_unofficial_ports: cfg.allow_unofficial_ports,
+            port_query: String::new(),
+            inst_icon_input: String::new(),
+            mrpack_ver_input: "1.0.0".to_owned(),
+            cat_page: HashMap::new(),
+            cat_total: HashMap::new(),
+            cat_sort: "downloads".to_owned(),
+            crash_diagnosis: None,
+            inst_conflicts: Vec::new(),
+            inst_conflicts_key: String::new(),
+            mod_updater: Arc::new(Mutex::new(mod_updater::ModUpdaterState::default())),
+            java_installer: Arc::new(Mutex::new(java_installer::JavaInstallState::default())),
+            error_modal: None,
+            nav_pill_y: 0.0,
+            last_err_shown: String::new(),
+            catalog_task: Arc::new(Mutex::new(catalog_async::CatalogTaskState::default())),
+            tab: Tab::QuickLaunch,
+            menu_open: true,
+            account: Account::load_or_offline("Madness"),
+            offline_input: Account::load_or_offline("Madness").username,
+            auth_flow: Arc::new(Mutex::new(AuthFlowState::default())),
+            ram_gb: cfg.ram_gb,
+            nvidia_offload: cfg.nvidia_offload,
+            java_path: cfg.java_path,
+            api_host: cfg.api_host,
+            ms_client_id: cfg.ms_client_id,
+            jvm_dir: cfg.jvm_dir,
+            proxy_url: cfg.proxy_url,
+            status: "Готов к работе!".to_owned(),
+            mc_versions: Vec::new(),
+            selected_idx: 0,
+            only_releases: true,
+            loader: ModLoader::Fabric,
+            fabric_loaders: Vec::new(),
+            fabric_idx: 0,
+            search_query: "sodium".to_owned(),
+            pack_query: "fabulously optimized".to_owned(),
+            rp_query: "faithful".to_owned(),
+            shader_query: "complementary".to_owned(),
+            filter_by_selected: true,
+            mod_results: Vec::new(),
+            pack_results: Vec::new(),
+            rp_results: Vec::new(),
+            shader_results: Vec::new(),
+            selected_catalog_ver: HashMap::new(),
+            progress: Arc::new(Mutex::new(LaunchProgress::default())),
+            logs: Arc::new(Mutex::new(logs::LogStore::default())),
+            instances: Vec::new(),
+            selected_instance: 0,
+            editing_instance: None,
+            mod_versions_cache: HashMap::new(),
+            new_inst_name: "My Fabric Pack".to_owned(),
+            icons: IconCache::default(),
+            panorama: panorama::PanoramaState::default(),
+            scheduler: scheduler::LaunchScheduler::default(),
+            vfx: {
+                let mut v = vfx::VfxEngine::default();
+                let all = vfx::MadnessThemeId::ALL;
+                v.theme_id = all[cfg.theme_idx % all.len()];
+                v.show_orbs = cfg.show_orbs;
+                v.show_grid = cfg.show_grid;
+                v.show_particles = cfg.show_particles;
+                v.orb_speed = cfg.orb_speed.clamp(0.2, 2.5);
+                v
+            },
+            audio: audio::AudioEngine::default(),
+            discord: discord_rpc::DiscordRpc::default(),
+            github_token: cfg.github_token,
+            share_code_input: String::new(),
+            hw_metrics: hud::spawn_hardware_monitor(),
+            dep_graph: graph_ui::DependencyGraphState::default(),
+            local_srv: Arc::new(Mutex::new(local_server::LocalServerState::new())),
+            schem_view: schematic_viewer::SchematicViewerState::default(),
+            boot_state: Arc::new(Mutex::new(AsyncBootState::default())),
+            cas_saved_label: {
+                let (cnt, b) = cas::cas_dedup_stats();
+                format!("CAS: сэкономлено {} ({} дубл.)", cas::format_bytes_human(b), cnt)
+            },
+        };
+        let boot_ref = Arc::clone(&app.boot_state);
+        let proxy_bg = app.proxy_url.clone();
+        std::thread::spawn(move || {
+            let insts = instances::list_instances();
+            if let Ok(mut st) = boot_ref.lock() { st.instances = Some(insts); }
+            let vers = api::fetch_versions(&proxy_bg).unwrap_or_else(|_| vec![
+                McVersionEntry { id: "1.21.4".to_owned(), ver_type: "release".to_owned(), url: String::new() },
+                McVersionEntry { id: "1.21.1".to_owned(), ver_type: "release".to_owned(), url: String::new() },
+                McVersionEntry { id: "1.20.4".to_owned(), ver_type: "release".to_owned(), url: String::new() },
+                McVersionEntry { id: "1.20.1".to_owned(), ver_type: "release".to_owned(), url: String::new() },
+            ]);
+            let first_rel = vers.iter().find(|v| v.ver_type == "release").map(|v| v.id.clone()).unwrap_or_else(|| "1.21.4".to_owned());
+            let fab = api::fetch_fabric_loaders(&first_rel, &proxy_bg).unwrap_or_default();
+            if let Ok(mut st) = boot_ref.lock() {
+                st.status = Some(format!("Готово • версий MC: {}", vers.len()));
+                st.versions = Some(vers);
+                st.fabric = Some(fab);
+            }
+        });
+        app
+    }
+}
+
+impl MadnessLauncher {
+    pub fn current_mc(&self) -> Option<McVersionEntry> {
+        self.mc_versions.iter().filter(|v| !self.only_releases || v.ver_type == "release").nth(self.selected_idx).cloned()
+    }
+    pub fn refresh_fabric(&mut self) {
+        if self.loader != ModLoader::Fabric { return; }
+        if let Some(mc) = self.current_mc() {
+            if let Ok(list) = api::fetch_fabric_loaders(&mc.id, &self.proxy_url) {
+                self.fabric_loaders = list;
+                self.fabric_idx = 0;
+            }
+        }
+    }
+    pub fn help_hint(&self) -> Option<&'static str> {
+        if self.instances.is_empty() {
+            Some("Подсказка: создайте первую сборку во вкладке «Играть» или установите модпак во вкладке «Сборки».")
+        } else if self.active_instance().is_none() {
+            Some("Подсказка: кликните по сборке в списке, чтобы сделать её активной и управлять модами.")
+        } else { None }
+    }
+    fn poll_boot_state(&mut self, ctx: &egui::Context) {
+        let mut boot = self.boot_state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(insts) = boot.instances.take() { self.instances = insts; }
+        if let Some(vers) = boot.versions.take() { self.selected_idx = 0; self.mc_versions = vers; }
+        if let Some(fab) = boot.fabric.take() { self.fabric_loaders = fab; self.fabric_idx = 0; }
+        if let Some(msg) = boot.status.take() { self.status = msg; }
+        let pending = boot.instances.is_some() || boot.versions.is_some();
+        drop(boot);
+        if pending { ctx.request_repaint(); }
+    }
+}
+
+impl eframe::App for MadnessLauncher {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let is_busy_now = self.progress.lock().unwrap_or_else(|e| e.into_inner()).active;
+        self.vfx.update_and_paint_background(ui.ctx(), is_busy_now);
+        vfx::sync_theme_visuals(ui.ctx(), &self.vfx);
+        let theme_accent = self.vfx.accent();
+
+        if let Some(drop_msg) = qol::handle_dropped_jars(ui.ctx(), self.active_instance().as_ref(), &self.api_host, &self.proxy_url) {
+            self.status = drop_msg;
+            self.inst_conflicts_key.clear();
+            self.vfx.trigger_flash(0.6);
+            self.audio.play(audio::SfxEvent::Notify);
+        }
+        if self.vfx.sfx_enabled && ui.input(|i| i.pointer.any_click()) { self.audio.play(audio::SfxEvent::Click); }
+        self.poll_boot_state(ui.ctx());
+        if self.scheduler.enabled {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
+            if self.scheduler.poll_should_launch() {
+                if let Some(inst) = self.active_instance() {
+                    self.launch_instance(&inst, "⏰ Автозапуск по расписанию");
+                }
+            }
+        }
+
+        let mut flow_snap = self.auth_flow.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if flow_snap.active {
+            ui.ctx().request_repaint();
+            self.status = flow_snap.status.clone();
+        }
+        if let Some(new_acc) = flow_snap.result_account.take() {
+            self.account = new_acc;
+            self.status = format!("Аккаунт активирован: {} ({})", self.account.username, if self.account.is_microsoft { "Лицензия" } else { "Оффлайн" });
+            self.auth_flow.lock().unwrap_or_else(|e| e.into_inner()).result_account = None;
+        }
+
+        egui::Panel::top("top").show(ui, |ui| {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui.add(egui::Button::new(egui::RichText::new("☰").size(16.0))).clicked() {
+                    self.menu_open = !self.menu_open;
+                }
+                ui.heading(egui::RichText::new("MADNESS LAUNCHER").color(theme_accent));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let badge = if self.account.is_microsoft {
+                        egui::RichText::new("Лицензия").color(theme_accent).strong()
+                    } else {
+                        egui::RichText::new("Оффлайн").color(egui::Color32::from_rgb(255, 200, 70)).strong()
+                    };
+                    ui.label(badge);
+                    ui.separator();
+                    ui.label(egui::RichText::new(&self.account.username).strong());
+                });
+            });
+            ui.add_space(6.0);
+        });
+
+        if self.menu_open {
+            let compact_nav = ui.ctx().viewport_rect().width() < 900.0;
+            let side_w = if compact_nav { 58.0 } else { 184.0 };
+            egui::Panel::left("burger_menu").resizable(false).exact_size(side_w).show(ui, |ui| {
+                egui::Panel::bottom("burger_profile_footer")
+                    .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(4, 6)))
+                    .show(ui, |ui| {
+                        let bw = ui.available_width();
+                        if let Some(act_inst) = self.active_instance() {
+                            let is_busy_play = self.progress.lock().unwrap_or_else(|e| e.into_inner()).active;
+                            let play_lbl = if compact_nav { "▶".to_owned() } else { "▶  ИГРАТЬ".to_owned() };
+                            let side_play = egui::Button::new(
+                                egui::RichText::new(play_lbl).size(14.0).strong().color(egui::Color32::from_rgb(12, 16, 20))
+                            )
+                            .min_size(egui::vec2(bw, 36.0))
+                            .corner_radius(egui::CornerRadius::same(9))
+                            .fill(theme_accent);
+                            if ui.add_enabled(!is_busy_play, side_play)
+                                .on_hover_text(format!("Запустить «{}» ({})", act_inst.name, act_inst.mc_version))
+                                .clicked()
+                            {
+                                self.launch_instance(&act_inst, "Запуск сборки");
+                            }
+                            ui.add_space(6.0);
+                        }
+                        if compact_nav {
+                            ui.centered_and_justified(|ui| {
+                                let dot = if self.account.is_microsoft { theme_accent } else { egui::Color32::from_rgb(255, 200, 70) };
+                                ui.colored_label(dot, "●").on_hover_text(format!("Профиль: {}", self.account.username));
+                            });
+                        } else {
+                            egui::Frame::group(ui.style()).corner_radius(egui::CornerRadius::same(9)).show(ui, |ui| {
+                                ui.set_width((bw - 8.0).max(110.0));
+                                ui.horizontal(|ui| {
+                                    if let Some(src) = self.icons.get_or_fetch_crisp_head(ui.ctx(), &self.account.username, self.account.skin_url.as_deref(), &self.proxy_url) {
+                                        ui.add(
+                                            egui::Image::new(src)
+                                                .texture_options(egui::TextureOptions::NEAREST)
+                                                .fit_to_exact_size(egui::vec2(28.0, 28.0))
+                                                .corner_radius(4.0),
+                                        );
+                                    }
+                                    ui.strong(&self.account.username);
+                                });
+                                if self.account.is_microsoft {
+                                    ui.colored_label(theme_accent, "● Лицензия");
+                                } else {
+                                    ui.colored_label(egui::Color32::from_rgb(255, 200, 70), "● Оффлайн");
+                                    if ui.small_button("Войти →").clicked() { self.tab = Tab::Settings; }
+                                }
+                            });
+                        }
+                    });
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(4, 6)))
+                    .show(ui, |ui| {
+                        egui::ScrollArea::vertical().id_salt("side_nav_scroll").auto_shrink([false, false]).show(ui, |ui| {
+                            let game_items = [(Tab::QuickLaunch, "▶", "Играть"), (Tab::Instances, "📦", "Сборки")];
+                            let content_items = [(Tab::Mods, "🧩", "Моды"), (Tab::Modpacks, "🗂", "Модпаки"), (Tab::ResourcePacks, "🎨", "Ресурспаки"), (Tab::Shaders, "✨", "Шейдеры"), (Tab::InstMods, "🔧", "Моды сборки")];
+                            let mut sys_items = vec![(Tab::Graph, "🕸", "Граф"), (Tab::Tools, "🌐", "Сервер & 3D")];
+                            if self.allow_unofficial_ports { sys_items.push((Tab::UnofficialPorts, "🔌", "Порты (Риск)")); }
+                            sys_items.push((Tab::Logs, "📜", "Логи"));
+                            sys_items.push((Tab::Settings, "⚙", "Настройки"));
+
+                            let groups: [(&str, &[(Tab, &str, &str)]); 3] = [("ИГРА", &game_items), ("КОНТЕНТ", &content_items), ("СИСТЕМА", &sys_items)];
+                            let btn_w = ui.available_width();
+                            let mut item_rects = Vec::new();
+                            let mut target_y = None;
+
+                            for (g_idx, (cat, list)) in groups.iter().enumerate() {
+                                if g_idx > 0 { ui.add_space(6.0); }
+                                if !compact_nav {
+                                    ui.label(egui::RichText::new(*cat).size(9.5).monospace().color(egui::Color32::from_rgb(115, 130, 155)));
+                                    ui.add_space(2.0);
+                                }
+                                for &(t, icon, title) in *list {
+                                    let selected = self.tab == t;
+                                    let (rect, resp) = ui.allocate_exact_size(egui::vec2(btn_w, 30.0), egui::Sense::click());
+                                    if selected { target_y = Some(rect.min.y); }
+                                    if resp.hovered() && !selected {
+                                        ui.painter().rect_filled(rect, 7.0, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 14));
+                                    }
+                                    let label = if compact_nav { icon.to_owned() } else { format!("{} {}", icon, title) };
+                                    item_rects.push((rect, label, selected));
+                                    self.vfx.snow.add_ledge(rect);
+                            let resp = if compact_nav { resp.on_hover_text(title) } else { resp };
+                                    if resp.clicked() { self.tab = t; }
+                                    ui.add_space(2.0);
+                                }
+                            }
+
+                            if let Some(ty) = target_y {
+                                if self.nav_pill_y <= 1.0 { self.nav_pill_y = ty; }
+                                else if (ty - self.nav_pill_y).abs() > 0.5 { self.nav_pill_y += (ty - self.nav_pill_y) * 0.25; ui.ctx().request_repaint(); }
+                                else { self.nav_pill_y = ty; }
+                                if let Some((first_rect, _, _)) = item_rects.first() {
+                                    let pill_rect = egui::Rect::from_min_size(egui::pos2(first_rect.min.x, self.nav_pill_y), egui::vec2(btn_w, 30.0));
+                                    ui.painter().rect_filled(pill_rect, 7.0, egui::Color32::from_rgba_unmultiplied(theme_accent.r(), theme_accent.g(), theme_accent.b(), 38));
+                                    ui.painter().rect_stroke(pill_rect, 7.0, egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(theme_accent.r(), theme_accent.g(), theme_accent.b(), 145)), egui::StrokeKind::Inside);
+                                }
+                            }
+
+                            for (rect, label, selected) in item_rects {
+                                let txt_color = if selected { theme_accent } else { egui::Color32::from_rgb(210, 218, 232) };
+                                let align = if compact_nav { egui::Align2::CENTER_CENTER } else { egui::Align2::LEFT_CENTER };
+                                let pos = if compact_nav { rect.center() } else { egui::pos2(rect.min.x + 10.0, rect.center().y) };
+                                ui.painter().text(pos, align, label, egui::FontId::proportional(13.0), txt_color);
+                            }
+                        });
+                    });
+            });
+        }
+
+        let prog_snap = self.progress.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if prog_snap.active { ui.ctx().request_repaint(); self.status = prog_snap.message.clone(); }
+        else if !prog_snap.message.is_empty() {
+            self.status = prog_snap.message.clone();
+            self.instances = instances::list_instances();
+            self.vfx.trigger_flash(0.75);
+            self.audio.play(audio::SfxEvent::Notify);
+            if let Ok(mut p) = self.progress.lock() { p.message.clear(); }
+        }
+
+        egui::Panel::bottom("bottom").show(ui, |ui| {
+            self.vfx.snow.add_ledge(ui.max_rect());
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(&self.status);
+                if !prog_snap.active {
+                    if let Some(hint) = self.help_hint() { ui.separator(); ui.label(egui::RichText::new(hint).weak().small()); }
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let (has_tracks, is_playing, muted, track_title) = {
+                        let st = self.audio.state.lock().unwrap_or_else(|e| e.into_inner());
+                        let title = st.playlist.get(st.current_idx).map(|t| t.title.clone()).unwrap_or_else(|| "Нет треков".to_owned());
+                        (!st.playlist.is_empty(), st.is_playing, st.muted, title)
+                    };
+                    if has_tracks {
+                        if ui.small_button(if muted { "🔇" } else { "🔊" }).on_hover_text("Звук вкл/выкл").clicked() {
+                            self.audio.toggle_mute();
+                        }
+                        if ui.small_button("⏭").on_hover_text("Следующий трек").clicked() {
+                            self.audio.next_track();
+                        }
+                        if ui.small_button(if is_playing { "⏸" } else { "▶" }).on_hover_text("Пауза / Воспроизвести").clicked() {
+                            self.audio.toggle_play_pause();
+                        }
+                        if ui.small_button("⏮").on_hover_text("Предыдущий трек").clicked() {
+                            self.audio.prev_track();
+                        }
+                        let short: String = track_title.chars().take(24).collect();
+                        ui.label(egui::RichText::new(format!("🎵 {}", short)).small().color(theme_accent));
+                    }
+                });
+            });
+            if prog_snap.active && prog_snap.total > 0 {
+                let ratio = prog_snap.done as f32 / prog_snap.total as f32;
+                vfx::liquid_progress_bar(ui, ratio, prog_snap.done, prog_snap.total, &prog_snap.message);
+            }
+            ui.add_space(4.0);
+        });
+
+        egui::CentralPanel::default().frame(egui::Frame::NONE.inner_margin(16.0)).show(ui, |ui| match self.tab {
+            Tab::QuickLaunch => self.render_launch_screen(ui),
+            Tab::Play => self.render_play(ui),
+            Tab::Instances => self.render_instances(ui),
+            Tab::Mods => self.render_catalog(ui, "mod"),
+            Tab::Modpacks => self.render_catalog(ui, "modpack"),
+            Tab::ResourcePacks => self.render_catalog(ui, "resourcepack"),
+            Tab::Shaders => self.render_catalog(ui, "shader"),
+            Tab::InstMods => self.render_inst_mods(ui),
+            Tab::Graph => self.render_graph(ui),
+            Tab::Tools => self.render_tools(ui),
+            Tab::Logs => self.render_logs_screen(ui),
+            Tab::UnofficialPorts => self.render_unofficial_ports(ui),
+            Tab::Settings => self.render_settings(ui),
+        });
+        hud::render_hud_overlay(ui.ctx(), &self.hw_metrics, self.vfx.show_hw_hud, theme_accent, self.vfx.hw_hud_top);
+        self.vfx.paint_foreground_fx(ui.ctx());
+        if self.vfx.custom_cursor { vfx::paint_custom_cursor(ui.ctx(), theme_accent); }
+    }
+}
+
+pub fn build_lightning_icon() -> egui::IconData {
+    let size = 32usize;
+    let mut rgba = vec![0u8; size * size * 4];
+    for idx in (0..rgba.len()).step_by(4) { rgba[idx] = 24; rgba[idx + 1] = 28; rgba[idx + 2] = 36; rgba[idx + 3] = 255; }
+    egui::IconData { rgba, width: size as u32, height: size as u32 }
+}
+
+pub fn ios_toggle(ui: &mut egui::Ui, on: &mut bool, label: impl Into<egui::WidgetText>) -> egui::Response {
+    ui.horizontal(|ui| {
+        let (rect, mut response) = ui.allocate_exact_size(egui::vec2(38.0, 20.0), egui::Sense::click());
+        if response.clicked() { *on = !*on; response.mark_changed(); }
+        let how_on = ui.ctx().animate_bool_with_time(response.id, *on, 0.08);
+        let bg = egui::lerp(egui::Rgba::from_rgb(0.24, 0.26, 0.30)..=egui::Rgba::from_rgb(0.11, 0.85, 0.42), how_on);
+        let radius = rect.height() * 0.5;
+        ui.painter().rect_filled(rect, radius, bg);
+        ui.painter().circle_filled(egui::pos2(egui::lerp((rect.left() + radius)..=(rect.right() - radius), how_on), rect.center().y), radius - 2.5, egui::Color32::WHITE);
+        ui.label(label);
+        response
+    }).inner
+}
+
+fn main() -> eframe::Result<()> {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default().with_inner_size([960.0, 620.0]).with_icon(std::sync::Arc::new(build_lightning_icon())),
+        ..Default::default()
+    };
+    eframe::run_native("Madness Launcher v2.0", options, Box::new(|cc| {
+        egui_extras::install_image_loaders(&cc.egui_ctx);
+        apply_madness_theme(&cc.egui_ctx);
+        Ok(Box::new(MadnessLauncher::default()))
+    }))
+}
+
+=== FILE: config.rs ===
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::PathBuf;
+
+pub const DEFAULT_MS_CLIENT_ID: &str = "00000000402b5328";
+pub const DEFAULT_OFFLINE_NICK: &str = "Player";
+pub const DEFAULT_JVM_DIR: &str = "/usr/lib/jvm";
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(default)]
+pub struct LauncherConfig {
+    pub ram_gb: u32,
+    pub nvidia_offload: bool,
+    #[serde(default)]
+    pub allow_unofficial_ports: bool,
+    pub java_path: String,
+    pub jvm_dir: String,
+    pub proxy_url: String,
+    pub ms_client_id: String,
+    pub default_offline_nick: String,
+    pub api_host: String,
+ #[serde(default)]
+ pub github_token: String,
+ #[serde(default)]
+ pub theme_idx: usize,
+ #[serde(default = "default_true")]
+ pub show_orbs: bool,
+ #[serde(default = "default_true")]
+ pub show_grid: bool,
+ #[serde(default = "default_true")]
+ pub show_particles: bool,
+ #[serde(default = "default_orb_speed")]
+ pub orb_speed: f32,
+}
+
+fn default_true() -> bool { true }
+fn default_orb_speed() -> f32 { 1.0 }
+
+impl Default for LauncherConfig {
+    fn default() -> Self {
+        let env_proxy = std::env::var("ALL_PROXY")
+            .or_else(|_| std::env::var("HTTPS_PROXY"))
+            .unwrap_or_default();
+        Self {
+            ram_gb: 4,
+            nvidia_offload: false,
+            allow_unofficial_ports: false,
+            java_path: String::new(),
+            jvm_dir: DEFAULT_JVM_DIR.to_owned(),
+            proxy_url: env_proxy,
+            ms_client_id: DEFAULT_MS_CLIENT_ID.to_owned(),
+            default_offline_nick: DEFAULT_OFFLINE_NICK.to_owned(),
+            api_host: ["api", "modrinth", "com"].join("."),
+ github_token: String::new(),
+ theme_idx: 0,
+ show_orbs: true,
+ show_grid: true,
+ show_particles: true,
+ orb_speed: 1.0,
+        }
+    }
+}
+
+pub fn config_path() -> PathBuf {
+    if let Some(proj) = directories::ProjectDirs::from("com", "e3chant1x", "madness-launcher") {
+        return proj.config_dir().join("config.json");
+    }
+    let home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).unwrap_or_else(|_| ".".to_owned());
+    PathBuf::from(home).join(".config/madness-launcher/config.json")
+}
+
+impl LauncherConfig {
+    pub fn load() -> Self {
+        let path = config_path();
+        if let Ok(raw) = fs::read_to_string(&path) {
+            if let Ok(cfg) = serde_json::from_str::<LauncherConfig>(&raw) {
+                return cfg;
+            }
+        }
+        Self::default()
+    }
+
+    pub fn save(&self) -> Result<(), String> {
+        let path = config_path();
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+        }
+        let json = serde_json::to_string_pretty(self).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+        fs::write(&path, &json).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+        }
+        Ok(())
+    }
+}
+
+=== FILE: errors.rs ===
+use std::fmt;
+
+#[derive(Debug, Clone)]
+pub enum LauncherError {
+    Network(String),
+    ProxyInvalid(String),
+    HashMismatch,
+    JavaNotFound,
+    NoSuchVersion,
+    AuthFailed(String),
+    PathTraversal,
+    DiskFull,
+    PermissionDenied,
+    ModVersionNotFound,
+    Io(String),
+    Other(String),
+}
+
+impl LauncherError {
+    pub fn human_message(&self) -> &'static str {
+        match self {
+            LauncherError::Network(_) => "Нет интернета или сервер не отвечает. Проверь подключение и прокси.",
+            LauncherError::ProxyInvalid(_) => "Неверный формат прокси. Проверь адрес в настройках.",
+            LauncherError::HashMismatch => "Файл скачался битым. Попробуй скачать ещё раз.",
+            LauncherError::JavaNotFound => "Не найдена Java. Установи Java 21 или укажи путь в настройках.",
+            LauncherError::NoSuchVersion => "Такой версии нет у Mojang. Выбери другую.",
+            LauncherError::AuthFailed(_) => "Не удалось войти. Проверь, куплен ли Minecraft на этом аккаунте.",
+            LauncherError::PathTraversal => "Ошибка безопасности архива. Файл повреждён.",
+            LauncherError::DiskFull => "На диске нет места. Освободи немного памяти.",
+            LauncherError::PermissionDenied => "Нет прав на запись файла. Проверь права папки.",
+            LauncherError::ModVersionNotFound => "Подходящая версия файла не найдена под твою сборку.",
+            LauncherError::Io(_) => "Ошибка чтения или записи файла на диске.",
+            LauncherError::Other(_) => "Не удалось выполнить операцию. Подробности во вкладке «Логи».",
+        }
+    }
+
+    pub fn technical_details(&self) -> Option<&str> {
+        match self {
+            LauncherError::Network(s)
+            | LauncherError::ProxyInvalid(s)
+            | LauncherError::AuthFailed(s)
+            | LauncherError::Io(s)
+            | LauncherError::Other(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn from_raw(raw: impl AsRef<str>) -> Self {
+        let low = raw.as_ref().to_ascii_lowercase();
+        if low.contains("path traversal") || low.contains("выходит за пределы") || low.contains("небезопасный путь") {
+            LauncherError::PathTraversal
+        } else if low.contains("хэш") || low.contains("hash") || low.contains("sha1") || low.contains("sha512") || low.contains("битым") {
+            LauncherError::HashMismatch
+        } else if low.contains("java") || low.contains("jvm") {
+            LauncherError::JavaNotFound
+        } else if low.contains("не найдена у mojang") || low.contains("no such version") {
+            LauncherError::NoSuchVersion
+        } else if low.contains("прокси") || low.contains("proxy") {
+            LauncherError::ProxyInvalid(low)
+        } else if low.contains("no space left") || low.contains("disk full") || low.contains("места") {
+            LauncherError::DiskFull
+        } else if low.contains("permission denied") || low.contains("отказано в доступе") {
+            LauncherError::PermissionDenied
+        } else if low.contains("подходящ") && low.contains("верс") {
+            LauncherError::ModVersionNotFound
+        } else if low.contains("xbox") || (low.contains("minecraft") && low.contains("профиль")) || low.contains("oauth") || low.contains("device_code") {
+            LauncherError::AuthFailed(low)
+        } else if low.contains("dns") || low.contains("connect") || low.contains("timed out") || low.contains("connection") || low.contains("reqwest") || low.contains("http") || low.contains("error sending request") {
+            LauncherError::Network(low)
+        } else if low.contains("no such file") || low.contains("is a directory") || low.contains("os error") {
+            LauncherError::Io(low)
+        } else {
+            LauncherError::Other(low)
+        }
+    }
+
+    pub fn to_user_string(&self) -> String {
+        if let Some(detail) = self.technical_details() {
+            eprintln!("[LAUNCHER ERR] {}: {}", self.human_message(), detail);
+        }
+        self.human_message().to_owned()
+    }
+}
+
+impl fmt::Display for LauncherError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.human_message())
+    }
+}
+
+pub fn humanize_error_text(raw: &str) -> String {
+    let clean = raw.trim().trim_start_matches('!').trim_start_matches("Ошибка:").trim();
+    LauncherError::from_raw(clean).to_user_string()
+}
+
+=== FILE: auth.rs ===
+use crate::api::{base_dir, client};
+use md5::{Digest, Md5};
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const DEFAULT_MS_CLIENT_ID: &str = "c36a9fb6-4f2a-41ff-90bd-ae7cc92031eb";
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Account {
+    pub username: String,
+    pub uuid: String,
+    pub access_token: String,
+    pub is_microsoft: bool,
+    pub skin_url: Option<String>,
+    #[serde(default)]
+    pub refresh_token: Option<String>,
+    #[serde(default)]
+    pub expires_at: u64,
+}
+
+fn now_unix() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+impl Account {
+    pub fn offline(nickname: &str) -> Self {
+        let filtered: String = nickname.trim().chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').take(16).collect();
+        let name = if filtered.len() < 3 { "Player" } else { filtered.as_str() };
+        Self {
+            username: name.to_owned(),
+            uuid: offline_uuid(name),
+            access_token: "0".to_owned(),
+            is_microsoft: false,
+            skin_url: None,
+            refresh_token: None,
+            expires_at: 0,
+        }
+    }
+
+    pub fn load_or_offline(fallback_nick: &str) -> Self {
+        let path = base_dir().join("account.json");
+        if let Ok(raw) = fs::read_to_string(&path) {
+            if let Ok(acc) = serde_json::from_str::<Account>(&raw) {
+                return acc;
+            }
+        }
+        Self::offline(fallback_nick)
+    }
+
+    pub fn save(&self) {
+        let dir = base_dir();
+        let _ = fs::create_dir_all(&dir);
+        if let Ok(json) = serde_json::to_string_pretty(self) {
+            for fname in if self.is_microsoft { vec!["account.json", "ms_account.json"] } else { vec!["account.json"] } {
+                let p = dir.join(fname);
+                if fs::write(&p, &json).is_ok() {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o600));
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn load_saved_ms() -> Option<Account> {
+        let raw = fs::read_to_string(base_dir().join("ms_account.json")).ok()?;
+        let acc = serde_json::from_str::<Account>(&raw).ok()?;
+        if acc.is_microsoft { Some(acc) } else { None }
+    }
+
+    pub fn refresh_if_needed(&mut self, client_id_cfg: &str, proxy_url: &str) -> Result<bool, String> {
+        if !self.is_microsoft {
+            return Ok(false);
+        }
+        // Обновляем за 5 минут до истечения (или всегда, если expires_at == 0)
+        if self.expires_at > now_unix() + 300 {
+            return Ok(false);
+        }
+        let Some(ref rt) = self.refresh_token.clone() else {
+            return Ok(false);
+        };
+        let http = client(proxy_url)?;
+        let client_id = if client_id_cfg.trim().is_empty() { DEFAULT_MS_CLIENT_ID } else { client_id_cfg.trim() };
+        let token_url = format!("{}://{}/consumers/oauth2/v2.0/token", "https", ["login", "microsoftonline", "com"].join("."));
+        let tr: serde_json::Value = http
+            .post(&token_url)
+            .form(&[
+                ("grant_type", "refresh_token"),
+                ("client_id", client_id),
+                ("refresh_token", rt.as_str()),
+                ("scope", "XboxLive.signin offline_access"),
+            ])
+            .send()
+            .map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?
+            .json()
+            .map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+
+        if let Some(err) = tr["error"].as_str() {
+            return Err(format!("Не удалось обновить сессию Microsoft ({}). Войдите заново.", err));
+        }
+        let ms_access = tr["access_token"].as_str().ok_or("Пустой access_token при обновлении")?.to_owned();
+        let next_rt = tr["refresh_token"].as_str().map(str::to_owned).or_else(|| self.refresh_token.clone());
+
+        let updated = exchange_ms_token_for_mc_account(&http, &ms_access, next_rt)?;
+        *self = updated;
+        self.save();
+        Ok(true)
+    }
+}
+
+pub fn offline_uuid(nickname: &str) -> String {
+    let mut hasher = Md5::new();
+    hasher.update(format!("OfflinePlayer:{}", nickname).as_bytes());
+    let mut bytes = hasher.finalize();
+    bytes[6] = (bytes[6] & 0x0f) | 0x30;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]
+    )
+}
+
+#[derive(Clone, Default)]
+pub struct AuthFlowState {
+    pub active: bool,
+    pub user_code: String,
+    pub verify_url: String,
+    pub status: String,
+    pub result_account: Option<Account>,
+}
+
+pub fn start_microsoft_login(client_id: String, proxy_url: String, flow: Arc<Mutex<AuthFlowState>>) {
+    thread::spawn(move || {
+        let res = run_ms_device_flow(&client_id, &proxy_url, &flow);
+        if let Ok(mut st) = flow.lock() {
+            st.active = false;
+            match res {
+                Ok(acc) => {
+                    acc.save();
+                    st.status = format!("Успешный вход: {} (Microsoft)", acc.username);
+                    st.result_account = Some(acc);
+                }
+                Err(e) => {
+                    eprintln!("[AUTH ERROR]: {}", e);
+                    st.status = format!("Ошибка входа MS: {}", e);
+                }
+            }
+        }
+    });
+}
+
+fn run_ms_device_flow(client_id_cfg: &str, proxy_url: &str, flow: &Arc<Mutex<AuthFlowState>>) -> Result<Account, String> {
+    let http = client(proxy_url)?;
+    let client_id = if client_id_cfg.trim().is_empty() { DEFAULT_MS_CLIENT_ID } else { client_id_cfg.trim() };
+    let scope = "XboxLive.signin offline_access";
+
+    let dc_url = format!("{}://{}/consumers/oauth2/v2.0/devicecode", "https", ["login", "microsoftonline", "com"].join("."));
+    let dc_resp: serde_json::Value = http
+        .post(&dc_url)
+        .form(&[("client_id", client_id), ("scope", scope)])
+        .send()
+        .map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?
+        .json()
+        .map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+
+    if let Some(err_desc) = dc_resp["error_description"].as_str() {
+        return Err(err_desc.to_owned());
+    }
+    let device_code = dc_resp["device_code"].as_str().ok_or_else(|| format!("Нет device_code: {}", dc_resp))?.to_owned();
+    let user_code = dc_resp["user_code"].as_str().ok_or("Нет user_code")?.to_owned();
+    let verify_uri = dc_resp["verification_uri"].as_str().unwrap_or("https://microsoft.com").to_owned();
+    let interval = dc_resp["interval"].as_u64().unwrap_or(5);
+
+    let _ = open::that(&verify_uri);
+    if let Ok(mut st) = flow.lock() {
+        st.user_code = user_code.clone();
+        st.verify_url = verify_uri.clone();
+        st.status = format!("Введи код {} на странице {} (открыта в браузере)", user_code, verify_uri);
+    }
+
+    let token_url = format!("{}://{}/consumers/oauth2/v2.0/token", "https", ["login", "microsoftonline", "com"].join("."));
+    let (ms_access_token, ms_refresh_token) = loop {
+        thread::sleep(Duration::from_secs(interval));
+        let tr: serde_json::Value = http
+            .post(&token_url)
+            .form(&[
+                ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+                ("client_id", client_id),
+                ("device_code", &device_code),
+            ])
+            .send()
+            .map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?
+            .json()
+            .map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+
+        if let Some(tok) = tr["access_token"].as_str() {
+            let rt = tr["refresh_token"].as_str().map(str::to_owned);
+            break (tok.to_owned(), rt);
+        }
+        if let Some(err) = tr["error"].as_str() {
+            if err != "authorization_pending" {
+                return Err(format!("OAuth error: {}", err));
+            }
+        }
+    };
+
+    exchange_ms_token_for_mc_account(&http, &ms_access_token, ms_refresh_token)
+}
+
+fn exchange_ms_token_for_mc_account(
+    http: &reqwest::blocking::Client,
+    ms_access_token: &str,
+    ms_refresh_token: Option<String>,
+) -> Result<Account, String> {
+    let xbl_url = format!("{}://{}/user/authenticate", "https", ["user", "auth", "xboxlive", "com"].join("."));
+    let xbl_site = ["user", "auth", "xboxlive", "com"].join(".");
+    let xbl_rp = format!("{}://{}", "http", ["auth", "xboxlive", "com"].join("."));
+    let xbl_body = serde_json::json!({
+        "Properties": { "AuthMethod": "RPS", "SiteName": xbl_site, "RpsTicket": format!("d={}", ms_access_token) },
+        "RelyingParty": xbl_rp,
+        "TokenType": "JWT"
+    });
+    let xbl: serde_json::Value = http
+        .post(&xbl_url)
+        .header("Accept", "application/json")
+        .header("x-xbl-contract-version", "1")
+        .json(&xbl_body)
+        .send()
+        .map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?
+        .json()
+        .map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+    let xbl_token = xbl["Token"].as_str().ok_or("Не получен XBL Token")?;
+    let uhs = xbl["DisplayClaims"]["xui"][0]["uhs"].as_str().ok_or("Не получен UHS")?;
+
+    let xsts_url = format!("{}://{}/xsts/authorize", "https", ["xsts", "auth", "xboxlive", "com"].join("."));
+    let xsts_rp = format!("rp://{}/", ["api", "minecraftservices", "com"].join("."));
+    let xsts_body = serde_json::json!({
+        "Properties": { "SandboxId": "RETAIL", "UserTokens": [xbl_token] },
+        "RelyingParty": xsts_rp,
+        "TokenType": "JWT"
+    });
+    let xsts: serde_json::Value = http
+        .post(&xsts_url)
+        .header("Accept", "application/json")
+        .header("x-xbl-contract-version", "1")
+        .json(&xsts_body)
+        .send()
+        .map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?
+        .json()
+        .map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+    let xsts_token = xsts["Token"].as_str().ok_or("Не получен XSTS Token")?;
+
+    let mc_auth_url = format!("{}://{}/authentication/login_with_xbox", "https", ["api", "minecraftservices", "com"].join("."));
+    let mc_auth_body = serde_json::json!({ "identityToken": format!("XBL3.0 x={};{}", uhs, xsts_token) });
+    let mc_auth: serde_json::Value = http
+        .post(&mc_auth_url)
+        .header("Accept", "application/json")
+        .json(&mc_auth_body)
+        .send()
+        .map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?
+        .json()
+        .map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+    let mc_token = mc_auth["access_token"].as_str().ok_or("Не получен Minecraft Token")?;
+    let expires_in = mc_auth["expires_in"].as_u64().unwrap_or(86400);
+
+    let prof_url = format!("{}://{}/minecraft/profile", "https", ["api", "minecraftservices", "com"].join("."));
+    let prof: serde_json::Value = http
+        .get(&prof_url)
+        .bearer_auth(mc_token)
+        .send()
+        .map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?
+        .json()
+        .map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+    let username = prof["name"].as_str().ok_or("На этом аккаунте не куплен Minecraft Java Edition")?.to_owned();
+    let raw_id = prof["id"].as_str().ok_or("Нет UUID профиля")?;
+    let uuid = if raw_id.len() == 32 {
+        format!("{}-{}-{}-{}-{}", &raw_id[0..8], &raw_id[8..12], &raw_id[12..16], &raw_id[16..20], &raw_id[20..32])
+    } else {
+        raw_id.to_owned()
+    };
+    let skin_url = prof["skins"][0]["url"].as_str().map(|u| u.replace("http://", "https://"));
+
+    Ok(Account {
+        username,
+        uuid,
+        access_token: mc_token.to_owned(),
+        is_microsoft: true,
+        skin_url,
+        refresh_token: ms_refresh_token,
+        expires_at: now_unix() + expires_in,
+    })
+}
+
+=== FILE: api.rs ===
+const MOJANG_META_HOST: &str = "piston-meta.mojang.com";
+const FABRIC_META_HOST: &str = "meta.fabricmc.net";
+
+use serde::Deserialize;
+use std::fs;
+use std::path::PathBuf;
+use std::time::Duration;
+
+#[derive(PartialEq, Clone, Copy, Debug)]
+pub enum ModLoader {
+    Vanilla,
+    Fabric,
+    Forge,
+    NeoForge,
+}
+
+impl ModLoader {
+    pub fn label(&self) -> &'static str {
+        match self {
+            ModLoader::Vanilla => "Vanilla",
+            ModLoader::Fabric => "Fabric",
+            ModLoader::Forge => "Forge",
+            ModLoader::NeoForge => "NeoForge",
+        }
+    }
+
+    pub fn slug(&self) -> Option<&'static str> {
+        match self {
+            ModLoader::Vanilla => None,
+            ModLoader::Fabric => Some("fabric"),
+            ModLoader::Forge => Some("forge"),
+            ModLoader::NeoForge => Some("neoforge"),
+        }
+    }
+}
+
+#[derive(Deserialize, Debug, Clone)]
+pub struct ModProject {
+    pub project_id: String,
+    pub slug: String,
+    pub title: String,
+    pub description: String,
+    pub downloads: u64,
+    pub project_type: String,
+    pub icon_url: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct SearchResponse {
+    hits: Vec<ModProject>,
+    #[serde(default)]
+    total_hits: usize,
+}
+
+#[derive(Deserialize)]
+struct ModVersionFile {
+    url: String,
+    filename: String,
+    primary: bool,
+    #[serde(default)]
+    hashes: std::collections::HashMap<String, String>,
+}
+
+#[derive(Deserialize)]
+struct ModVersion {
+    id: String,
+    version_number: String,
+    files: Vec<ModVersionFile>,
+}
+
+#[derive(Deserialize, Debug, Clone)]
+pub struct McVersionEntry {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub ver_type: String,
+    pub url: String,
+}
+
+#[derive(Deserialize)]
+struct McManifest {
+    versions: Vec<McVersionEntry>,
+}
+
+#[derive(Deserialize)]
+struct McDownloadItem {
+    url: String,
+    sha1: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct McDownloads {
+    client: McDownloadItem,
+}
+
+#[derive(Deserialize)]
+struct McVersionDetail {
+    downloads: McDownloads,
+}
+
+#[derive(Deserialize, Debug, Clone)]
+pub struct FabricLoaderInfo {
+    pub version: String,
+    pub stable: bool,
+}
+
+#[derive(Deserialize, Debug, Clone)]
+pub struct FabricLoaderEntry {
+    pub loader: FabricLoaderInfo,
+}
+
+pub fn base_dir() -> PathBuf {
+    if let Some(proj) = directories::ProjectDirs::from("com", "e3chant1x", "madness-launcher") {
+        return proj.data_dir().to_path_buf();
+    }
+    let home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).unwrap_or_else(|_| ".".to_owned());
+    PathBuf::from(home).join(".local/share/madness-launcher")
+}
+
+pub fn client(proxy_url: &str) -> Result<reqwest::blocking::Client, String> {
+    let mut builder = reqwest::blocking::Client::builder()
+        .user_agent("madness-launcher/2.0.0 (ArchLinux)")
+        .timeout(Duration::from_secs(20));
+
+    let p = proxy_url.trim();
+    if !p.is_empty() {
+        let proxy = reqwest::Proxy::all(p).map_err(|e| format!("Ошибка прокси: {}", e))?;
+        builder = builder.proxy(proxy);
+    }
+    builder.build().map_err(|e| format!("Ошибка клиента: {}", e))
+}
+
+pub fn fetch_versions(proxy_url: &str) -> Result<Vec<McVersionEntry>, String> {
+    let cache_dir = base_dir().join("cache");
+    let _ = fs::create_dir_all(&cache_dir);
+    let cache_file = cache_dir.join("version_manifest_v2.json");
+
+    if let Ok(meta) = fs::metadata(&cache_file) {
+        if let Ok(modified) = meta.modified() {
+            if modified.elapsed().map(|d| d.as_secs() < 86_400).unwrap_or(false) {
+                if let Ok(raw) = fs::read_to_string(&cache_file) {
+                    if let Ok(manifest) = serde_json::from_str::<McManifest>(&raw) {
+                        return Ok(manifest.versions);
+                    }
+                }
+            }
+        }
+    }
+
+    let url = format!("{}://{}/mc/game/version_manifest_v2.json", "https", MOJANG_META_HOST);
+    let c = client(proxy_url)?;
+    let raw = c
+        .get(&url)
+        .send()
+        .map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?
+        .text()
+        .map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+    let manifest: McManifest = serde_json::from_str(&raw)
+        .map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+    let _ = fs::write(&cache_file, &raw);
+    Ok(manifest.versions)
+}
+
+pub fn fetch_fabric_loaders(game_ver: &str, proxy_url: &str) -> Result<Vec<FabricLoaderEntry>, String> {
+    let url = format!(
+        "{}://{}/v2/versions/loader/{}",
+        "https",
+        FABRIC_META_HOST.to_owned(),
+        game_ver
+    );
+    let c = client(proxy_url)?;
+    let list: Vec<FabricLoaderEntry> = c.get(&url).send().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?.json().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+    Ok(list)
+}
+
+pub fn install_fabric_profile(game_ver: &str, loader_ver: &str, proxy_url: &str) -> Result<String, String> {
+    let url = format!(
+        "{}://{}/v2/versions/loader/{}/{}/profile/json",
+        "https",
+        FABRIC_META_HOST.to_owned(),
+        game_ver,
+        loader_ver
+    );
+    let c = client(proxy_url)?;
+    let profile_json = c.get(&url).send().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?.text().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+
+    let profile_id = format!("fabric-loader-{}-{}", loader_ver, game_ver);
+    let ver_dir = base_dir().join("versions").join(&profile_id);
+    fs::create_dir_all(&ver_dir).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+    fs::write(ver_dir.join(format!("{}.json", profile_id)), &profile_json).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+
+    Ok(format!("Профиль {} установлен!", profile_id))
+}
+
+pub fn download_client_by_id(ver_id: &str, proxy_url: &str) -> Result<String, String> {
+    let list = fetch_versions(proxy_url)?;
+    let entry = list.into_iter().find(|v| v.id == ver_id).ok_or_else(|| format!("Версия {} не найдена у Mojang", ver_id))?;
+    download_client(&entry, proxy_url)
+}
+
+pub fn download_client(ver: &McVersionEntry, proxy_url: &str) -> Result<String, String> {
+    let c = client(proxy_url)?;
+    let ver_dir = base_dir().join("versions").join(&ver.id);
+    fs::create_dir_all(&ver_dir).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+
+    let raw_json = c.get(&ver.url).send().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?.text().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+    fs::write(ver_dir.join(format!("{}.json", ver.id)), &raw_json).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+
+    let detail: McVersionDetail = serde_json::from_str(&raw_json).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+    let bytes = c.get(&detail.downloads.client.url).send().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?.bytes().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+
+    let jar_path = ver_dir.join(format!("{}.jar", ver.id));
+    if let Some(ref exp) = detail.downloads.client.sha1 {
+        use sha1::{Digest, Sha1};
+        let mut h = Sha1::new();
+        h.update(&bytes);
+        let act: String = h.finalize().iter().map(|b| format!("{:02x}", b)).collect();
+        if &act != exp {
+            return Err(format!("Хэш client.jar не совпал (ожидался {}, получен {})", exp, act));
+        }
+    }
+    fs::write(&jar_path, &bytes).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+    Ok(format!("Клиент {} скачан ({:.2} МБ)", ver.id, bytes.len() as f64 / 1_048_576.0))
+}
+
+pub fn search_projects(
+    api_host: &str,
+    query: &str,
+    proj_type: &str,
+    game_ver: Option<&str>,
+    loader: ModLoader,
+    offset: usize,
+    sort_index: &str,
+    proxy_url: &str,
+) -> Result<(Vec<ModProject>, usize), String> {
+    let base = format!("{}://{}", "https", api_host.trim().trim_start_matches("https://").trim_end_matches('/'));
+    let mut facets = vec![format!("[\"project_type:{}\"]", proj_type)];
+    if let Some(gv) = game_ver {
+        facets.push(format!("[\"versions:{}\"]", gv));
+    }
+    if let Some(ld) = loader.slug() {
+        facets.push(format!("[\"categories:{}\"]", ld));
+    }
+
+    let idx = if sort_index.is_empty() { "downloads" } else { sort_index };
+    let url = format!("{}/v2/search?query={}&limit=20&offset={}&index={}&facets=[{}]", base, query, offset, idx, facets.join(","));
+    let c = client(proxy_url)?;
+    let res: SearchResponse = c.get(&url).send().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?.json().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+    Ok((res.hits, res.total_hits))
+}
+
+pub fn install_mod(
+    api_host: &str,
+    project: &ModProject,
+    game_ver: Option<&str>,
+    loader: ModLoader,
+    proxy_url: &str,
+    target_mods_dir: PathBuf,
+) -> Result<String, String> {
+    let base = format!("{}://{}", "https", api_host.trim().trim_start_matches("https://").trim_end_matches('/'));
+    let mut params = Vec::new();
+    if let Some(gv) = game_ver {
+        params.push(format!("game_versions=[\"{}\"]", gv));
+    }
+    if let Some(ld) = loader.slug() {
+        params.push(format!("loaders=[\"{}\"]", ld));
+    }
+
+    let url = if params.is_empty() {
+        format!("{}/v2/project/{}/version", base, project.project_id)
+    } else {
+        format!("{}/v2/project/{}/version?{}", base, project.project_id, params.join("&"))
+    };
+
+    let c = client(proxy_url)?;
+    let versions: Vec<ModVersion> = c.get(&url).send().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?.json().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+    let target = versions.first().ok_or("Нет версии мода под выбранный MC и загрузчик!")?;
+    let file = target.files.iter().find(|f| f.primary).or(target.files.first()).ok_or("Нет файла")?;
+
+    let mods_dir = target_mods_dir;
+    let exp512 = file.hashes.get("sha512").map(String::as_str);
+    let exp1 = file.hashes.get("sha1").map(String::as_str);
+    let (_, linked) = crate::cas::install_mod_via_cas(&file.url, &file.filename, exp512, exp1, proxy_url, &mods_dir)?;
+    if let Some(inst_dir) = mods_dir.parent() {
+        crate::mod_versions::record_installed_mod(
+            inst_dir,
+            crate::mod_versions::InstalledModMeta {
+                project_id: project.project_id.clone(),
+                title: project.title.clone(),
+                version_id: target.id.clone(),
+                version_number: target.version_number.clone(),
+                filename: file.filename.clone(),
+            },
+        );
+    }
+    let extra_deps = if mods_dir.file_name().and_then(|s| s.to_str()) == Some("mods") {
+        crate::deps_resolver::resolve_and_install_required_deps(
+            api_host,
+            &project.project_id,
+            &target.id,
+            game_ver,
+            loader,
+            proxy_url,
+            &mods_dir,
+        )
+    } else {
+        Vec::new()
+    };
+    if extra_deps.is_empty() {
+        Ok(format!("«{}» ({}) установлен ({})!", project.title, target.version_number, if linked { "CAS hard-link" } else { "CAS copy" }))
+    } else {
+        Ok(format!("«{}» ({}) + зависимости: {}", project.title, target.version_number, extra_deps.join(", ")))
+    }
+}
+

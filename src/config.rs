@@ -19,7 +19,22 @@ pub struct LauncherConfig {
     pub ms_client_id: String,
     pub default_offline_nick: String,
     pub api_host: String,
+ #[serde(default)]
+ pub github_token: String,
+ #[serde(default)]
+ pub theme_idx: usize,
+ #[serde(default = "default_true")]
+ pub show_orbs: bool,
+ #[serde(default = "default_true")]
+ pub show_grid: bool,
+ #[serde(default = "default_true")]
+ pub show_particles: bool,
+ #[serde(default = "default_orb_speed")]
+ pub orb_speed: f32,
 }
+
+fn default_true() -> bool { true }
+fn default_orb_speed() -> f32 { 1.0 }
 
 impl Default for LauncherConfig {
     fn default() -> Self {
@@ -36,6 +51,12 @@ impl Default for LauncherConfig {
             ms_client_id: DEFAULT_MS_CLIENT_ID.to_owned(),
             default_offline_nick: DEFAULT_OFFLINE_NICK.to_owned(),
             api_host: ["api", "modrinth", "com"].join("."),
+ github_token: String::new(),
+ theme_idx: 0,
+ show_orbs: true,
+ show_grid: true,
+ show_particles: true,
+ orb_speed: 1.0,
         }
     }
 }

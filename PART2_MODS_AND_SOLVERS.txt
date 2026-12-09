@@ -1,4 +1,4 @@
-=== MADNESS LAUNCHER v1.0.0 (AUDITED) — PART2_MODS_AND_SOLVERS.txt ===
+=== MADNESS LAUNCHER v1.0.0 (FINAL 21/21) — PART2_MODS_AND_SOLVERS.txt ===
 
 
 // ==================== FILE: src/mod_versions.rs (159 lines) ====================
@@ -161,7 +161,7 @@ pub fn install_specific_version(
     Ok(format!("«{}» ({}) установлен ({})!", title, target_ver.version_number, if linked { "CAS hard-link" } else { "CAS copy" }))
 }
 
-// ==================== FILE: src/deps_resolver.rs (143 lines) ====================
+// ==================== FILE: src/deps_resolver.rs (177 lines) ====================
 use crate::api::{client, ModLoader};
 use crate::mod_versions::{load_manifest, record_installed_mod, InstalledModMeta};
 use serde::Deserialize;
@@ -169,7 +169,7 @@ use std::collections::{HashSet, VecDeque};
 use std::path::Path;
 
 const MAX_DEP_DEPTH: usize = 3;
-const MAX_TOTAL_DEPS: usize = 12;
+const MAX_TOTAL_DEPS: usize = 24;
 
 #[derive(Deserialize, Clone, Debug)]
 struct DepItem {
@@ -204,6 +204,34 @@ struct DepVersion {
 #[derive(Deserialize, Clone, Debug)]
 struct ProjectTitle {
     title: String,
+}
+
+fn collect_existing_constraints(mods_dir: &Path) -> std::collections::HashMap<String, Vec<String>> {
+    let mut map: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+    let Ok(entries) = std::fs::read_dir(mods_dir) else { return map; };
+    for e in entries.flatten() {
+        let p = e.path();
+        if !p.is_file() || !e.file_name().to_string_lossy().ends_with(".jar") { continue; }
+        let Ok(f) = std::fs::File::open(&p) else { continue; };
+        let Ok(mut zip) = zip::ZipArchive::new(f) else { continue; };
+        let Ok(mut entry) = zip.by_name("fabric.mod.json") else { continue; };
+        let mut raw = String::new();
+        if std::io::Read::read_to_string(&mut entry, &mut raw).is_ok() {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if let Some(deps) = val.get("depends").and_then(|v| v.as_object()) {
+                    for (k, v) in deps {
+                        let req = match v {
+                            serde_json::Value::String(s) => s.clone(),
+                            serde_json::Value::Array(arr) => arr.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(" || "),
+                            _ => "*".to_owned(),
+                        };
+                        map.entry(k.clone()).or_default().push(req);
+                    }
+                }
+            }
+        }
+    }
+    map
 }
 
 pub fn resolve_and_install_required_deps(
@@ -261,7 +289,13 @@ pub fn resolve_and_install_required_deps(
         let ver_url = format!("{}/v2/project/{}/version{}", base, dep_pid, query_suffix);
         let Ok(resp) = http.get(&ver_url).send() else { continue; };
         let Ok(versions) = resp.json::<Vec<DepVersion>>() else { continue; };
-        let Some(target) = versions.first() else { continue; };
+        let constraints = collect_existing_constraints(mods_dir);
+        let target = versions.iter().find(|v| {
+            constraints.get(&dep_pid).map(|reqs| {
+                reqs.iter().all(|r| crate::conflict_solver::matches_range(&v.version_number, r))
+            }).unwrap_or(true)
+        }).or_else(|| versions.first());
+        let Some(target) = target else { continue; };
         let Some(file) = target.files.iter().find(|f| f.primary).or(target.files.first()) else { continue; };
 
         let exp512 = file.hashes.as_ref().and_then(|h| h.sha512.as_deref());
@@ -305,7 +339,7 @@ pub fn resolve_and_install_required_deps(
     installed_names
 }
 
-// ==================== FILE: src/conflict_solver.rs (451 lines) ====================
+// ==================== FILE: src/conflict_solver.rs (459 lines) ====================
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
@@ -655,7 +689,14 @@ fn cmp_ver(a: &str, b: &str) -> std::cmp::Ordering {
         let (x, y) = (*va.get(i).unwrap_or(&0), *vb.get(i).unwrap_or(&0));
         if x != y { return x.cmp(&y); }
     }
-    std::cmp::Ordering::Equal
+    let pre_a = a.split('+').next().unwrap_or(a).split_once('-').map(|(_, p)| p);
+    let pre_b = b.split('+').next().unwrap_or(b).split_once('-').map(|(_, p)| p);
+    match (pre_a, pre_b) {
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (Some(pa), Some(pb)) => pa.cmp(pb),
+        (None, None) => std::cmp::Ordering::Equal,
+    }
 }
 
 pub fn matches_range(actual: &str, req: &str) -> bool {
@@ -716,7 +757,7 @@ fn matches_single_token(actual: &str, token: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::matches_range;
+    use super::{cmp_ver, matches_range};
     use crate::auth::offline_uuid;
     use crate::logs::{classify_line, LogLevel};
 
@@ -740,6 +781,7 @@ mod tests {
         assert!(!matches_range("2.0.0", "~1"));
         assert!(matches_range("1.20.4", "[1.20.1,1.21)"));
         assert!(!matches_range("1.21.0", "[1.20.1,1.21)"));
+        assert!(cmp_ver("1.0.0-beta", "1.0.0").is_lt());
     }
 
     #[test]
@@ -1235,7 +1277,7 @@ fn run_install(
     Ok(format!("✅ Сборка «{}» (MC {}) добавлена во вкладку Играть!", index.name, mc_req))
 }
 
-// ==================== FILE: src/mrpack_export.rs (138 lines) ====================
+// ==================== FILE: src/mrpack_export.rs (139 lines) ====================
 use crate::api::base_dir;
 use crate::instances::Instance;
 use crate::mod_versions::load_manifest;
@@ -1276,10 +1318,11 @@ struct MrpackIndex {
     dependencies: HashMap<String, String>,
 }
 
-pub fn export_instance_mrpack(inst: &Instance) -> Result<PathBuf, String> {
+pub fn export_instance_mrpack(inst: &Instance, pack_ver: &str) -> Result<PathBuf, String> {
     let out_dir = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).map(|h| PathBuf::from(h).join("Downloads")).ok().filter(|d| d.is_dir()).unwrap_or_else(|| base_dir().join("exports"));
     fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
-    let out_path = out_dir.join(format!("{}-{}.mrpack", inst.id, inst.mc_version));
+    let clean_ver = if pack_ver.trim().is_empty() { "1.0.0" } else { pack_ver.trim() };
+    let out_path = out_dir.join(format!("{}-{}.mrpack", inst.id, clean_ver));
 
     let file = File::create(&out_path).map_err(|e| e.to_string())?;
     let mut zip = ZipWriter::new(file);
@@ -1342,7 +1385,7 @@ pub fn export_instance_mrpack(inst: &Instance) -> Result<PathBuf, String> {
     let index = MrpackIndex {
         format_version: 1,
         game: "minecraft",
-        version_id: "1.0.0".to_owned(),
+        version_id: clean_ver.to_owned(),
         name: inst.name.clone(),
         summary: format!("Exported from Madness Launcher (MC {})", inst.mc_version),
         files: index_files,

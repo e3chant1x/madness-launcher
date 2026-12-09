@@ -103,58 +103,64 @@ impl LogStore {
 pub type SharedLogs = Arc<Mutex<LogStore>>;
 
 pub fn render_logs_tab(ui: &mut egui::Ui, logs: &SharedLogs, status: &mut String) {
-    let (mut show_info, mut show_warn, mut show_error, mut auto_scroll, mut filter_text, total_len, visible) = {
+    let (mut show_info, mut show_warn, mut show_error, mut auto_scroll, mut filter_text, c_info, c_warn, c_err, visible) = {
         let store = logs.lock().unwrap_or_else(|e| e.into_inner());
         let needle = store.filter_text.to_ascii_lowercase();
-        let vis: Vec<LogEntry> = store
-            .entries
-            .iter()
-            .filter(|e| {
-                let lvl_ok = match e.level {
-                    LogLevel::Info => store.show_info,
-                    LogLevel::Warn => store.show_warn,
-                    LogLevel::Error => store.show_error,
-                };
-                lvl_ok && (needle.is_empty() || e.text.to_ascii_lowercase().contains(&needle))
-            })
-            .cloned()
-            .collect();
-        (
-            store.show_info,
-            store.show_warn,
-            store.show_error,
-            store.auto_scroll,
-            store.filter_text.clone(),
-            store.entries.len(),
-            vis,
-        )
+        let (mut ci, mut cw, mut ce) = (0usize, 0usize, 0usize);
+        let mut vis = Vec::with_capacity(store.entries.len());
+        for (i, e) in store.entries.iter().enumerate() {
+            match e.level {
+                LogLevel::Info => ci += 1,
+                LogLevel::Warn => cw += 1,
+                LogLevel::Error => ce += 1,
+            }
+            let ok = match e.level {
+                LogLevel::Info => store.show_info,
+                LogLevel::Warn => store.show_warn,
+                LogLevel::Error => store.show_error,
+            };
+            if ok && (needle.is_empty() || e.text.to_ascii_lowercase().contains(&needle)) {
+                vis.push((i + 1, e.clone()));
+            }
+        }
+        (store.show_info, store.show_warn, store.show_error, store.auto_scroll, store.filter_text.clone(), ci, cw, ce, vis)
     };
 
     let mut do_copy = false;
     let mut do_clear = false;
 
-    ui.horizontal(|ui| {
-        ui.heading("Логи игры и лаунчера");
-        ui.separator();
-        ui.toggle_value(&mut show_info, egui::RichText::new("ℹ Info").color(egui::Color32::from_rgb(210, 215, 225)));
-        ui.toggle_value(&mut show_warn, egui::RichText::new("Warn").color(egui::Color32::from_rgb(255, 200, 70)));
-        ui.toggle_value(&mut show_error, egui::RichText::new("Error").color(egui::Color32::from_rgb(255, 95, 95)));
-        ui.separator();
-        crate::ios_toggle(ui, &mut auto_scroll, "Автоскролл");
-    });
+    egui::Frame::group(ui.style())
+        .fill(egui::Color32::from_rgb(18, 22, 30))
+        .corner_radius(egui::CornerRadius::same(10))
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let pill = |ui: &mut egui::Ui, on: &mut bool, label: String, col: egui::Color32| {
+                    let bg = if *on { col.linear_multiply(0.24) } else { egui::Color32::from_rgb(24, 28, 38) };
+                    let fg = if *on { col } else { egui::Color32::from_rgb(130, 138, 152) };
+                    let btn = egui::Button::new(egui::RichText::new(label).strong().small().color(fg))
+                        .fill(bg)
+                        .stroke(egui::Stroke::new(1.0, if *on { col } else { egui::Color32::from_rgb(45, 52, 66) }))
+                        .corner_radius(egui::CornerRadius::same(14));
+                    if ui.add(btn).clicked() { *on = !*on; }
+                };
+                pill(ui, &mut show_info, format!("Info · {}", c_info), egui::Color32::from_rgb(120, 195, 255));
+                pill(ui, &mut show_warn, format!("Warn · {}", c_warn), egui::Color32::from_rgb(255, 196, 64));
+                pill(ui, &mut show_error, format!("Error · {}", c_err), egui::Color32::from_rgb(255, 88, 96));
 
-    ui.horizontal(|ui| {
-        ui.label("Поиск:");
-        ui.add(egui::TextEdit::singleline(&mut filter_text).desired_width(220.0));
-        if ui.button("Копировать всё").clicked() {
-            do_copy = true;
-        }
-        if ui.button("Очистить").clicked() {
-            do_clear = true;
-        }
-        ui.label(egui::RichText::new(format!("Строк: {} / {}", total_len, MAX_LOG_LINES)).weak().small());
-    });
-    ui.separator();
+                ui.separator();
+                ui.add(egui::TextEdit::singleline(&mut filter_text).hint_text("Фильтр по тексту...").desired_width(190.0));
+                if !filter_text.is_empty() && ui.small_button("✕").clicked() { filter_text.clear(); }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("🗑 Очистить").clicked() { do_clear = true; }
+                    if ui.small_button("📋 Копировать").clicked() { do_copy = true; }
+                    if ui.small_button("📂 Папка").clicked() { let _ = open::that(crate::api::base_dir().join("logs")); }
+                    crate::ios_toggle(ui, &mut auto_scroll, "Автоскролл");
+                });
+            });
+        });
+
+    ui.add_space(6.0);
 
     {
         let mut store = logs.lock().unwrap_or_else(|e| e.into_inner());
@@ -164,41 +170,45 @@ pub fn render_logs_tab(ui: &mut egui::Ui, logs: &SharedLogs, status: &mut String
         store.auto_scroll = auto_scroll;
         store.filter_text = filter_text;
         if do_copy {
-            let full: String = store.entries.iter().map(|e| e.text.as_str()).collect::<Vec<_>>().join("\n");
+            let full: String = store.entries.iter().map(|e| e.text.as_str()).collect::<Vec<_>>().join("
+");
             ui.ctx().copy_text(full);
-            *status = "Логи скопированы в буфер обмена".to_owned();
+            *status = "Логи скопированы в буфер обмена.".to_owned();
         }
         if do_clear {
             store.clear();
-            *status = "Логи очищены".to_owned();
+            *status = "Консоль логов очищена.".to_owned();
         }
     }
 
-    let row_height = 17.0;
     egui::Frame::group(ui.style())
-        .fill(egui::Color32::from_rgb(14, 16, 21))
-        .corner_radius(egui::CornerRadius::same(8))
+        .fill(egui::Color32::from_rgb(11, 13, 18))
+        .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(34, 40, 52)))
+        .corner_radius(egui::CornerRadius::same(10))
         .show(ui, |ui| {
+            if visible.is_empty() {
+                ui.centered_and_justified(|ui| {
+                    ui.label(egui::RichText::new("Записей по текущему фильтру пока нет").weak());
+                });
+                return;
+            }
             egui::ScrollArea::both()
                 .auto_shrink([false, false])
                 .stick_to_bottom(auto_scroll)
-                .show_rows(ui, row_height, visible.len(), |ui, row_range| {
+                .show_rows(ui, 18.0, visible.len(), |ui, row_range| {
                     for idx in row_range {
-                        let entry = &visible[idx];
-                        let color = match entry.level {
-                            LogLevel::Info => egui::Color32::from_rgb(220, 224, 232),
-                            LogLevel::Warn => egui::Color32::from_rgb(255, 204, 80),
-                            LogLevel::Error => egui::Color32::from_rgb(255, 92, 92),
+                        let (line_no, entry) = &visible[idx];
+                        let (badge, color) = match entry.level {
+                            LogLevel::Info => ("INF", egui::Color32::from_rgb(212, 218, 228)),
+                            LogLevel::Warn => ("WRN", egui::Color32::from_rgb(255, 200, 74)),
+                            LogLevel::Error => ("ERR", egui::Color32::from_rgb(255, 92, 98)),
                         };
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(&entry.text)
-                                    .monospace()
-                                    .size(12.0)
-                                    .color(color),
-                            )
-                            .wrap_mode(egui::TextWrapMode::Extend),
-                        );
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.label(egui::RichText::new(format!("{:>4}", line_no)).monospace().size(11.0).color(egui::Color32::from_rgb(82, 90, 106)));
+                            ui.label(egui::RichText::new(badge).monospace().strong().size(11.0).color(color));
+                            ui.add(egui::Label::new(egui::RichText::new(&entry.text).monospace().size(12.0).color(color)).wrap_mode(egui::TextWrapMode::Extend));
+                        });
                     }
                 });
         });

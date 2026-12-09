@@ -1,0 +1,1730 @@
+=== FILE: vfx.rs ===
+use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, Sense, Stroke, Vec2};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MadnessThemeId {
+    Emerald,
+    Sapphire,
+    Cyan,
+    Amethyst,
+    Pink,
+    Ruby,
+    Amber,
+    BloodMoon,
+    Matrix,
+    Cyberpunk,
+    TokyoSunset,
+    ArcticIce,
+    ToxicLime,
+    RoyalGold,
+}
+
+impl MadnessThemeId {
+    pub const ALL: [Self; 14] = [
+        Self::Emerald, Self::Sapphire, Self::Cyan, Self::Amethyst, Self::Pink, Self::Ruby, Self::Amber,
+        Self::BloodMoon, Self::Matrix, Self::Cyberpunk, Self::TokyoSunset, Self::ArcticIce, Self::ToxicLime, Self::RoyalGold,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Emerald => "Изумруд",
+            Self::Sapphire => "Сапфир",
+            Self::Cyan => "Бирюза",
+            Self::Amethyst => "Аметист",
+            Self::Pink => "Розовый",
+            Self::Ruby => "Рубин",
+            Self::Amber => "Янтарь",
+            Self::BloodMoon => "Кровавая луна",
+            Self::Matrix => "Матрица",
+            Self::Cyberpunk => "Киберпанк",
+            Self::TokyoSunset => "Закат в Токио",
+            Self::ArcticIce => "Арктический лёд",
+            Self::ToxicLime => "Токсичный лайм",
+            Self::RoyalGold => "Королевское золото",
+        }
+    }
+
+    pub fn primary_rgb(self) -> (u8, u8, u8) {
+        match self {
+            Self::Emerald => (27, 217, 106),
+            Self::Sapphire => (59, 130, 246),
+            Self::Cyan => (34, 211, 238),
+            Self::Amethyst => (168, 85, 247),
+            Self::Pink => (244, 114, 182),
+            Self::Ruby => (244, 63, 94),
+            Self::Amber => (245, 158, 11),
+            Self::BloodMoon => (185, 28, 28),
+            Self::Matrix => (0, 255, 65),
+            Self::Cyberpunk => (250, 204, 21),
+            Self::TokyoSunset => (255, 94, 126),
+            Self::ArcticIce => (186, 230, 253),
+            Self::ToxicLime => (163, 230, 53),
+            Self::RoyalGold => (251, 191, 36),
+        }
+    }
+
+    pub fn secondary_rgb(self) -> (u8, u8, u8) {
+        match self {
+            Self::Emerald => (55, 140, 255),
+            Self::Sapphire => (99, 102, 241),
+            Self::Cyan => (16, 185, 129),
+            Self::Amethyst => (236, 72, 153),
+            Self::Pink => (168, 85, 247),
+            Self::Ruby => (249, 115, 22),
+            Self::Amber => (234, 179, 8),
+            Self::BloodMoon => (69, 10, 10),
+            Self::Matrix => (0, 115, 30),
+            Self::Cyberpunk => (6, 182, 212),
+            Self::TokyoSunset => (99, 102, 241),
+            Self::ArcticIce => (56, 189, 248),
+            Self::ToxicLime => (16, 185, 129),
+            Self::RoyalGold => (147, 51, 234),
+        }
+    }
+}
+
+fn paint_gradient_orb(painter: &egui::Painter, center: Pos2, radius: f32, r: u8, g: u8, b: u8, center_alpha: u8) {
+    let mut mesh = egui::Mesh::default();
+    let segs = 36u32;
+    mesh.colored_vertex(center, Color32::from_rgba_unmultiplied(r, g, b, center_alpha));
+    for i in 0..=segs {
+        let a = (i as f32 / segs as f32) * std::f32::consts::TAU;
+        mesh.colored_vertex(center + Vec2::new(a.cos() * radius, a.sin() * radius), Color32::TRANSPARENT);
+        if i > 0 { mesh.add_triangle(0, i, i + 1); }
+    }
+    painter.add(egui::Shape::mesh(mesh));
+}
+
+pub struct Particle { pub pos: Pos2, pub vel: Vec2, pub color: Color32, pub size: f32, pub life: f32, pub max_life: f32 }
+
+pub struct VfxEngine {
+    pub particles: Vec<Particle>,
+    pub mouse_offset: Vec2,
+    pub flash_alpha: f32,
+    pub shake_intensity: f32,
+    pub tab_fade: f32,
+    pub theme_id: MadnessThemeId,
+    pub cur_p: (f32, f32, f32),
+    pub cur_s: (f32, f32, f32),
+    pub show_orbs: bool,
+    pub show_grid: bool,
+    pub show_particles: bool,
+    pub orb_speed: f32,
+    pub snow: crate::snow::SnowEngine,
+    pub show_hw_hud: bool,
+    pub hw_hud_top: bool,
+    pub custom_cursor: bool,
+    pub weather_sync: bool,
+    pub auto_backup_on_launch: bool,
+    pub sfx_enabled: bool,
+    pub settings_subtab: usize,
+}
+
+impl Default for VfxEngine {
+    fn default() -> Self {
+        let p = MadnessThemeId::Emerald.primary_rgb();
+        let s = MadnessThemeId::Emerald.secondary_rgb();
+        Self {
+            particles: Vec::new(), mouse_offset: Vec2::ZERO, flash_alpha: 0.0, shake_intensity: 0.0, tab_fade: 1.0,
+            theme_id: MadnessThemeId::Emerald, cur_p: (p.0 as f32, p.1 as f32, p.2 as f32), cur_s: (s.0 as f32, s.1 as f32, s.2 as f32),
+            show_orbs: true, show_grid: true, show_particles: true, orb_speed: 1.0,
+            snow: crate::snow::SnowEngine::default(),
+            show_hw_hud: true,
+            hw_hud_top: false,
+            custom_cursor: true,
+            weather_sync: true,
+            auto_backup_on_launch: true,
+            sfx_enabled: true,
+            settings_subtab: 0,
+        }
+    }
+}
+
+impl VfxEngine {
+    pub fn accent(&self) -> Color32 { Color32::from_rgb(self.cur_p.0.round() as u8, self.cur_p.1.round() as u8, self.cur_p.2.round() as u8) }
+    pub fn secondary(&self) -> Color32 { Color32::from_rgb(self.cur_s.0.round() as u8, self.cur_s.1.round() as u8, self.cur_s.2.round() as u8) }
+    pub fn trigger_flash(&mut self, intensity: f32) { self.flash_alpha = intensity.clamp(0.0, 1.0); self.shake_intensity = 5.0 * intensity; }
+    pub fn spawn_burst(&mut self, center: Pos2, base_color: Color32, count: usize) {
+        for i in 0..count {
+            let angle = (i as f32 / count as f32) * std::f32::consts::TAU + (i as f32 * 0.37);
+            let speed = 70.0 + ((i * 29) % 115) as f32;
+            self.particles.push(Particle { pos: center, vel: Vec2::new(angle.cos() * speed, angle.sin() * speed), color: base_color, size: 2.5 + (i % 3) as f32, life: 0.45 + (i % 4) as f32 * 0.08, max_life: 0.75 });
+        }
+    }
+
+    pub fn update_and_paint_background(&mut self, ctx: &egui::Context, is_busy: bool) {
+        let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.05);
+        let time = ctx.input(|i| i.time) as f32;
+        let screen_rect = ctx.input(|i| i.viewport_rect());
+
+        let lerp_t = (dt * 9.0).min(1.0);
+        let (tp, ts) = (self.theme_id.primary_rgb(), self.theme_id.secondary_rgb());
+        let dp = (tp.0 as f32 - self.cur_p.0, tp.1 as f32 - self.cur_p.1, tp.2 as f32 - self.cur_p.2);
+        let ds = (ts.0 as f32 - self.cur_s.0, ts.1 as f32 - self.cur_s.1, ts.2 as f32 - self.cur_s.2);
+        let theme_anim = dp.0.abs() > 0.35 || dp.1.abs() > 0.35 || dp.2.abs() > 0.35 || ds.0.abs() > 0.35 || ds.1.abs() > 0.35 || ds.2.abs() > 0.35;
+        self.cur_p = (self.cur_p.0 + dp.0 * lerp_t, self.cur_p.1 + dp.1 * lerp_t, self.cur_p.2 + dp.2 * lerp_t);
+        self.cur_s = (self.cur_s.0 + ds.0 * lerp_t, self.cur_s.1 + ds.1 * lerp_t, self.cur_s.2 + ds.2 * lerp_t);
+
+        if let Some(pointer) = ctx.input(|i| i.pointer.hover_pos()) {
+            let norm = (pointer - screen_rect.center()) / (screen_rect.size() * 0.5).max(Vec2::splat(1.0));
+            let target = Vec2::new(-norm.x * 8.0, -norm.y * 8.0);
+            self.mouse_offset += (target - self.mouse_offset) * (dt * 6.0).min(1.0);
+        }
+
+        self.flash_alpha = (self.flash_alpha - dt * 1.8).max(0.0);
+        self.shake_intensity = (self.shake_intensity - dt * 22.0).max(0.0);
+        self.tab_fade = (self.tab_fade + dt * 5.5).min(1.0);
+        self.particles.retain_mut(|p| { p.life -= dt; p.pos += p.vel * dt; p.vel *= 0.92; p.life > 0.0 });
+
+        let bg = ctx.layer_painter(egui::LayerId::background());
+        let period = if self.weather_sync { DayPeriod::current() } else { DayPeriod::Day };
+        bg.rect_filled(screen_rect, 0.0, period.bg_color());
+        let (ac, sc) = (self.accent(), self.secondary());
+
+        if self.show_orbs {
+            let t = time * (if is_busy { 2.6 } else { 0.75 }) * self.orb_speed;
+            let boost = (if is_busy { 1.4 } else { 1.0 }) * period.orb_alpha_mul();
+            let orbs = [
+                (0.20 + 0.07 * (t * 0.55).sin(), 0.25 + 0.06 * (t * 0.45).cos(), 270.0, ac, 44, 1.0),
+                (0.80 + 0.08 * (t * 0.40).cos(), 0.74 + 0.07 * (t * 0.65).sin(), 300.0, sc, 40, 1.4),
+                (0.54 + 0.06 * (t * 0.60).sin(), 0.18 + 0.05 * (t * 0.50).cos(), 220.0, ac, 32, 1.2),
+                (0.16 + 0.05 * (t * 0.48).cos(), 0.80 + 0.06 * (t * 0.58).sin(), 240.0, sc, 30, 0.9),
+            ];
+            for (fx, fy, rad, col, alpha, par_mul) in orbs {
+                let c = Pos2::new(screen_rect.width() * fx + self.mouse_offset.x * par_mul, screen_rect.height() * fy + self.mouse_offset.y * par_mul);
+                paint_gradient_orb(&bg, c, rad, col.r(), col.g(), col.b(), ((alpha as f32 * boost).min(85.0)) as u8);
+            }
+        }
+        if self.show_particles {
+            let p_col = Color32::from_rgba_unmultiplied(ac.r(), ac.g(), ac.b(), 42);
+            for i in 0..22 {
+                let fi = i as f32;
+                let px = ((fi * 173.3 + time * (8.0 + (i % 5) as f32 * 3.0)) % screen_rect.width().max(1.0)) + self.mouse_offset.x * 1.6;
+                let py = ((fi * 97.7 + (time * 0.4 + fi).sin() * 24.0) % screen_rect.height().max(1.0)) + self.mouse_offset.y * 1.6;
+                bg.circle_filled(Pos2::new(px, py), 1.4 + (i % 2) as f32 * 0.7, p_col);
+            }
+        }
+        if self.show_grid {
+            let step = 42.0;
+            let (ox, oy) = (self.mouse_offset.x.rem_euclid(step), self.mouse_offset.y.rem_euclid(step));
+            let grid_col = Color32::from_rgba_unmultiplied(255, 255, 255, period.grid_alpha());
+            let (max_x, max_y) = (screen_rect.width().min(8192.0), screen_rect.height().min(8192.0));
+            let mut x = ox; while x < max_x { bg.line_segment([Pos2::new(x, 0.0), Pos2::new(x, max_y)], Stroke::new(1.0, grid_col)); x += step; }
+            let mut y = oy; while y < max_y { bg.line_segment([Pos2::new(0.0, y), Pos2::new(max_x, y)], Stroke::new(1.0, grid_col)); y += step; }
+        }
+        if is_busy || theme_anim || self.show_orbs || self.show_particles || self.flash_alpha > 0.0 || self.tab_fade < 1.0 || !self.particles.is_empty() {
+            ctx.request_repaint();
+        }
+    }
+
+    pub fn paint_foreground_fx(&mut self, ctx: &egui::Context) {
+        let ac = self.accent();
+        self.snow.update_and_paint(ctx, ctx.input(|i| i.viewport_rect()), ac);
+        let fg = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("madness_vfx_fg")));
+        for p in &self.particles {
+            let alpha = ((p.life / p.max_life).clamp(0.0, 1.0) * 255.0) as u8;
+            fg.circle_filled(p.pos, p.size * (p.life / p.max_life).max(0.3), Color32::from_rgba_unmultiplied(p.color.r(), p.color.g(), p.color.b(), alpha));
+        }
+        if self.flash_alpha > 0.001 {
+            let ac = self.accent();
+            fg.rect_filled(ctx.input(|i| i.viewport_rect()), 0.0, Color32::from_rgba_unmultiplied(ac.r(), ac.g(), ac.b(), (self.flash_alpha * 85.0) as u8));
+        }
+    }
+}
+
+pub fn sync_theme_visuals(ctx: &egui::Context, vfx: &VfxEngine) {
+    let accent = vfx.accent();
+    let mut style = (*ctx.style_of(egui::Theme::Dark)).clone();
+    style.visuals.dark_mode = true;
+    style.visuals.panel_fill = Color32::from_rgba_unmultiplied(14, 17, 24, 228);
+    style.visuals.window_fill = Color32::from_rgb(20, 24, 33);
+    style.visuals.widgets.inactive.corner_radius = CornerRadius::same(9);
+    style.visuals.widgets.hovered.corner_radius = CornerRadius::same(9);
+    style.visuals.widgets.active.corner_radius = CornerRadius::same(9);
+    style.visuals.widgets.inactive.bg_fill = Color32::from_rgb(26, 31, 42);
+    style.visuals.widgets.hovered.bg_fill = Color32::from_rgb(36, 44, 58);
+    style.visuals.widgets.hovered.bg_stroke = Stroke::new(1.1, accent);
+    style.visuals.selection.bg_fill = accent;
+    style.visuals.selection.stroke.color = Color32::from_rgb(12, 18, 16);
+    ctx.set_style_of(egui::Theme::Dark, style);
+}
+
+pub fn glowing_icon(ui: &mut egui::Ui, vfx: &mut VfxEngine, src: Option<egui::ImageSource<'static>>, fallback: &str, size: f32, dom_color: Option<Color32>) -> egui::Response {
+    let glow = dom_color.unwrap_or_else(|| vfx.accent());
+    let (base_rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
+    let hover_t = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.14);
+    let rect = Rect::from_center_size(base_rect.center(), base_rect.size() * (1.0 + 0.10 * hover_t));
+    let painter = ui.painter();
+    painter.rect_filled(rect.expand(4.0 + 3.0 * hover_t), 11.0, Color32::from_rgba_unmultiplied(glow.r(), glow.g(), glow.b(), (22.0 + 38.0 * hover_t) as u8));
+    if let Some(img_src) = src { egui::Image::new(img_src).corner_radius(8.0).paint_at(ui, rect); }
+    else { painter.rect_filled(rect, 8.0, Color32::from_rgb(34, 40, 52)); painter.text(rect.center(), egui::Align2::CENTER_CENTER, fallback, egui::FontId::proportional(size * 0.44), glow); }
+    painter.rect_stroke(rect, 8.0, Stroke::new(1.2 + hover_t * 0.8, Color32::from_rgba_unmultiplied(glow.r(), glow.g(), glow.b(), 180)), egui::StrokeKind::Inside);
+    if resp.clicked() { vfx.spawn_burst(rect.center(), glow, 18); }
+    resp
+}
+
+pub fn liquid_progress_bar(ui: &mut egui::Ui, progress: f32, done: usize, total: usize, label: &str) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 24.0), Sense::hover());
+    let painter = ui.painter();
+    let ratio = progress.clamp(0.0, 1.0);
+    painter.rect_filled(rect, 12.0, Color32::from_rgb(20, 24, 32));
+    if ratio > 0.005 {
+        painter.rect_filled(Rect::from_min_size(rect.min, Vec2::new(rect.width() * ratio, rect.height())), 12.0, Color32::from_rgb(22, 185, 92));
+    }
+    painter.text(rect.center(), egui::Align2::CENTER_CENTER, format!("{} • {}/{} ({:.0}%)", label, done, total, ratio * 100.0), egui::FontId::monospace(12.0), Color32::WHITE);
+}
+
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DayPeriod {
+    Morning, // 06:00 - 11:59
+    Day,     // 12:00 - 17:59
+    Evening, // 18:00 - 22:59
+    Night,   // 23:00 - 05:59
+}
+
+impl DayPeriod {
+    pub fn current() -> Self {
+        // Определяем локальный час через системное время + смещение часового пояса
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let tz_offset_secs = 6 * 3600; // Омск / UTC+6 (или системный)
+        let hour = (((secs + tz_offset_secs).rem_euclid(86400)) / 3600) as u32;
+        match hour {
+            6..=11 => Self::Morning,
+            12..=17 => Self::Day,
+            18..=22 => Self::Evening,
+            _ => Self::Night,
+        }
+    }
+
+    pub fn bg_color(self) -> Color32 {
+        match self {
+            Self::Morning => Color32::from_rgb(20, 25, 36),
+            Self::Day => Color32::from_rgb(13, 16, 23),
+            Self::Evening => Color32::from_rgb(14, 15, 26),
+            Self::Night => Color32::from_rgb(7, 9, 15),
+        }
+    }
+
+    pub fn orb_alpha_mul(self) -> f32 {
+        match self {
+            Self::Morning => 1.22,
+            Self::Day => 1.0,
+            Self::Evening => 0.85,
+            Self::Night => 1.15,
+        }
+    }
+
+    pub fn grid_alpha(self) -> u8 {
+        match self {
+            Self::Morning => 4,
+            Self::Day => 6,
+            Self::Evening => 5,
+            Self::Night => 7,
+        }
+    }
+}
+
+pub fn paint_custom_cursor(ctx: &egui::Context, accent: Color32) {
+    let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) else { return; };
+    let is_down = ctx.input(|i| i.pointer.primary_down() || i.pointer.secondary_down());
+    let cur_icon = ctx.output(|o| o.cursor_icon);
+    let is_hand = matches!(cur_icon, egui::CursorIcon::PointingHand | egui::CursorIcon::Grab | egui::CursorIcon::Grabbing);
+    ctx.set_cursor_icon(egui::CursorIcon::None);
+
+    let fg = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("madness_neon_cursor")));
+    if is_hand {
+        // Неоновая «рука» / кольцо захвата при наведении на кнопку или перетаскивании графа
+        let r = if is_down { 8.5 } else { 10.5 };
+        fg.circle_filled(pos, r + 4.0, Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 45));
+        fg.circle_stroke(pos, r, Stroke::new(1.8, accent));
+        fg.circle_filled(pos, 2.8, Color32::WHITE);
+    } else {
+        // Неоновая векторная стрелка цвета темы
+        let pts = vec![
+            pos,
+            pos + Vec2::new(0.0, 16.0),
+            pos + Vec2::new(4.2, 12.2),
+            pos + Vec2::new(7.4, 18.5),
+            pos + Vec2::new(9.8, 17.3),
+            pos + Vec2::new(6.6, 11.0),
+            pos + Vec2::new(12.0, 11.0),
+        ];
+        fg.add(egui::Shape::convex_polygon(pts.clone(), Color32::from_rgb(12, 16, 22), Stroke::new(1.5, accent)));
+        fg.circle_filled(pos + Vec2::new(2.5, 4.5), 1.6, accent);
+    }
+}
+
+=== FILE: snow.rs ===
+use eframe::egui::{self, Color32, Pos2, Rect, Vec2};
+
+pub struct Snowflake {
+    pub pos: Pos2,
+    pub vel: Vec2,
+    pub size: f32,
+    pub alpha: u8,
+    pub phase: f32,
+    pub landed_ttl: f32, // > 0.0 значит снежинка лежит на верхней грани кнопки/карточки
+}
+
+pub struct SnowEngine {
+    pub flakes: Vec<Snowflake>,
+    pub ledges: Vec<Rect>,
+    pub active: bool,
+    pub intensity: usize,
+    seed: u64,
+}
+
+impl Default for SnowEngine {
+    fn default() -> Self {
+        Self {
+            flakes: Vec::with_capacity(220),
+            ledges: Vec::with_capacity(64),
+            active: true,
+            intensity: 140,
+            seed: 0x5EED_2026_1209,
+        }
+    }
+}
+
+impl SnowEngine {
+    fn next_rand(&mut self) -> f32 {
+        self.seed = self.seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((self.seed >> 32) as f32) / (u32::MAX as f32)
+    }
+
+    /// Регистрирует кнопку, карточку или панель как «полку», на которую может приземлиться снег
+    pub fn add_ledge(&mut self, rect: Rect) {
+        if self.active && rect.width() >= 18.0 && rect.height() >= 12.0 {
+            self.ledges.push(rect);
+        }
+    }
+
+    pub fn update_and_paint(&mut self, ctx: &egui::Context, rect: Rect, _accent: Color32) {
+        if !self.active {
+            self.flakes.clear();
+            self.ledges.clear();
+            return;
+        }
+        let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.05);
+        let time = ctx.input(|i| i.time) as f32;
+        let pointer = ctx.input(|i| i.pointer.hover_pos());
+        let pointer_vel = ctx.input(|i| i.pointer.velocity());
+
+        let target = self.intensity.clamp(10, 350);
+        while self.flakes.len() < target {
+            let x = rect.left() + self.next_rand() * rect.width().max(1.0);
+            let y = if self.flakes.len() < target / 2 {
+                rect.top() + self.next_rand() * rect.height().max(1.0)
+            } else {
+                rect.top() - self.next_rand() * 28.0
+            };
+            let depth = self.next_rand();
+            let rx = self.next_rand();
+            let rph = self.next_rand();
+            self.flakes.push(Snowflake {
+                pos: Pos2::new(x, y),
+                vel: Vec2::new((rx - 0.5) * 18.0, 28.0 + depth * 52.0),
+                size: 1.3 + depth * 2.2,
+                alpha: (115.0 + depth * 140.0) as u8,
+                phase: rph * std::f32::consts::TAU,
+                landed_ttl: 0.0,
+            });
+        }
+        if self.flakes.len() > target {
+            self.flakes.truncate(target);
+        }
+
+        let w = rect.width().max(1.0);
+        let mut rng_seed = self.seed;
+        let mut fast_rand = || -> f32 {
+            rng_seed = rng_seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            ((rng_seed >> 32) as f32) / (u32::MAX as f32)
+        };
+
+        let ledges = &self.ledges;
+        self.flakes.retain_mut(|f| {
+            // Если снежинка лежит на верхней грани кнопки/карточки
+            if f.landed_ttl > 0.0 {
+                f.landed_ttl -= dt;
+                // Если курсор навели на кнопку — сдуваем снежинку обратно в полёт!
+                if let Some(mp) = pointer {
+                    let diff = f.pos - mp;
+                    let dist = diff.length();
+                    if dist < 55.0 && dist > 0.5 {
+                        f.landed_ttl = 0.0;
+                        f.vel = (diff / dist) * 95.0 + Vec2::new(0.0, -35.0);
+                    }
+                }
+                return f.landed_ttl > 0.0;
+            }
+
+            let prev_y = f.pos.y;
+            f.vel.y = (f.vel.y + 8.0 * dt).min(95.0);
+            f.vel.x += ((time * 1.4 + f.phase).sin() * 14.0 - f.vel.x * 0.6) * dt;
+
+            if let Some(mp) = pointer {
+                let diff = f.pos - mp;
+                let dist = diff.length();
+                if dist < 90.0 && dist > 0.5 {
+                    let push = (1.0 - dist / 90.0) * 250.0;
+                    f.vel += (diff / dist) * push * dt + pointer_vel * 0.08 * dt;
+                }
+            }
+
+            f.pos += f.vel * dt;
+            if f.pos.x < rect.left() { f.pos.x += w; }
+            if f.pos.x > rect.right() { f.pos.x -= w; }
+
+            // Проверяем столкновение с верхними гранями кнопок, карточек и панелей
+            for ledge in ledges {
+                if prev_y <= ledge.top() + 1.5
+                    && f.pos.y >= ledge.top()
+                    && f.pos.x >= ledge.left() + 3.0
+                    && f.pos.x <= ledge.right() - 3.0
+                {
+                    if fast_rand() < 0.42 {
+                        f.pos.y = ledge.top() - f.size * 1.0;
+                        f.vel = Vec2::ZERO;
+                        f.landed_ttl = 2.8 + fast_rand() * 3.5;
+                        return true;
+                    }
+                }
+            }
+
+            f.pos.y < rect.bottom() + 4.0
+        });
+        self.seed = rng_seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+
+        let fg = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("madness_snow_layer")));
+        for f in &self.flakes {
+            let (sz, al) = if f.landed_ttl > 0.0 {
+                let k = (f.landed_ttl / 2.5).clamp(0.2, 1.0);
+                (f.size * (0.7 + 0.3 * k), (f.alpha as f32 * k) as u8)
+            } else {
+                (f.size, f.alpha)
+            };
+            fg.circle_filled(f.pos, sz, Color32::from_rgba_unmultiplied(242, 248, 255, al));
+        }
+
+        // Очищаем список полок для следующего кадра
+        self.ledges.clear();
+        ctx.request_repaint();
+    }
+}
+
+=== FILE: audio.rs ===
+use crate::api::base_dir;
+use rodio::{Decoder, OutputStream, Sink, Source};
+use std::fs::{self, File};
+use std::io::BufReader;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+#[derive(Clone, Copy)]
+pub enum SfxEvent { Click, Notify, GameLaunch }
+
+pub enum AudioCmd {
+    Sfx(SfxEvent),
+    PlayTrack(PathBuf),
+    Pause,
+    Resume,
+    SetVolume(f32),
+}
+
+#[derive(Clone, Debug)]
+pub struct TrackEntry {
+    pub title: String,
+    pub path: PathBuf,
+}
+
+#[derive(Default)]
+pub struct MusicSharedState {
+    pub playlist: Vec<TrackEntry>,
+    pub current_idx: usize,
+    pub is_playing: bool,
+    pub muted: bool,
+    pub volume: f32,
+    pub play_in_game_bg: bool,
+}
+
+#[derive(Clone)]
+pub struct AudioEngine {
+    tx: Sender<AudioCmd>,
+    pub state: Arc<Mutex<MusicSharedState>>,
+}
+
+fn scan_all_music_tracks() -> Vec<TrackEntry> {
+    let mut tracks = Vec::new();
+    // 1. Пользовательская папка музыки
+    for dir in [base_dir().join("music"), PathBuf::from("assets/music")] {
+        if let Ok(rd) = fs::read_dir(&dir) {
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if let Some(ext) = p.extension().and_then(|s| s.to_str()) {
+                    if matches!(ext.to_ascii_lowercase().as_str(), "ogg" | "mp3" | "wav" | "flac") {
+                        let title = p.file_stem().and_then(|s| s.to_str()).unwrap_or("Track").to_owned();
+                        tracks.push(TrackEntry { title, path: p });
+                    }
+                }
+            }
+        }
+    }
+    // 2. Оригинальные саундтреки Minecraft из кэша assets/indexes/*.json (C418, Lena Raine и др.)
+    let indexes_dir = base_dir().join("assets/indexes");
+    let objects_dir = base_dir().join("assets/objects");
+    if let Ok(rd) = fs::read_dir(&indexes_dir) {
+        if let Some(idx_file) = rd.flatten().map(|e| e.path()).find(|p| p.extension().and_then(|s| s.to_str()) == Some("json")) {
+            if let Ok(raw) = fs::read_to_string(&idx_file) {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                    if let Some(objs) = val.get("objects").and_then(|o| o.as_object()) {
+                        for (key, meta) in objs {
+                            if key.contains("sounds/music/") && key.ends_with(".ogg") {
+                                if let Some(hash) = meta.get("hash").and_then(|h| h.as_str()) {
+                                    if hash.len() >= 2 {
+                                        let obj_path = objects_dir.join(&hash[..2]).join(hash);
+                                        if obj_path.is_file() {
+                                            let raw_name = Path::new(key).file_stem().and_then(|s| s.to_str()).unwrap_or("MC Music");
+                                            let pretty = raw_name.replace('_', " ");
+                                            if !tracks.iter().any(|t| t.title.eq_ignore_ascii_case(&pretty)) {
+                                                tracks.push(TrackEntry { title: pretty, path: obj_path });
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    tracks.sort_by(|a, b| a.title.cmp(&b.title));
+    tracks
+}
+
+impl Default for AudioEngine {
+    fn default() -> Self {
+        let (tx, rx) = mpsc::channel::<AudioCmd>();
+        let playlist = scan_all_music_tracks();
+        let state = Arc::new(Mutex::new(MusicSharedState {
+            playlist,
+            current_idx: 0,
+            is_playing: false,
+            muted: false,
+            volume: 0.45,
+            play_in_game_bg: false,
+        }));
+        let st_bg = Arc::clone(&state);
+
+        thread::spawn(move || {
+            let Ok((_stream, handle)) = OutputStream::try_default() else { return };
+            let mut music_sink: Option<Sink> = None;
+
+            while let Ok(cmd) = rx.recv() {
+                match cmd {
+                    AudioCmd::Sfx(ev) => {
+                        if let Ok(sink) = Sink::try_new(&handle) {
+                            match ev {
+                                SfxEvent::Click => sink.append(rodio::source::SineWave::new(520.0).take_duration(Duration::from_millis(24)).amplify(0.08)),
+                                SfxEvent::Notify => {
+                                    sink.append(rodio::source::SineWave::new(587.33).take_duration(Duration::from_millis(75)).amplify(0.14));
+                                    sink.append(rodio::source::SineWave::new(880.00).take_duration(Duration::from_millis(120)).amplify(0.16));
+                                }
+                                SfxEvent::GameLaunch => {
+                                    sink.append(rodio::source::SineWave::new(110.0).take_duration(Duration::from_millis(380)).amplify(0.22));
+                                    sink.append(rodio::source::SineWave::new(220.0).take_duration(Duration::from_millis(380)).amplify(0.16));
+                                }
+                            }
+                            sink.detach();
+                        }
+                    }
+                    AudioCmd::PlayTrack(path) => {
+                        if let Some(old) = music_sink.take() { old.stop(); }
+                        if let Ok(file) = File::open(&path) {
+                            if let Ok(dec) = Decoder::new(BufReader::new(file)) {
+                                if let Ok(sink) = Sink::try_new(&handle) {
+                                    let (vol, muted) = { let s = st_bg.lock().unwrap_or_else(|e| e.into_inner()); (s.volume, s.muted) };
+                                    sink.set_volume(if muted { 0.0 } else { vol });
+                                    sink.append(dec.repeat_infinite());
+                                    sink.play();
+                                    music_sink = Some(sink);
+                                    if let Ok(mut s) = st_bg.lock() { s.is_playing = true; }
+                                }
+                            }
+                        }
+                    }
+                    AudioCmd::Pause => {
+                        if let Some(ref s) = music_sink { s.pause(); }
+                        if let Ok(mut st) = st_bg.lock() { st.is_playing = false; }
+                    }
+                    AudioCmd::Resume => {
+                        if let Some(ref s) = music_sink { s.play(); }
+                        if let Ok(mut st) = st_bg.lock() { st.is_playing = true; }
+                    }
+                    AudioCmd::SetVolume(v) => {
+                        if let Some(ref s) = music_sink { s.set_volume(v.clamp(0.0, 1.0)); }
+                    }
+                }
+            }
+        });
+        Self { tx, state }
+    }
+}
+
+impl AudioEngine {
+    pub fn play(&self, ev: SfxEvent) { let _ = self.tx.send(AudioCmd::Sfx(ev)); }
+
+    pub fn toggle_play_pause(&self) {
+        let (playing, track_path) = {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            (st.is_playing, st.playlist.get(st.current_idx).map(|t| t.path.clone()))
+        };
+        if playing {
+            let _ = self.tx.send(AudioCmd::Pause);
+        } else if let Some(p) = track_path {
+            let _ = self.tx.send(AudioCmd::PlayTrack(p));
+        }
+    }
+
+    pub fn next_track(&self) {
+        let path = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.playlist.is_empty() { return; }
+            st.current_idx = (st.current_idx + 1) % st.playlist.len();
+            Some(st.playlist[st.current_idx].path.clone())
+        };
+        if let Some(p) = path { let _ = self.tx.send(AudioCmd::PlayTrack(p)); }
+    }
+
+    pub fn prev_track(&self) {
+        let path = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.playlist.is_empty() { return; }
+            st.current_idx = if st.current_idx == 0 { st.playlist.len() - 1 } else { st.current_idx - 1 };
+            Some(st.playlist[st.current_idx].path.clone())
+        };
+        if let Some(p) = path { let _ = self.tx.send(AudioCmd::PlayTrack(p)); }
+    }
+
+    pub fn set_volume(&self, v: f32) {
+        let actual = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.volume = v.clamp(0.0, 1.0);
+            if st.muted { 0.0 } else { st.volume }
+        };
+        let _ = self.tx.send(AudioCmd::SetVolume(actual));
+    }
+
+    pub fn toggle_mute(&self) {
+        let vol = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.muted = !st.muted;
+            if st.muted { 0.0 } else { st.volume }
+        };
+        let _ = self.tx.send(AudioCmd::SetVolume(vol));
+    }
+
+    pub fn on_game_launch(&self) {
+        let bg = self.state.lock().unwrap_or_else(|e| e.into_inner()).play_in_game_bg;
+        if !bg {
+            let _ = self.tx.send(AudioCmd::Pause);
+        }
+    }
+}
+
+=== FILE: icons.rs ===
+use crate::api::{base_dir, client};
+use eframe::egui;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs;
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+const MAX_ICONS_IN_RAM: usize = 120;
+
+#[derive(Default)]
+struct BoundedIconMap {
+    map: HashMap<String, (Arc<[u8]>, Option<egui::Color32>)>,
+    order: VecDeque<String>,
+}
+
+impl BoundedIconMap {
+    fn get(&mut self, url: &str) -> Option<(Arc<[u8]>, Option<egui::Color32>)> {
+        let entry = self.map.get(url)?.clone();
+        if let Some(pos) = self.order.iter().position(|u| u == url) {
+            self.order.remove(pos);
+            self.order.push_back(url.to_owned());
+        }
+        Some(entry)
+    }
+
+    fn insert(&mut self, url: String, bytes: Arc<[u8]>, color: Option<egui::Color32>, ctx: &egui::Context) {
+        if self.map.contains_key(&url) {
+            if let Some(pos) = self.order.iter().position(|u| u == &url) {
+                self.order.remove(pos);
+            }
+        } else if self.map.len() >= MAX_ICONS_IN_RAM {
+            if let Some(oldest) = self.order.pop_front() {
+                self.map.remove(&oldest);
+                let old_uri = format!("bytes://{}", IconCache::hash_name(&oldest));
+                ctx.forget_image(&old_uri);
+            }
+        }
+        self.order.push_back(url.clone());
+        self.map.insert(url, (bytes, color));
+    }
+}
+
+#[derive(Default, Clone)]
+pub struct IconCache {
+    loaded: Arc<Mutex<BoundedIconMap>>,
+    pending: Arc<Mutex<HashSet<String>>>,
+}
+
+impl IconCache {
+    pub fn invalidate_local(&self, ctx: &egui::Context, path: &std::path::Path) {
+        let key = format!("file://{}", path.display());
+        let mut guard = self.loaded.lock().unwrap_or_else(|e| e.into_inner());
+        guard.map.remove(&key);
+        if let Some(pos) = guard.order.iter().position(|u| u == &key) {
+            guard.order.remove(pos);
+        }
+        let uri = format!("bytes://{}", Self::hash_name(&key));
+        ctx.forget_image(&uri);
+        let _ = fs::remove_file(path.with_extension("png.color.json"));
+    }
+
+    pub fn local_icon_and_color(&self, ctx: &egui::Context, path: &std::path::Path) -> Option<(egui::ImageSource<'static>, Option<egui::Color32>)> {
+        if !path.is_file() {
+            return None;
+        }
+        let key = format!("file://{}", path.display());
+        if let Some((bytes, col)) = self.loaded.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+            let uri = format!("bytes://{}", Self::hash_name(&key));
+            return Some((egui::ImageSource::Bytes { uri: uri.into(), bytes: bytes.into() }, col));
+        }
+        let raw = fs::read(path).ok()?;
+        let color_path = path.with_extension("png.color.json");
+        let col = Self::load_or_compute_color(&raw, &color_path);
+        let arc_bytes: Arc<[u8]> = Arc::from(raw);
+        let uri = format!("bytes://{}", Self::hash_name(&key));
+        self.loaded.lock().unwrap_or_else(|e| e.into_inner()).insert(key, Arc::clone(&arc_bytes), col, ctx);
+        Some((egui::ImageSource::Bytes { uri: uri.into(), bytes: arc_bytes.into() }, col))
+    }
+
+    pub fn dominant_color(&self, url: &str) -> Option<egui::Color32> {
+        self.loaded
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .map
+            .get(url)
+            .and_then(|(_, c)| *c)
+    }
+
+    pub fn get_or_fetch(&self, ctx: &egui::Context, url: &str, proxy_url: &str) -> Option<egui::ImageSource<'static>> {
+        if let Some((bytes, _)) = self.loaded.lock().unwrap_or_else(|e| e.into_inner()).get(url) {
+            let uri = format!("bytes://{}", Self::hash_name(url));
+            return Some(egui::ImageSource::Bytes {
+                uri: uri.into(),
+                bytes: bytes.into(),
+            });
+        }
+
+        let mut pend = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if pend.contains(url) {
+            return None;
+        }
+        pend.insert(url.to_owned());
+        drop(pend);
+
+        let url_owned = url.to_owned();
+        let proxy_owned = proxy_url.to_owned();
+        let loaded_ref = Arc::clone(&self.loaded);
+        let pending_ref = Arc::clone(&self.pending);
+        let ctx_clone = ctx.clone();
+
+        thread::spawn(move || {
+            let cache_dir = base_dir().join("cache/icons");
+            let _ = fs::create_dir_all(&cache_dir);
+            let fname = Self::hash_name(&url_owned);
+            let file_path = cache_dir.join(&fname);
+            let color_path = cache_dir.join(format!("{}.color.json", fname));
+
+            let data = if file_path.exists() {
+                fs::read(&file_path).ok()
+            } else {
+                client(&proxy_owned)
+                    .ok()
+                    .and_then(|c| c.get(&url_owned).send().ok())
+                    .and_then(|resp| resp.bytes().ok())
+                    .map(|b| {
+                        let vec = b.to_vec();
+                        let _ = fs::write(&file_path, &vec);
+                        vec
+                    })
+            };
+
+            if let Some(bytes) = data {
+                let dom_color = Self::load_or_compute_color(&bytes, &color_path);
+                loaded_ref
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(url_owned.clone(), Arc::from(bytes), dom_color, &ctx_clone);
+                ctx_clone.request_repaint();
+            }
+            pending_ref.lock().unwrap_or_else(|e| e.into_inner()).remove(&url_owned);
+        });
+
+        None
+    }
+
+    /// Возвращает чёткую 64x64 голову скина (Nearest-Neighbor без мыла + 2-й слой шлема)
+    pub fn get_or_fetch_crisp_head(
+        &self,
+        ctx: &egui::Context,
+        username: &str,
+        skin_url: Option<&str>,
+        proxy_url: &str,
+    ) -> Option<egui::ImageSource<'static>> {
+        let key = format!("head_crisp://{}|{}", username, skin_url.unwrap_or("offline"));
+        if let Some((bytes, _)) = self.loaded.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+            let uri = format!("bytes://{}", Self::hash_name(&key));
+            return Some(egui::ImageSource::Bytes { uri: uri.into(), bytes: bytes.into() });
+        }
+        let mut pend = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if pend.contains(&key) { return None; }
+        pend.insert(key.clone());
+        drop(pend);
+
+        let skin_owned = skin_url.map(|s| s.to_owned());
+        let user_owned = username.to_owned();
+        let proxy_owned = proxy_url.to_owned();
+        let loaded_ref = Arc::clone(&self.loaded);
+        let pending_ref = Arc::clone(&self.pending);
+        let ctx_clone = ctx.clone();
+
+        thread::spawn(move || {
+            let fetch_url = skin_owned.unwrap_or_else(|| format!("https://minotar.net{}", user_owned));
+            let raw_skin = client(&proxy_owned)
+                .ok()
+                .and_then(|c| c.get(&fetch_url).send().ok())
+                .and_then(|r| r.bytes().ok())
+                .map(|b| b.to_vec());
+
+            let png_bytes = raw_skin.and_then(|b| {
+                let img = image::load_from_memory(&b).ok()?.to_rgba8();
+                if img.width() < 64 || img.height() < 32 { return None; }
+                let mut out = image::RgbaImage::new(64, 64);
+                for y in 0..8u32 {
+                    for x in 0..8u32 {
+                        let mut px = *img.get_pixel(8 + x, 8 + y);
+                        // Накладываем второй слой (шлем/волосы) с координат (40+x, 8+y)
+                        let hat = *img.get_pixel(40 + x, 8 + y);
+                        if hat.0[3] > 20 {
+                            let a = hat.0[3] as f32 / 255.0;
+                            for c in 0..3 {
+                                px.0[c] = (px.0[c] as f32 * (1.0 - a) + hat.0[c] as f32 * a).round() as u8;
+                            }
+                            px.0[3] = 255;
+                        }
+                        for dy in 0..8u32 {
+                            for dx in 0..8u32 {
+                                out.put_pixel(x * 8 + dx, y * 8 + dy, px);
+                            }
+                        }
+                    }
+                }
+                let mut buf = std::io::Cursor::new(Vec::new());
+                image::DynamicImage::ImageRgba8(out).write_to(&mut buf, image::ImageFormat::Png).ok()?;
+                Some(buf.into_inner())
+            });
+
+            if let Some(bytes) = png_bytes {
+                loaded_ref.lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone(), Arc::from(bytes), None, &ctx_clone);
+                ctx_clone.request_repaint();
+            }
+            pending_ref.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+        });
+        None
+    }
+
+    pub fn compute_server_accent_color(rgba: &[u8], fallback: egui::Color32) -> egui::Color32 {
+        let (mut sr, mut sg, mut sb, mut total_w) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+        for px in rgba.chunks_exact(4) {
+            let a = px[3] as f64 / 255.0;
+            if a < 0.4 { continue; }
+            let (r, g, b) = (px[0] as f64 / 255.0, px[1] as f64 / 255.0, px[2] as f64 / 255.0);
+            let max_c = r.max(g).max(b);
+            let min_c = r.min(g).min(b);
+            let delta = max_c - min_c;
+            if max_c < 0.14 || (max_c > 0.94 && delta < 0.08) { continue; }
+            let sat = if max_c > 0.0 { delta / max_c } else { 0.0 };
+            let w = a * (0.15 + sat.powi(2) * 4.5) * (0.4 + 0.6 * max_c);
+            sr += px[0] as f64 * w; sg += px[1] as f64 * w; sb += px[2] as f64 * w;
+            total_w += w;
+        }
+        if total_w <= 0.001 { return fallback; }
+        let (mut r, mut g, mut b) = ((sr / total_w) as u8, (sg / total_w) as u8, (sb / total_w) as u8);
+        let lum = 0.2126 * (r as f32) + 0.7152 * (g as f32) + 0.0722 * (b as f32);
+        if lum < 75.0 && lum > 1.0 {
+            let boost = (75.0 / lum).min(2.2);
+            r = ((r as f32) * boost).min(255.0) as u8;
+            g = ((g as f32) * boost).min(255.0) as u8;
+            b = ((b as f32) * boost).min(255.0) as u8;
+        }
+        egui::Color32::from_rgb(r, g, b)
+    }
+
+    pub fn paint_server_card_bg(p: &egui::Painter, rect: egui::Rect, server_accent: egui::Color32, hovered: bool, selected: bool) {
+        let fill_alpha = if selected { 36 } else if hovered { 24 } else { 14 };
+        let stroke_alpha = if selected { 235 } else if hovered { 175 } else { 95 };
+        p.rect_filled(rect, 10.0, egui::Color32::from_rgb(17, 22, 32));
+        p.rect_filled(rect, 10.0, egui::Color32::from_rgba_unmultiplied(server_accent.r(), server_accent.g(), server_accent.b(), fill_alpha));
+        p.rect_stroke(rect, 10.0, egui::Stroke::new(if selected { 1.6 } else { 1.1 }, egui::Color32::from_rgba_unmultiplied(server_accent.r(), server_accent.g(), server_accent.b(), stroke_alpha)), egui::StrokeKind::Inside);
+    }
+
+    fn load_or_compute_color(bytes: &[u8], color_path: &std::path::Path) -> Option<egui::Color32> {
+        if let Ok(raw) = fs::read_to_string(color_path) {
+            if let Ok([r, g, b]) = serde_json::from_str::<[u8; 3]>(&raw) {
+                return Some(egui::Color32::from_rgb(r, g, b));
+            }
+        }
+        let img = image::load_from_memory(bytes).ok()?.to_rgba8();
+        let (mut sr, mut sg, mut sb, mut count) = (0u64, 0u64, 0u64, 0u64);
+        for px in img.pixels() {
+            let [r, g, b, a] = px.0;
+            if a < 140 {
+                continue;
+            }
+            let max_c = r.max(g).max(b);
+            let min_c = r.min(g).min(b);
+            if max_c < 35 || min_c > 235 {
+                continue;
+            }
+            let weight = (max_c - min_c) as u64 + 16;
+            sr += r as u64 * weight;
+            sg += g as u64 * weight;
+            sb += b as u64 * weight;
+            count += weight;
+        }
+        let rgb = if count > 0 {
+            [(sr / count) as u8, (sg / count) as u8, (sb / count) as u8]
+        } else {
+            return None;
+        };
+        if let Ok(json) = serde_json::to_string(&rgb) {
+            let _ = fs::write(color_path, json);
+        }
+        Some(egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2]))
+    }
+
+    pub(crate) fn hash_name(url: &str) -> String {
+        let ext = if url.ends_with(".png") {
+            "png"
+        } else if url.ends_with(".jpg") || url.ends_with(".jpeg") {
+            "jpg"
+        } else {
+            "webp"
+        };
+        let mut h: u64 = 14695981039346656037;
+        for b in url.as_bytes() {
+            h ^= *b as u64;
+            h = h.wrapping_mul(1099511628211);
+        }
+        format!("{:x}.{}", h, ext)
+    }
+}
+
+=== FILE: logs.rs ===
+use eframe::egui;
+use std::collections::VecDeque;
+use std::fs::{self, File};
+use std::io::{BufWriter, Write};
+use std::sync::{Arc, Mutex};
+
+const MAX_LOG_LINES: usize = 5000;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LogLevel {
+ Info,
+ Warn,
+ Error,
+}
+
+#[derive(Clone, Debug)]
+pub struct LogEntry {
+ pub level: LogLevel,
+ pub text: String,
+}
+
+pub struct LogStore {
+ pub entries: VecDeque<LogEntry>,
+ pub show_info: bool,
+ pub show_warn: bool,
+ pub show_error: bool,
+ pub auto_scroll: bool,
+ pub filter_text: String,
+ pub pending_crash_dir: Option<std::path::PathBuf>,
+ writer: Option<BufWriter<File>>,
+}
+
+impl Default for LogStore {
+ fn default() -> Self {
+ let log_dir = crate::api::base_dir().join("logs");
+ let _ = fs::create_dir_all(&log_dir);
+ let writer = File::create(log_dir.join("latest.log")).ok().map(BufWriter::new);
+ Self {
+ entries: VecDeque::with_capacity(512),
+ show_info: true,
+ show_warn: true,
+ show_error: true,
+ auto_scroll: true,
+ filter_text: String::new(),
+ pending_crash_dir: None,
+ writer,
+ }
+ }
+}
+
+pub fn classify_line(line: &str) -> LogLevel {
+ let up = line.to_ascii_uppercase();
+ if up.contains("/ERROR")
+ || up.contains("[ERROR]")
+ || up.contains("EXCEPTION")
+ || up.contains("FATAL")
+ || up.contains("CRASH")
+ || up.trim_start().starts_with("AT ")
+ || up.starts_with("CAUSED BY:")
+ {
+ LogLevel::Error
+ } else if up.contains("/WARN") || up.contains("[WARN]") || up.contains("WARNING") {
+ LogLevel::Warn
+ } else {
+ LogLevel::Info
+ }
+}
+
+impl LogStore {
+ pub fn push_line(&mut self, raw: String, force_error: bool) {
+ let level = if force_error {
+ let detected = classify_line(&raw);
+ if detected == LogLevel::Info { LogLevel::Warn } else { detected }
+ } else {
+ classify_line(&raw)
+ };
+ if let Some(ref mut w) = self.writer {
+ let _ = writeln!(w, "{}", raw);
+ if level == LogLevel::Error {
+ let _ = w.flush();
+ }
+ }
+ if self.entries.len() >= MAX_LOG_LINES {
+ self.entries.pop_front();
+ }
+ self.entries.push_back(LogEntry { level, text: raw });
+ }
+
+ pub fn clear(&mut self) {
+ self.entries.clear();
+ let log_dir = crate::api::base_dir().join("logs");
+ let _ = fs::create_dir_all(&log_dir);
+ self.writer = File::create(log_dir.join("latest.log")).ok().map(BufWriter::new);
+ }
+
+ pub fn flush(&mut self) {
+ if let Some(ref mut w) = self.writer {
+ let _ = w.flush();
+ }
+ }
+}
+
+pub type SharedLogs = Arc<Mutex<LogStore>>;
+
+pub fn render_logs_tab(ui: &mut egui::Ui, logs: &SharedLogs, status: &mut String) {
+    let (mut show_info, mut show_warn, mut show_error, mut auto_scroll, mut filter_text, c_info, c_warn, c_err, visible) = {
+        let store = logs.lock().unwrap_or_else(|e| e.into_inner());
+        let needle = store.filter_text.to_ascii_lowercase();
+        let (mut ci, mut cw, mut ce) = (0usize, 0usize, 0usize);
+        let mut vis = Vec::with_capacity(store.entries.len());
+        for (i, e) in store.entries.iter().enumerate() {
+            match e.level {
+                LogLevel::Info => ci += 1,
+                LogLevel::Warn => cw += 1,
+                LogLevel::Error => ce += 1,
+            }
+            let ok = match e.level {
+                LogLevel::Info => store.show_info,
+                LogLevel::Warn => store.show_warn,
+                LogLevel::Error => store.show_error,
+            };
+            if ok && (needle.is_empty() || e.text.to_ascii_lowercase().contains(&needle)) {
+                vis.push((i + 1, e.clone()));
+            }
+        }
+        (store.show_info, store.show_warn, store.show_error, store.auto_scroll, store.filter_text.clone(), ci, cw, ce, vis)
+    };
+
+    let mut do_copy = false;
+    let mut do_clear = false;
+
+    egui::Frame::group(ui.style())
+        .fill(egui::Color32::from_rgb(18, 22, 30))
+        .corner_radius(egui::CornerRadius::same(10))
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let pill = |ui: &mut egui::Ui, on: &mut bool, label: String, col: egui::Color32| {
+                    let bg = if *on { col.linear_multiply(0.24) } else { egui::Color32::from_rgb(24, 28, 38) };
+                    let fg = if *on { col } else { egui::Color32::from_rgb(130, 138, 152) };
+                    let btn = egui::Button::new(egui::RichText::new(label).strong().small().color(fg))
+                        .fill(bg)
+                        .stroke(egui::Stroke::new(1.0, if *on { col } else { egui::Color32::from_rgb(45, 52, 66) }))
+                        .corner_radius(egui::CornerRadius::same(14));
+                    if ui.add(btn).clicked() { *on = !*on; }
+                };
+                pill(ui, &mut show_info, format!("Info · {}", c_info), egui::Color32::from_rgb(120, 195, 255));
+                pill(ui, &mut show_warn, format!("Warn · {}", c_warn), egui::Color32::from_rgb(255, 196, 64));
+                pill(ui, &mut show_error, format!("Error · {}", c_err), egui::Color32::from_rgb(255, 88, 96));
+
+                ui.separator();
+                ui.add(egui::TextEdit::singleline(&mut filter_text).hint_text("Фильтр по тексту...").desired_width(190.0));
+                if !filter_text.is_empty() && ui.small_button("✕").clicked() { filter_text.clear(); }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("🗑 Очистить").clicked() { do_clear = true; }
+                    if ui.small_button("📋 Копировать").clicked() { do_copy = true; }
+                    if ui.small_button("📂 Папка").clicked() { let _ = open::that(crate::api::base_dir().join("logs")); }
+                    crate::ios_toggle(ui, &mut auto_scroll, "Автоскролл");
+                });
+            });
+        });
+
+    ui.add_space(6.0);
+
+    {
+        let mut store = logs.lock().unwrap_or_else(|e| e.into_inner());
+        store.show_info = show_info;
+        store.show_warn = show_warn;
+        store.show_error = show_error;
+        store.auto_scroll = auto_scroll;
+        store.filter_text = filter_text;
+        if do_copy {
+            let full: String = store.entries.iter().map(|e| e.text.as_str()).collect::<Vec<_>>().join("
+");
+            ui.ctx().copy_text(full);
+            *status = "Логи скопированы в буфер обмена.".to_owned();
+        }
+        if do_clear {
+            store.clear();
+            *status = "Консоль логов очищена.".to_owned();
+        }
+    }
+
+    egui::Frame::group(ui.style())
+        .fill(egui::Color32::from_rgb(11, 13, 18))
+        .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(34, 40, 52)))
+        .corner_radius(egui::CornerRadius::same(10))
+        .show(ui, |ui| {
+            if visible.is_empty() {
+                ui.centered_and_justified(|ui| {
+                    ui.label(egui::RichText::new("Записей по текущему фильтру пока нет").weak());
+                });
+                return;
+            }
+            egui::ScrollArea::both()
+                .auto_shrink([false, false])
+                .stick_to_bottom(auto_scroll)
+                .show_rows(ui, 18.0, visible.len(), |ui, row_range| {
+                    for idx in row_range {
+                        let (line_no, entry) = &visible[idx];
+                        let (badge, color) = match entry.level {
+                            LogLevel::Info => ("INF", egui::Color32::from_rgb(212, 218, 228)),
+                            LogLevel::Warn => ("WRN", egui::Color32::from_rgb(255, 200, 74)),
+                            LogLevel::Error => ("ERR", egui::Color32::from_rgb(255, 92, 98)),
+                        };
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.label(egui::RichText::new(format!("{:>4}", line_no)).monospace().size(11.0).color(egui::Color32::from_rgb(82, 90, 106)));
+                            ui.label(egui::RichText::new(badge).monospace().strong().size(11.0).color(color));
+                            ui.add(egui::Label::new(egui::RichText::new(&entry.text).monospace().size(12.0).color(color)).wrap_mode(egui::TextWrapMode::Extend));
+                        });
+                    }
+                });
+        });
+}
+
+=== FILE: catalog_async.rs ===
+use crate::api::{self, ModLoader, ModProject};
+use crate::mod_versions::{self, RemoteModVersion};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+#[derive(Default)]
+pub struct CatalogTaskState {
+    pub busy: bool,
+    pub status_msg: Option<String>,
+    pub search_out: Option<(String, Vec<ModProject>, usize)>,
+    pub versions_out: Option<(String, Vec<RemoteModVersion>)>,
+}
+
+pub fn spawn_search(
+    state: Arc<Mutex<CatalogTaskState>>,
+    api_host: String,
+    query: String,
+    ptype: String,
+    gv: Option<String>,
+    ld: ModLoader,
+    offset: usize,
+    sort_index: String,
+    proxy: String,
+) {
+    if let Ok(mut st) = state.lock() {
+        st.busy = true;
+    }
+    thread::spawn(move || {
+        let res = api::search_projects(&api_host, &query, &ptype, gv.as_deref(), ld, offset, &sort_index, &proxy);
+        if let Ok(mut st) = state.lock() {
+            st.busy = false;
+            match res {
+                Ok((list, total)) => {
+                    st.status_msg = Some(format!("Найдено: {} (всего {})", list.len(), total));
+                    st.search_out = Some((ptype, list, total));
+                }
+                Err(e) => st.status_msg = Some(format!("❌ {}", e)),
+            }
+        }
+    });
+}
+
+pub fn spawn_fetch_versions(
+    state: Arc<Mutex<CatalogTaskState>>,
+    api_host: String,
+    cache_key: String,
+    project_id: String,
+    title: String,
+    gv: Option<String>,
+    ld: ModLoader,
+    proxy: String,
+) {
+    if let Ok(mut st) = state.lock() {
+        st.busy = true;
+    }
+    thread::spawn(move || {
+        let base = format!("{}://{}", "https", api_host.trim().trim_start_matches("https://").trim_end_matches('/'));
+        let mut params = Vec::new();
+        if let Some(ref g) = gv {
+            if !g.is_empty() {
+                params.push(format!("game_versions=[\"{}\"]", g));
+            }
+        }
+        if let Some(slug) = ld.slug() {
+            params.push(format!("loaders=[\"{}\"]", slug));
+        }
+        let url = if params.is_empty() {
+            format!("{}/v2/project/{}/version", base, project_id)
+        } else {
+            format!("{}/v2/project/{}/version?{}", base, project_id, params.join("&"))
+        };
+        let res = api::client(&proxy)
+            .and_then(|hc| hc.get(&url).send().map_err(|e| e.to_string()))
+            .and_then(|r| r.json::<Vec<RemoteModVersion>>().map_err(|e| e.to_string()));
+
+        if let Ok(mut st) = state.lock() {
+            st.busy = false;
+            match res {
+                Ok(list) => {
+                    st.status_msg = Some(format!("Загружено версий для «{}»: {}", title, list.len()));
+                    st.versions_out = Some((cache_key, list));
+                }
+                Err(e) => st.status_msg = Some(format!("❌ {}", e)),
+            }
+        }
+    });
+}
+
+pub fn spawn_download(
+    state: Arc<Mutex<CatalogTaskState>>,
+    api_host: String,
+    item: ModProject,
+    chosen_ver: Option<RemoteModVersion>,
+    gv: Option<String>,
+    ld: ModLoader,
+    proxy: String,
+    target_dir: PathBuf,
+    is_mod: bool,
+) {
+    if let Ok(mut st) = state.lock() {
+        st.busy = true;
+        st.status_msg = Some(format!("⏳ Скачивание «{}»...", item.title));
+    }
+    thread::spawn(move || {
+        let res = if let Some(ref rv) = chosen_ver {
+            mod_versions::install_specific_version(&target_dir, &item.project_id, &item.title, rv, &proxy, is_mod)
+        } else {
+            api::install_mod(&api_host, &item, gv.as_deref(), ld, &proxy, target_dir)
+        };
+        if let Ok(mut st) = state.lock() {
+            st.busy = false;
+            st.status_msg = Some(match res {
+                Ok(msg) => msg,
+                Err(e) => format!("❌ {}", e),
+            });
+        }
+    });
+}
+
+=== FILE: panorama.rs ===
+use crate::icons::IconCache;
+use crate::instances::Instance;
+use crate::vfx::VfxEngine;
+use eframe::egui::{self, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, Vec2};
+use std::path::PathBuf;
+
+pub struct PanoramaState {
+    pub cached_inst_id: String,
+    pub screenshots: Vec<PathBuf>,
+    pub carousel_offset: f32,
+    pub launch_fade: f32,
+    pub last_idx: usize,
+}
+
+impl Default for PanoramaState {
+    fn default() -> Self {
+        Self {
+            cached_inst_id: String::new(),
+            screenshots: Vec::new(),
+            carousel_offset: 0.0,
+            launch_fade: 0.0,
+            last_idx: usize::MAX,
+        }
+    }
+}
+
+impl PanoramaState {
+    pub fn refresh_screenshots(&mut self, inst: &Instance) {
+        if self.cached_inst_id == inst.id {
+            return;
+        }
+        self.cached_inst_id = inst.id.clone();
+        self.screenshots.clear();
+        let dir = inst.dir().join("screenshots");
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            let mut files: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.extension()
+                        .and_then(|s| s.to_str())
+                        .map(|ext| matches!(ext.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg"))
+                        .unwrap_or(false)
+                })
+                .collect();
+            files.sort();
+            // Берём до 3 последних скриншотов
+            for p in files.into_iter().rev().take(3) {
+                self.screenshots.push(p);
+            }
+        }
+    }
+}
+
+pub enum PanoramaAction {
+    None,
+    Launch,
+    QuickLaunch,
+    PrevInstance,
+    NextInstance,
+    OpenEditor,
+    CreateNew,
+}
+
+pub fn render_panorama(
+    ui: &mut egui::Ui,
+    state: &mut PanoramaState,
+    instances: &[Instance],
+    selected_idx: usize,
+    is_busy: bool,
+    icons: &IconCache,
+    vfx: &mut VfxEngine,
+) -> PanoramaAction {
+    let mut action = PanoramaAction::None;
+    let accent = vfx.accent();
+    let dt = ui.input(|i| i.stable_dt).clamp(0.001, 0.05);
+    let time = ui.input(|i| i.time) as f32;
+
+    if instances.is_empty() {
+        ui.centered_and_justified(|ui| {
+            egui::Frame::group(ui.style()).corner_radius(CornerRadius::same(16)).show(ui, |ui| {
+                ui.add_space(16.0);
+                ui.heading("Добро пожаловать в Madness Launcher");
+                ui.add_space(6.0);
+                ui.label("Создайте свою первую сборку, чтобы открыть интерактивную панораму.");
+                ui.add_space(12.0);
+                if ui.add(egui::Button::new(egui::RichText::new("+ Создать сборку").strong().color(Color32::from_rgb(12, 16, 20))).fill(accent).min_size(Vec2::new(190.0, 38.0))).clicked() {
+                    action = PanoramaAction::CreateNew;
+                }
+                ui.add_space(16.0);
+            });
+        });
+        return action;
+    }
+
+    let idx = selected_idx.min(instances.len() - 1);
+    if state.last_idx != idx {
+        if state.last_idx != usize::MAX {
+            state.carousel_offset = if idx > state.last_idx { 120.0 } else { -120.0 };
+        }
+        state.last_idx = idx;
+    }
+    state.carousel_offset *= (1.0 - dt * 11.0).max(0.0);
+    let target_fade = if is_busy { 1.0 } else { 0.0 };
+    state.launch_fade += (target_fade - state.launch_fade) * (dt * 7.0).min(1.0);
+    if state.carousel_offset.abs() > 0.4 || (state.launch_fade - target_fade).abs() > 0.01 || is_busy {
+        ui.ctx().request_repaint();
+    }
+
+    let inst = &instances[idx];
+    state.refresh_screenshots(inst);
+
+    let area = ui.available_rect_before_wrap();
+    let float_w = (area.width() - 48.0).clamp(440.0, 680.0);
+    let float_h = 104.0;
+    let float_rect = Rect::from_center_size(
+        Pos2::new(area.center().x + state.carousel_offset * 0.45, area.bottom() - float_h * 0.5 - 22.0),
+        Vec2::new(float_w, float_h),
+    );
+
+    // 1. Веер из 3 верхних карточек-скриншотов, выходящих из поплавка
+    let card_alpha = ((1.0 - state.launch_fade * 0.85) * 255.0) as u8;
+    let card_w = (float_w * 0.34).clamp(155.0, 225.0);
+    let card_h = (card_w * 0.60).clamp(92.0, 134.0);
+    for i in 0..3usize {
+        let rel = i as f32 - 1.0; // -1, 0, +1
+        let arch_y = if i == 1 { -18.0 } else { 6.0 };
+        let base_center = Pos2::new(
+            float_rect.center().x + rel * (card_w * 0.86) + state.carousel_offset,
+            float_rect.top() - card_h * 0.5 - 16.0 + arch_y,
+        );
+        let hit_rect = Rect::from_center_size(base_center, Vec2::new(card_w, card_h));
+        let resp = ui.interact(hit_rect, ui.scope_id().with(("pano_card", i)), Sense::hover());
+        let hov_t = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.14);
+        let draw_rect = Rect::from_center_size(
+            base_center + Vec2::new(0.0, -10.0 * hov_t),
+            Vec2::new(card_w, card_h) * (1.0 + 0.08 * hov_t),
+        );
+        vfx.snow.add_ledge(draw_rect);
+        let p = ui.painter();
+        p.rect_filled(draw_rect.translate(Vec2::new(0.0, 6.0)), 12.0, Color32::from_rgba_unmultiplied(0, 0, 0, (120.0 * (card_alpha as f32 / 255.0)) as u8));
+        p.rect_filled(draw_rect, 12.0, Color32::from_rgba_unmultiplied(18, 23, 34, card_alpha));
+
+        if let Some(shot_path) = state.screenshots.get(i) {
+            if let Some((src, _)) = icons.local_icon_and_color(ui.ctx(), shot_path) {
+                egui::Image::new(src).corner_radius(11.0).tint(Color32::from_white_alpha(card_alpha)).paint_at(ui, draw_rect.shrink(2.0));
+            }
+        } else {
+            let titles = ["МИР СБОРКИ", "Шейдеры & VFX", "Скриншоты (F2)"];
+            p.text(draw_rect.center() - Vec2::new(0.0, 8.0), egui::Align2::CENTER_CENTER, titles[i], FontId::proportional(12.5), Color32::from_rgba_unmultiplied(215, 225, 240, card_alpha));
+            p.text(draw_rect.center() + Vec2::new(0.0, 10.0), egui::Align2::CENTER_CENTER, format!("MC {} • {}", inst.mc_version, inst.loader_name), FontId::monospace(10.0), Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), card_alpha));
+        }
+        let stroke_a = if hov_t > 0.05 { card_alpha } else { (card_alpha as f32 * 0.45) as u8 };
+        p.rect_stroke(draw_rect, 12.0, Stroke::new(1.2 + hov_t, Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), stroke_a)), egui::StrokeKind::Inside);
+    }
+
+    // 2. Главный нижний блок-поплавок (пилюля) с пульсацией при запуске
+    vfx.snow.add_ledge(float_rect);
+    let pulse = if is_busy { 0.5 + 0.5 * (time * 5.0).sin() } else { 0.0 };
+    let p = ui.painter();
+    p.rect_filled(float_rect.expand(4.0 + pulse * 4.0), 24.0, Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), (22.0 + pulse * 42.0) as u8));
+    p.rect_filled(float_rect, 22.0, Color32::from_rgba_unmultiplied(16, 20, 30, 245));
+    p.rect_stroke(float_rect, 22.0, Stroke::new(1.8 + pulse * 0.8, accent), egui::StrokeKind::Inside);
+
+    let inner = float_rect.shrink2(Vec2::new(16.0, 12.0));
+    ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
+        ui.horizontal_centered(|ui| {
+            let icon_info = icons.local_icon_and_color(ui.ctx(), &inst.icon_path());
+            let dom_col = icon_info.as_ref().and_then(|(_, c)| *c).or(Some(accent));
+            let ch = inst.name.chars().next().unwrap_or('M').to_uppercase().to_string();
+            crate::vfx::glowing_icon(ui, vfx, icon_info.map(|(s, _)| s), &ch, 58.0, dom_col);
+            ui.add_space(10.0);
+
+            ui.vertical(|ui| {
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if instances.len() > 1 {
+                        if ui.small_button("◀").on_hover_text("Предыдущая сборка").clicked() { action = PanoramaAction::PrevInstance; }
+                        if ui.small_button("▶").on_hover_text("Следующая сборка").clicked() { action = PanoramaAction::NextInstance; }
+                    }
+                    ui.label(egui::RichText::new(&inst.name).size(17.5).strong().color(Color32::WHITE));
+                });
+                let mods_cnt = crate::mod_versions::load_manifest(&inst.dir()).len();
+                ui.label(
+                    egui::RichText::new(format!("Minecraft {} • {} • Модов: {}", inst.mc_version, inst.loader_name, mods_cnt))
+                        .size(12.0)
+                        .color(Color32::from_rgb(165, 180, 205)),
+                );
+                ui.horizontal(|ui| {
+                    if ui.small_button("⚙ Настроить").clicked() { action = PanoramaAction::OpenEditor; }
+                    if ui.small_button("+ Новая").clicked() { action = PanoramaAction::CreateNew; }
+                });
+            });
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let play_btn = egui::Button::new(
+                    egui::RichText::new(if is_busy { "ЗАПУСК..." } else { "▶  ИГРАТЬ" })
+                        .size(15.5)
+                        .strong()
+                        .color(Color32::from_rgb(10, 14, 20)),
+                )
+                .min_size(Vec2::new(146.0, 48.0))
+                .corner_radius(CornerRadius::same(16))
+                .fill(accent);
+                if ui.add_enabled(!is_busy, play_btn).clicked() {
+                    action = PanoramaAction::Launch;
+                }
+            });
+        });
+    });
+
+    action
+}
+
+=== FILE: graph_ui.rs ===
+use crate::conflict_solver::JarModNode;
+use crate::mod_versions::InstalledModMeta;
+use eframe::egui::{self, Color32, Pos2, Rect, Sense, Stroke, Vec2};
+use std::collections::HashMap;
+
+pub struct GraphNodeState { pub info: JarModNode, pub pos: Pos2, pub vel: Vec2 }
+
+#[derive(Default)]
+pub struct DependencyGraphState {
+    pub instance_id: String,
+    pub nodes: Vec<GraphNodeState>,
+    pub selected_idx: Option<usize>,
+    pub dragged_idx: Option<usize>,
+    pub energy: f32,
+}
+
+impl DependencyGraphState {
+    pub fn rebuild(&mut self, inst_id: &str, raw_nodes: Vec<JarModNode>, center: Pos2) {
+        self.instance_id = inst_id.to_owned();
+        self.selected_idx = None;
+        self.energy = 1.0;
+        let count = raw_nodes.len().max(1);
+        self.nodes = raw_nodes.into_iter().enumerate().map(|(i, info)| {
+            let angle = (i as f32 / count as f32) * std::f32::consts::TAU;
+            GraphNodeState { info, pos: center + Vec2::new(angle.cos() * 135.0, angle.sin() * 135.0), vel: Vec2::ZERO }
+        }).collect();
+    }
+
+    pub fn render(&mut self, ui: &mut egui::Ui, manifest: &HashMap<String, InstalledModMeta>) {
+        let (rect, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 10.0, Color32::from_rgba_unmultiplied(12, 14, 20, 200));
+
+        if self.nodes.is_empty() {
+            painter.text(rect.center(), egui::Align2::CENTER_CENTER, "В активной сборке нет модов для построения графа", egui::FontId::proportional(16.0), Color32::GRAY);
+            return;
+        }
+
+        let mut id_to_idx = HashMap::new();
+        for (i, n) in self.nodes.iter().enumerate() {
+            id_to_idx.insert(n.info.mod_id.clone(), i);
+            for prov in &n.info.provides { id_to_idx.insert(prov.clone(), i); }
+        }
+
+        let mut edges = Vec::new();
+        for (u, n) in self.nodes.iter().enumerate() {
+            for dep_id in n.info.depends.keys() {
+                if let Some(&v) = id_to_idx.get(dep_id) { if u != v { edges.push((u, v, false)); } }
+            }
+            for conf_id in n.info.conflicts.keys() {
+                if let Some(&v) = id_to_idx.get(conf_id) { if u != v { edges.push((u, v, true)); } }
+            }
+        }
+
+        let len = self.nodes.len();
+        if self.energy > 0.04 || self.dragged_idx.is_some() {
+        let mut max_v = 0.0_f32;
+        for i in 0..len {
+            if self.dragged_idx == Some(i) { continue; }
+            let mut force = (rect.center() - self.nodes[i].pos) * 0.04;
+            for j in 0..len {
+                if i == j { continue; }
+                let diff = self.nodes[i].pos - self.nodes[j].pos;
+                let dist = diff.length().max(18.0);
+                if dist < 220.0 { force += (diff / dist) * (3600.0 / (dist * dist)); }
+            }
+            self.nodes[i].vel = (self.nodes[i].vel + force) * 0.82;
+            max_v = max_v.max(self.nodes[i].vel.length());
+            let v = self.nodes[i].vel; self.nodes[i].pos += v;
+            self.nodes[i].pos.x = self.nodes[i].pos.x.clamp(rect.left() + 50.0, rect.right() - 50.0);
+            self.nodes[i].pos.y = self.nodes[i].pos.y.clamp(rect.top() + 35.0, rect.bottom() - 35.0);
+        }
+        for &(u, v, _) in &edges {
+            let diff = self.nodes[v].pos - self.nodes[u].pos;
+            let dist = diff.length().max(1.0);
+            let spring = (diff / dist) * ((dist - 125.0) * 0.015);
+            if self.dragged_idx != Some(u) { self.nodes[u].pos += spring; }
+            if self.dragged_idx != Some(v) { self.nodes[v].pos -= spring; }
+        }
+        self.energy = max_v;
+        }
+
+        let pointer = ui.input(|i| i.pointer.hover_pos());
+        let hovered_idx = pointer.and_then(|mp| self.nodes.iter().position(|n| n.pos.distance(mp) <= 24.0));
+
+        for &(u, v, is_conflict) in &edges {
+            let (p1, p2) = (self.nodes[u].pos, self.nodes[v].pos);
+            let active = hovered_idx.map(|h| h == u || h == v).unwrap_or(true);
+            let alpha = if active { 215 } else { 35 };
+            let col = if is_conflict { Color32::from_rgba_unmultiplied(255, 70, 70, alpha) } else { Color32::from_rgba_unmultiplied(27, 217, 106, alpha) };
+            let ctrl1 = p1 + Vec2::new((p2.x - p1.x) * 0.3, -25.0);
+            let ctrl2 = p2 - Vec2::new((p2.x - p1.x) * 0.3, 25.0);
+            painter.add(egui::epaint::CubicBezierShape::from_points_stroke([p1, ctrl1, ctrl2, p2], false, Color32::TRANSPARENT, Stroke::new(if active { 2.0 } else { 1.0 }, col)));
+        }
+
+        for i in 0..len {
+            let pos = self.nodes[i].pos;
+            let resp = ui.interact(Rect::from_center_size(pos, Vec2::splat(44.0)), ui.scope_id().with(("graph_node", i)), Sense::click_and_drag());
+            if resp.dragged() { self.dragged_idx = Some(i); self.nodes[i].pos += resp.drag_delta(); }
+            else if self.dragged_idx == Some(i) { self.dragged_idx = None; }
+            if resp.clicked() { self.selected_idx = Some(i); }
+
+            let (is_hov, is_sel) = (hovered_idx == Some(i), self.selected_idx == Some(i));
+            let radius = if is_hov || is_sel { 22.0 } else { 18.0 };
+            painter.circle_filled(pos, radius + 4.0, Color32::from_rgba_unmultiplied(27, 217, 106, if is_hov { 55 } else { 18 }));
+            painter.circle_filled(pos, radius, Color32::from_rgb(28, 34, 46));
+            painter.circle_stroke(pos, radius, Stroke::new(if is_sel { 2.5 } else { 1.5 }, if is_sel { Color32::from_rgb(27, 217, 106) } else { Color32::from_rgb(110, 140, 175) }));
+            painter.text(pos + Vec2::new(0.0, radius + 10.0), egui::Align2::CENTER_TOP, &self.nodes[i].info.name, egui::FontId::proportional(11.5), Color32::WHITE);
+        }
+
+        if let Some(sel) = self.selected_idx {
+            if let Some(node) = self.nodes.get(sel) {
+                let meta = manifest.get(&node.info.filename).cloned();
+                let mut close_card = false;
+                egui::Window::new(format!("Мод: {}", node.info.name)).collapsible(false).resizable(false).anchor(egui::Align2::LEFT_BOTTOM, Vec2::new(16.0, -48.0)).show(ui.ctx(), |ui| {
+                    ui.label(format!("ID: {}", node.info.mod_id));
+                    ui.label(format!("Версия: {}", node.info.version));
+                    ui.label(format!("Файл: {}", node.info.filename));
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        let url = meta.as_ref().filter(|m| !m.project_id.is_empty()).map(|m| format!("https://modrinth.com{}", m.project_id)).unwrap_or_else(|| format!("https://modrinth.com{}", node.info.mod_id));
+                        if ui.button("Открыть на Modrinth").clicked() { let _ = open::that(url); }
+                        if ui.button("Закрыть").clicked() { close_card = true; }
+                    });
+                });
+                if close_card { self.selected_idx = None; }
+            }
+        }
+        if self.energy > 0.04 || self.dragged_idx.is_some() { ui.ctx().request_repaint(); }
+    }
+}
+

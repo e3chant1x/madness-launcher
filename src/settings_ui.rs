@@ -1,0 +1,211 @@
+use crate::auth::{self, Account};
+use crate::MadnessLauncher;
+use eframe::egui;
+use std::sync::Arc;
+
+pub fn render_settings_panel(app: &mut MadnessLauncher, ui: &mut egui::Ui) {
+    let flow_snap = app.auth_flow.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let ac = app.vfx.accent();
+    ui.horizontal(|ui| {
+        ui.heading("Центр управления Madness Launcher");
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let tabs = ["🎨 Внешний вид", "⚡ Железо и HUD", "👤 Аккаунт и сеть", "⏰ Автоматизация"];
+            for (i, title) in tabs.iter().enumerate().rev() {
+                let sel = app.vfx.settings_subtab == i;
+                let btn = egui::Button::new(egui::RichText::new(*title).strong().color(if sel { egui::Color32::from_rgb(12, 16, 20) } else { egui::Color32::WHITE }))
+                    .fill(if sel { ac } else { egui::Color32::from_rgb(26, 32, 44) });
+                if ui.add(btn).clicked() { app.vfx.settings_subtab = i; }
+            }
+        });
+    });
+    ui.add_space(8.0);
+
+    egui::ScrollArea::vertical().show(ui, |ui| {
+        match app.vfx.settings_subtab {
+            0 => {
+                egui::Frame::group(ui.style()).corner_radius(egui::CornerRadius::same(10)).show(ui, |ui| {
+                    ui.heading("Неоновая тема оформления (14 стилей)");
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        for tid in crate::vfx::MadnessThemeId::ALL {
+                            let sel = app.vfx.theme_id == tid;
+                            let (r, g, b) = tid.primary_rgb();
+                            let col = egui::Color32::from_rgb(r, g, b);
+                            let btn = egui::Button::new(egui::RichText::new(tid.label()).strong().color(if sel { egui::Color32::from_rgb(12, 16, 20) } else { egui::Color32::WHITE }))
+                                .fill(if sel { col } else { egui::Color32::from_rgb(26, 32, 44) })
+                                .stroke(egui::Stroke::new(if sel { 1.6 } else { 1.0 }, col));
+                            if ui.add(btn).clicked() { app.vfx.theme_id = tid; }
+                        }
+                    });
+                });
+                ui.add_space(8.0);
+                egui::Frame::group(ui.style()).corner_radius(egui::CornerRadius::same(10)).show(ui, |ui| {
+                    ui.heading("Атмосфера, эффекты и звук");
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        crate::ios_toggle(ui, &mut app.vfx.show_orbs, "Неоновые сферы");
+                        crate::ios_toggle(ui, &mut app.vfx.show_grid, "Карбоновая сетка");
+                        crate::ios_toggle(ui, &mut app.vfx.show_particles, "Фоновые частицы");
+                        crate::ios_toggle(ui, &mut app.vfx.weather_sync, "Погода по времени суток");
+                    });
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        crate::ios_toggle(ui, &mut app.vfx.snow.active, "❄ Снег на кнопках");
+                        crate::ios_toggle(ui, &mut app.vfx.custom_cursor, "Неоновый курсор");
+                        crate::ios_toggle(ui, &mut app.vfx.sfx_enabled, "Звуки кликов (SFX)");
+                    });
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add(egui::Slider::new(&mut app.vfx.snow.intensity, 20..=300).text("Снежинки"));
+                        ui.add(egui::Slider::new(&mut app.vfx.orb_speed, 0.2..=2.5).text("Скорость сфер"));
+                        let mut vol = app.audio.state.lock().unwrap_or_else(|e| e.into_inner()).volume;
+                        if ui.add(egui::Slider::new(&mut vol, 0.0..=1.0).text("Музыка")).changed() { app.audio.set_volume(vol); }
+                    });
+                });
+            }
+            1 => {
+                egui::Frame::group(ui.style()).corner_radius(egui::CornerRadius::same(10)).show(ui, |ui| {
+                    ui.heading("Мониторинг железа (RAM / CPU / GPU HUD)");
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        crate::ios_toggle(ui, &mut app.vfx.show_hw_hud, "Показывать оверлей RAM / CPU / GPU");
+                        ui.add_space(12.0);
+                        crate::ios_toggle(ui, &mut app.vfx.hw_hud_top, "Закрепить HUD сверху справа");
+                    });
+                });
+                ui.add_space(8.0);
+                egui::Frame::group(ui.style()).corner_radius(egui::CornerRadius::same(10)).show(ui, |ui| {
+                    ui.heading("Память JVM, видеокарта и Java");
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Slider::new(&mut app.ram_gb, 2..=32).text("ОЗУ (ГБ)"));
+                        if ui.button("🚀 Турбо").clicked() { let inst = app.instances.get_mut(app.selected_instance); app.status = crate::qol::apply_turbo_preset(&mut app.ram_gb, inst); }
+                        if ui.button("🍃 Эконом").clicked() { let inst = app.instances.get_mut(app.selected_instance); app.status = crate::qol::apply_eco_preset(&mut app.ram_gb, inst); }
+                    });
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        crate::ios_toggle(ui, &mut app.nvidia_offload, "Дискретная NVIDIA (PRIME)");
+                        crate::ios_toggle(ui, &mut app.allow_unofficial_ports, "Неофициальные порты");
+                    });
+                    ui.add_space(6.0);
+                    let (j_busy, j_done) = {
+                        let mut jst = app.java_installer.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(msg) = jst.status.take() { app.status = msg; }
+                        (jst.busy, jst.installed_path.take())
+                    };
+                    if j_busy { ui.ctx().request_repaint(); }
+                    if let Some(jp) = j_done { app.java_path = jp; }
+                    ui.horizontal(|ui| {
+                        ui.label("Java:");
+                        ui.add(egui::TextEdit::singleline(&mut app.java_path).hint_text("авто (Temurin 21 / 17)").desired_width(220.0));
+                        if ui.add_enabled(!j_busy, egui::Button::new("Java 21").small()).clicked() { crate::java_installer::spawn_install_temurin(Arc::clone(&app.java_installer), 21, app.proxy_url.clone()); }
+                        if ui.add_enabled(!j_busy, egui::Button::new("Java 17").small()).clicked() { crate::java_installer::spawn_install_temurin(Arc::clone(&app.java_installer), 17, app.proxy_url.clone()); }
+                    });
+                });
+            }
+            2 => {
+                ui.columns(2, |cols| {
+                    egui::Frame::group(cols[0].style()).corner_radius(egui::CornerRadius::same(10)).show(&mut cols[0], |ui| {
+                        ui.heading("Лицензия");
+                        if app.account.is_microsoft { ui.colored_label(ac, format!("Активен: {}", app.account.username)); }
+                        else if let Some(saved_ms) = Account::load_saved_ms() {
+                            if ui.button(format!("Активировать {}", saved_ms.username)).clicked() { app.account = saved_ms; app.account.save(); }
+                        }
+                        if ui.add_enabled(!flow_snap.active, egui::Button::new("Войти через код")).clicked() {
+                            { let mut st = app.auth_flow.lock().unwrap_or_else(|e| e.into_inner()); st.active = true; st.user_code.clear(); st.status = "Запрос кода...".to_owned(); }
+                            auth::start_microsoft_login(app.ms_client_id.clone(), app.proxy_url.clone(), Arc::clone(&app.auth_flow));
+                        }
+                        if !flow_snap.user_code.is_empty() { ui.colored_label(ac, format!("Код: {}", flow_snap.user_code)); }
+                    });
+                    egui::Frame::group(cols[1].style()).corner_radius(egui::CornerRadius::same(10)).show(&mut cols[1], |ui| {
+                        ui.heading("Оффлайн-профиль");
+                        ui.horizontal(|ui| { ui.label("Ник:"); ui.add(egui::TextEdit::singleline(&mut app.offline_input).desired_width(150.0)); });
+                        if ui.button("Применить оффлайн-ник").clicked() { app.account = Account::offline(&app.offline_input); app.account.save(); app.status = format!("Активирован профиль {}", app.account.username); }
+                    });
+                });
+                ui.add_space(8.0);
+                egui::Frame::group(ui.style()).corner_radius(egui::CornerRadius::same(10)).show(ui, |ui| {
+                    ui.heading("Сеть, прокси и кэш");
+                    ui.horizontal(|ui| {
+                        ui.label("Прокси:");
+                        ui.add(egui::TextEdit::singleline(&mut app.proxy_url).hint_text("socks5h://127.0.0.1:10808").desired_width(220.0));
+                        if ui.button("Папка данных").clicked() { let _ = open::that(crate::api::base_dir()); }
+                        if ui.button("Очистить кэш").clicked() {
+                            let cdir = crate::api::base_dir().join("cache");
+                            let _ = std::fs::remove_dir_all(&cdir);
+                            let _ = std::fs::create_dir_all(&cdir);
+                            app.status = "Кэш очищен.".to_owned();
+                        }
+                    });
+                });
+            }
+            _ => {
+                egui::Frame::group(ui.style()).corner_radius(egui::CornerRadius::same(10)).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.heading("⏰ Планировщик запуска и фон");
+                        if app.scheduler.enabled { ui.colored_label(ac, format!("• Запуск через {}", app.scheduler.countdown_text())); }
+                    });
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        crate::ios_toggle(ui, &mut app.scheduler.enabled, "Автозапуск по расписанию");
+                        ui.label("Час:"); ui.add(egui::DragValue::new(&mut app.scheduler.target_hour).range(0..=23));
+                        ui.label("Мин:"); ui.add(egui::DragValue::new(&mut app.scheduler.target_min).range(0..=59));
+                        let mut bg_music = app.audio.state.lock().unwrap_or_else(|e| e.into_inner()).play_in_game_bg;
+                        if crate::ios_toggle(ui, &mut bg_music, "🎵 Музыка в фоне при запуске игры").changed() {
+                            app.audio.state.lock().unwrap_or_else(|e| e.into_inner()).play_in_game_bg = bg_music;
+                        }
+                    });
+                });
+                ui.add_space(8.0);
+                egui::Frame::group(ui.style()).corner_radius(egui::CornerRadius::same(10)).show(ui, |ui| {
+                    ui.heading("💾 Умные бэкапы сборки (последние 3 снимка)");
+                    ui.add_space(6.0);
+                    crate::ios_toggle(ui, &mut app.vfx.auto_backup_on_launch, "Авто-бэкап mods + config перед запуском");
+                    if let Some(inst) = app.active_instance() {
+                        ui.add_space(6.0);
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.button("Создать снимок сейчас").clicked() {
+                                app.status = match crate::backup::create_snapshot(&inst.dir(), "manual") {
+                                    Ok(id) => format!("Создан снимок: {}", id),
+                                    Err(e) => format!("Ошибка: {}", e),
+                                };
+                            }
+                            for s in crate::backup::list_snapshots(&inst.dir()) {
+                                if ui.small_button(format!("↩ Откатить: {}", s.label)).clicked() {
+                                    app.status = match crate::backup::restore_snapshot(&inst.dir(), &s.path) {
+                                        Ok(_) => format!("Восстановлено из {}", s.id),
+                                        Err(e) => format!("Ошибка: {}", e),
+                                    };
+                                }
+                            }
+                        });
+                    }
+                });
+            }
+        }
+
+        ui.add_space(12.0);
+        ui.vertical_centered(|ui| {
+            if ui.add(egui::Button::new(egui::RichText::new("Сохранить настройки").size(15.0).strong().color(egui::Color32::from_rgb(12, 16, 20))).min_size(egui::vec2(220.0, 38.0)).corner_radius(egui::CornerRadius::same(9)).fill(ac)).clicked() {
+                let cfg = crate::config::LauncherConfig {
+                    allow_unofficial_ports: app.allow_unofficial_ports,
+                    ram_gb: app.ram_gb,
+                    nvidia_offload: app.nvidia_offload,
+                    java_path: app.java_path.clone(),
+                    jvm_dir: app.jvm_dir.clone(),
+                    proxy_url: app.proxy_url.clone(),
+                    ms_client_id: app.ms_client_id.clone(),
+                    default_offline_nick: app.offline_input.clone(),
+                    api_host: app.api_host.clone(),
+                    github_token: app.github_token.clone(),
+                    theme_idx: crate::vfx::MadnessThemeId::ALL.iter().position(|t| *t == app.vfx.theme_id).unwrap_or(0),
+                    show_orbs: app.vfx.show_orbs,
+                    show_grid: app.vfx.show_grid,
+                    show_particles: app.vfx.show_particles,
+                    orb_speed: app.vfx.orb_speed,
+                };
+                app.status = match cfg.save() { Ok(_) => "Настройки сохранены.".to_owned(), Err(e) => format!("Ошибка: {}", e) };
+            }
+        });
+    });
+}

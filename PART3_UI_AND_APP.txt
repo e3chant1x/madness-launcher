@@ -1,4 +1,4 @@
-=== MADNESS LAUNCHER v1.0.0 (AUDITED) — PART3_UI_AND_APP.txt ===
+=== MADNESS LAUNCHER v1.0.0 (FINAL 21/21) — PART3_UI_AND_APP.txt ===
 
 
 // ==================== FILE: src/icons.rs (197 lines) ====================
@@ -199,7 +199,7 @@ impl IconCache {
     }
 }
 
-// ==================== FILE: src/logs.rs (177 lines) ====================
+// ==================== FILE: src/logs.rs (206 lines) ====================
 use eframe::egui;
 use std::collections::VecDeque;
 use std::fs::{self, File};
@@ -305,76 +305,105 @@ impl LogStore {
 pub type SharedLogs = Arc<Mutex<LogStore>>;
 
 pub fn render_logs_tab(ui: &mut egui::Ui, logs: &SharedLogs, status: &mut String) {
- let mut store = logs.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut show_info, mut show_warn, mut show_error, mut auto_scroll, mut filter_text, total_len, visible) = {
+        let store = logs.lock().unwrap_or_else(|e| e.into_inner());
+        let needle = store.filter_text.to_ascii_lowercase();
+        let vis: Vec<LogEntry> = store
+            .entries
+            .iter()
+            .filter(|e| {
+                let lvl_ok = match e.level {
+                    LogLevel::Info => store.show_info,
+                    LogLevel::Warn => store.show_warn,
+                    LogLevel::Error => store.show_error,
+                };
+                lvl_ok && (needle.is_empty() || e.text.to_ascii_lowercase().contains(&needle))
+            })
+            .cloned()
+            .collect();
+        (
+            store.show_info,
+            store.show_warn,
+            store.show_error,
+            store.auto_scroll,
+            store.filter_text.clone(),
+            store.entries.len(),
+            vis,
+        )
+    };
 
- ui.horizontal(|ui| {
- ui.heading("Логи игры и лаунчера");
- ui.separator();
- ui.toggle_value(&mut store.show_info, egui::RichText::new("ℹ Info").color(egui::Color32::from_rgb(210, 215, 225)));
- ui.toggle_value(&mut store.show_warn, egui::RichText::new("Warn").color(egui::Color32::from_rgb(255, 200, 70)));
- ui.toggle_value(&mut store.show_error, egui::RichText::new("Error").color(egui::Color32::from_rgb(255, 95, 95)));
- ui.separator();
- crate::ios_toggle(ui, &mut store.auto_scroll, "Автоскролл");
- });
+    let mut do_copy = false;
+    let mut do_clear = false;
 
- ui.horizontal(|ui| {
- ui.label("Поиск:");
- ui.add(egui::TextEdit::singleline(&mut store.filter_text).desired_width(220.0));
- if ui.button("Копировать всё").clicked() {
- let full: String = store.entries.iter().map(|e| e.text.as_str()).collect::<Vec<_>>().join("\n");
- ui.ctx().copy_text(full);
- *status = "Логи скопированы в буфер обмена".to_owned();
- }
- if ui.button("Очистить").clicked() {
- store.clear();
- *status = "Логи очищены".to_owned();
- }
- ui.label(egui::RichText::new(format!("Строк: {} / {}", store.entries.len(), MAX_LOG_LINES)).weak().small());
- });
- ui.separator();
+    ui.horizontal(|ui| {
+        ui.heading("Логи игры и лаунчера");
+        ui.separator();
+        ui.toggle_value(&mut show_info, egui::RichText::new("ℹ Info").color(egui::Color32::from_rgb(210, 215, 225)));
+        ui.toggle_value(&mut show_warn, egui::RichText::new("Warn").color(egui::Color32::from_rgb(255, 200, 70)));
+        ui.toggle_value(&mut show_error, egui::RichText::new("Error").color(egui::Color32::from_rgb(255, 95, 95)));
+        ui.separator();
+        crate::ios_toggle(ui, &mut auto_scroll, "Автоскролл");
+    });
 
- let needle = store.filter_text.to_ascii_lowercase();
- let visible: Vec<&LogEntry> = store
- .entries
- .iter()
- .filter(|e| {
- let lvl_ok = match e.level {
- LogLevel::Info => store.show_info,
- LogLevel::Warn => store.show_warn,
- LogLevel::Error => store.show_error,
- };
- lvl_ok && (needle.is_empty() || e.text.to_ascii_lowercase().contains(&needle))
- })
- .collect();
+    ui.horizontal(|ui| {
+        ui.label("Поиск:");
+        ui.add(egui::TextEdit::singleline(&mut filter_text).desired_width(220.0));
+        if ui.button("Копировать всё").clicked() {
+            do_copy = true;
+        }
+        if ui.button("Очистить").clicked() {
+            do_clear = true;
+        }
+        ui.label(egui::RichText::new(format!("Строк: {} / {}", total_len, MAX_LOG_LINES)).weak().small());
+    });
+    ui.separator();
 
- let row_height = 17.0;
- egui::Frame::group(ui.style())
- .fill(egui::Color32::from_rgb(14, 16, 21))
- .corner_radius(egui::CornerRadius::same(8))
- .show(ui, |ui| {
- egui::ScrollArea::both()
- .auto_shrink([false, false])
- .stick_to_bottom(store.auto_scroll)
- .show_rows(ui, row_height, visible.len(), |ui, row_range| {
- for idx in row_range {
- let entry = visible[idx];
- let color = match entry.level {
- LogLevel::Info => egui::Color32::from_rgb(220, 224, 232),
- LogLevel::Warn => egui::Color32::from_rgb(255, 204, 80),
- LogLevel::Error => egui::Color32::from_rgb(255, 92, 92),
- };
- ui.add(
- egui::Label::new(
- egui::RichText::new(&entry.text)
- .monospace()
- .size(12.0)
- .color(color),
- )
- .wrap_mode(egui::TextWrapMode::Extend),
- );
- }
- });
- });
+    {
+        let mut store = logs.lock().unwrap_or_else(|e| e.into_inner());
+        store.show_info = show_info;
+        store.show_warn = show_warn;
+        store.show_error = show_error;
+        store.auto_scroll = auto_scroll;
+        store.filter_text = filter_text;
+        if do_copy {
+            let full: String = store.entries.iter().map(|e| e.text.as_str()).collect::<Vec<_>>().join("\n");
+            ui.ctx().copy_text(full);
+            *status = "Логи скопированы в буфер обмена".to_owned();
+        }
+        if do_clear {
+            store.clear();
+            *status = "Логи очищены".to_owned();
+        }
+    }
+
+    let row_height = 17.0;
+    egui::Frame::group(ui.style())
+        .fill(egui::Color32::from_rgb(14, 16, 21))
+        .corner_radius(egui::CornerRadius::same(8))
+        .show(ui, |ui| {
+            egui::ScrollArea::both()
+                .auto_shrink([false, false])
+                .stick_to_bottom(auto_scroll)
+                .show_rows(ui, row_height, visible.len(), |ui, row_range| {
+                    for idx in row_range {
+                        let entry = &visible[idx];
+                        let color = match entry.level {
+                            LogLevel::Info => egui::Color32::from_rgb(220, 224, 232),
+                            LogLevel::Warn => egui::Color32::from_rgb(255, 204, 80),
+                            LogLevel::Error => egui::Color32::from_rgb(255, 92, 92),
+                        };
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(&entry.text)
+                                    .monospace()
+                                    .size(12.0)
+                                    .color(color),
+                            )
+                            .wrap_mode(egui::TextWrapMode::Extend),
+                        );
+                    }
+                });
+        });
 }
 
 // ==================== FILE: src/catalog_async.rs (120 lines) ====================
@@ -736,6 +765,16 @@ impl MadnessLauncher {
  self.instances.get(self.selected_instance).cloned()
  }
 
+    fn launch_instance(&self, inst: &Instance, prefix: &str) {
+        let ram = inst.ram_gb.unwrap_or(self.ram_gb);
+        {
+            let mut p = self.progress.lock().unwrap_or_else(|e| e.into_inner());
+            p.active = true; p.done = 0; p.total = 0;
+            p.message = format!("{} «{}»...", prefix, inst.name);
+        }
+        runner::launch_game_async(inst.mc_version.clone(), inst.mod_loader(), inst.fabric_version.clone(), self.account.clone(), ram, inst.jvm_args.clone(), self.proxy_url.clone(), self.java_path.clone(), inst.dir(), Arc::clone(&self.progress), Arc::clone(&self.logs));
+    }
+
  pub fn render_play(&mut self, ui: &mut egui::Ui) {
  let is_busy = self.progress.lock().unwrap_or_else(|e| e.into_inner()).active;
  ui.horizontal(|ui| {
@@ -768,7 +807,7 @@ impl MadnessLauncher {
  return;
  }
 
- let list_snap = self.instances.clone();
+ let list_snap = std::mem::take(&mut self.instances);
  egui::ScrollArea::vertical().max_height(310.0).show(ui, |ui| {
  for (idx, inst) in list_snap.iter().enumerate() {
  let is_sel = idx == self.selected_instance;
@@ -820,25 +859,13 @@ impl MadnessLauncher {
 
  ui.horizontal(|ui| {
  if ui.add_enabled(!is_busy, play_btn).clicked() {
- let ram = inst.ram_gb.unwrap_or(self.ram_gb);
- {
- let mut p = self.progress.lock().unwrap_or_else(|e| e.into_inner());
- p.active = true; p.done = 0; p.total = 0;
- p.message = format!("Запуск сборки «{}»...", inst.name);
- }
- runner::launch_game_async(inst.mc_version.clone(), inst.mod_loader(), inst.fabric_version.clone(), self.account.clone(), ram, inst.jvm_args.clone(), self.proxy_url.clone(), self.java_path.clone(), inst.dir(), Arc::clone(&self.progress), Arc::clone(&self.logs));
+ self.launch_instance(&inst, "Запуск сборки");
  }
  let quick_btn = egui::Button::new(egui::RichText::new("⚡ Быстрый старт").size(15.0).strong())
  .min_size(egui::vec2(165.0, 44.0))
  .corner_radius(egui::CornerRadius::same(10));
  if ui.add_enabled(!is_busy, quick_btn).on_hover_text("Мгновенный запуск последней активной сборки в 1 клик").clicked() {
- let ram = inst.ram_gb.unwrap_or(self.ram_gb);
- {
- let mut p = self.progress.lock().unwrap_or_else(|e| e.into_inner());
- p.active = true; p.done = 0; p.total = 0;
- p.message = format!("⚡ Быстрый старт «{}»...", inst.name);
- }
- runner::launch_game_async(inst.mc_version.clone(), inst.mod_loader(), inst.fabric_version.clone(), self.account.clone(), ram, inst.jvm_args.clone(), self.proxy_url.clone(), self.java_path.clone(), inst.dir(), Arc::clone(&self.progress), Arc::clone(&self.logs));
+ self.launch_instance(&inst, "⚡ Быстрый старт");
  }
  });
  }
@@ -902,6 +929,7 @@ impl MadnessLauncher {
  ui.add_space(4.0);
  }
  });
+ self.instances = list_snap;
  ui.add_space(8.0);
  ui.separator();
  ui.heading("Создать новую сборку");
@@ -1011,8 +1039,9 @@ impl MadnessLauncher {
  if ui.button("Добавить моды из Modrinth").clicked() {
  self.tab = Tab::Mods;
  }
+ ui.add(egui::TextEdit::singleline(&mut self.mrpack_ver_input).hint_text("1.0.0").desired_width(64.0));
  if ui.button("Экспортировать .mrpack").clicked() {
- match crate::mrpack_export::export_instance_mrpack(&inst) {
+ match crate::mrpack_export::export_instance_mrpack(&inst, &self.mrpack_ver_input) {
  Ok(p) => {
  if let Some(parent) = p.parent() { let _ = open::that(parent); }
  self.status = format!("Сборка экспортирована: {}", p.display());
@@ -1060,7 +1089,7 @@ impl MadnessLauncher {
 
  ui.horizontal(|ui| {
  ui.label("Загрузчик:");
- for ld in [ModLoader::Vanilla, ModLoader::Fabric] {
+ for ld in [ModLoader::Vanilla, ModLoader::Fabric, ModLoader::NeoForge] {
  if ui.selectable_value(&mut self.loader, ld, ld.label()).clicked() {
  self.refresh_fabric();
  }
@@ -1579,7 +1608,7 @@ impl MadnessLauncher {
  }
 }
 
-// ==================== FILE: src/main.rs (558 lines) ====================
+// ==================== FILE: src/main.rs (564 lines) ====================
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod cas;
@@ -1648,6 +1677,7 @@ pub struct MadnessLauncher {
  pub allow_unofficial_ports: bool,
  pub port_query: String,
  pub inst_icon_input: String,
+ pub mrpack_ver_input: String,
  pub cat_page: HashMap<String, usize>,
  pub cat_total: HashMap<String, usize>,
  pub cat_sort: String,
@@ -1719,6 +1749,7 @@ impl Default for MadnessLauncher {
  allow_unofficial_ports: cfg.allow_unofficial_ports,
  port_query: String::new(),
  inst_icon_input: String::new(),
+ mrpack_ver_input: "1.0.0".to_owned(),
  cat_page: HashMap::new(),
  cat_total: HashMap::new(),
  cat_sort: "downloads".to_owned(),
@@ -1840,8 +1871,12 @@ impl MadnessLauncher {
         let mut boot = self.boot_state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(insts) = boot.instances.take() { self.instances = insts; }
         if let Some(vers) = boot.versions.take() {
+            self.selected_idx = if self.only_releases {
+                0
+            } else {
+                vers.iter().position(|v| v.ver_type == "release").unwrap_or(0)
+            };
             self.mc_versions = vers;
-            self.selected_idx = 0;
         }
         if let Some(fab) = boot.fabric.take() { self.fabric_loaders = fab; self.fabric_idx = 0; }
         if let Some(msg) = boot.status.take() { self.status = msg; }

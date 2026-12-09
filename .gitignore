@@ -16,3 +16,7 @@ mods_manifest.json
 /logs/
 hs_err_pid*.log
 PART*.txt
+**/target/
+**/*.rs.bk
+*.pdb
+.DS_Store
