@@ -138,12 +138,44 @@ fn ensure_file(http: &reqwest::blocking::Client, url: &str, dest: &Path) -> Resu
     ensure_file_sha1(http, url, dest, None)
 }
 
+fn extract_java_major(path: &Path) -> u32 {
+    if let Some(root) = path.parent().and_then(|p| p.parent()) {
+        if let Ok(rel) = fs::read_to_string(root.join("release")) {
+            for line in rel.lines() {
+                if let Some(v) = line.strip_prefix("JAVA_VERSION=") {
+                    let clean = v.trim_matches('"');
+                    let parts: Vec<u32> = clean.split('.').filter_map(|s| s.parse().ok()).collect();
+                    if parts.first() == Some(&1) {
+                        return parts.get(1).copied().unwrap_or(8);
+                    }
+                    if let Some(&m) = parts.first() {
+                        return m;
+                    }
+                }
+            }
+        }
+        if let Some(name) = root.file_name().and_then(|n| n.to_str()) {
+            for num in name.split(|c: char| !c.is_ascii_digit()).filter_map(|n| n.parse::<u32>().ok()) {
+                if num >= 8 && num <= 99 {
+                    return num;
+                }
+            }
+        }
+    }
+    0
+}
+
 fn resolve_java_bin(custom: &str, mc_ver: &str) -> Result<String, String> {
-    let trimmed = custom.trim();
+    let trimmed = custom.trim().trim_matches('"').trim();
     if !trimmed.is_empty() {
         let pb = Path::new(trimmed);
         if pb.is_file() {
             return Ok(trimmed.to_owned());
+        }
+        let bin_name = if cfg!(windows) { "javaw.exe" } else { "java" };
+        let sub = pb.join("bin").join(bin_name);
+        if sub.is_file() {
+            return Ok(sub.to_string_lossy().into_owned());
         }
         return Err(format!("Указанный путь к Java не найден: {}", trimmed));
     }
@@ -154,70 +186,89 @@ fn resolve_java_bin(custom: &str, mc_ver: &str) -> Result<String, String> {
         parts.get(1).copied().unwrap_or(0),
         parts.get(2).copied().unwrap_or(0),
     );
-    let req_java: u32 = if maj >= 26 || maj >= 2 || (maj == 1 && (min >= 21 || (min == 20 && patch >= 5))) {
+    let req_java: u32 = if maj >= 26 {
+        25
+    } else if maj >= 2 || (maj == 1 && (min >= 21 || (min == 20 && patch >= 5))) {
         21
     } else if maj == 1 && min >= 17 {
         17
     } else {
         8
     };
-    let needs_modern_java = req_java >= 21;
 
-    for target_j in [req_java, 21, 17, 8] {
+    for target_j in [req_java, 25, 21, 17, 8] {
         if target_j < req_java { continue; }
         if let Some(p) = crate::java_installer::find_portable_java(target_j) {
             return Ok(p.to_string_lossy().into_owned());
         }
     }
 
-
+    let mut search_roots: Vec<PathBuf> = Vec::new();
     #[cfg(target_os = "windows")]
     {
-        for root in [r"C:\Program Files\Java", r"C:\Program Files\Eclipse Adoptium", r"C:\Program Files\Microsoft"] {
-            if let Ok(entries) = fs::read_dir(root) {
-                for e in entries.flatten() {
-                    let bin = e.path().join("bin").join("java.exe");
-                    if bin.is_file() { return Ok(bin.to_string_lossy().into_owned()); }
+        search_roots.extend([
+            PathBuf::from(r"C:\Program Files\Eclipse Adoptium"),
+            PathBuf::from(r"C:\Program Files\Microsoft"),
+            PathBuf::from(r"C:\Program Files\Java"),
+            PathBuf::from(r"C:\"),
+        ]);
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            search_roots.push(Path::new(&appdata).join("ModrinthApp").join("meta").join("java_versions"));
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        search_roots.push(crate::config::LauncherConfig::load().jvm_dir.into());
+        if let Ok(home) = std::env::var("HOME") {
+            search_roots.push(Path::new(&home).join(".local/share/ModrinthApp/meta/java_versions"));
+        }
+        search_roots.push(PathBuf::from("/usr/lib/jvm"));
+    }
+
+    let bin_name = if cfg!(windows) { "javaw.exe" } else { "java" };
+    let mut found: Vec<(u32, PathBuf)> = Vec::new();
+
+    for root in search_roots {
+        if let Ok(entries) = fs::read_dir(&root) {
+            for e in entries.flatten() {
+                let p = e.path();
+                let direct = p.join("bin").join(bin_name);
+                if direct.is_file() {
+                    found.push((extract_java_major(&direct), direct));
+                } else if let Ok(sub_entries) = fs::read_dir(&p) {
+                    for se in sub_entries.flatten() {
+                        let sub_bin = se.path().join("bin").join(bin_name);
+                        if sub_bin.is_file() {
+                            found.push((extract_java_major(&sub_bin), sub_bin));
+                        }
+                    }
                 }
             }
         }
-        if std::process::Command::new("java.exe").arg("-version").output().is_ok() { return Ok("java.exe".to_owned()); }
+    }
+
+    found.sort_by_key(|(ver, _)| *ver);
+
+    if let Some((_, exact)) = found.iter().find(|(v, _)| *v == req_java) {
+        return Ok(exact.to_string_lossy().into_owned());
+    }
+    if let Some((_, compat)) = found.iter().find(|(v, _)| *v >= req_java) {
+        return Ok(compat.to_string_lossy().into_owned());
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        if std::process::Command::new("javaw.exe").arg("-version").output().is_ok() {
+            return Ok("javaw.exe".to_owned());
+        }
         return Err(crate::errors::LauncherError::JavaNotFound.to_user_string());
     }
     #[cfg(not(target_os = "windows"))]
     {
-    let jvm_root = crate::config::LauncherConfig::load().jvm_dir;
-    if let Ok(entries) = fs::read_dir(&jvm_root) {
-        let mut found: Vec<(u32, PathBuf)> = entries
-            .flatten()
-            .filter_map(|e| {
-                let name = e.file_name().to_string_lossy().into_owned();
-                let bin = e.path().join("bin/java");
-                if !bin.is_file() {
-                    return None;
-                }
-                let ver = name
-                    .split(|c: char| !c.is_ascii_digit())
-                    .filter_map(|n| n.parse::<u32>().ok())
-                    .next()
-                    .unwrap_or(0);
-                Some((ver, bin))
-            })
-            .collect();
-        found.sort_by_key(|(ver, _)| *ver);
-
-        let _ = needs_modern_java;
-        if let Some((_, exact)) = found.iter().find(|(v, _)| *v == req_java) {
-            return Ok(exact.to_string_lossy().into_owned());
-        }
-        if let Some((_, compat)) = found.iter().find(|(v, _)| *v >= req_java) {
-            return Ok(compat.to_string_lossy().into_owned());
-        }
         if let Some((_, best)) = found.last() {
             return Ok(best.to_string_lossy().into_owned());
         }
-    }
-    Ok("java".to_owned())
+        Ok("java".to_owned())
     }
 }
 
