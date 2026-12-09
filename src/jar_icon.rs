@@ -34,9 +34,12 @@ pub fn load_jar_texture(ctx: &egui::Context, jar_path: &Path, mod_id: &str) -> O
     }
 
     let mut entry = zip.by_name(&target?).ok()?;
-    let mut buf = Vec::new();
+    if entry.size() > 512 * 1024 { return None; }
+    let mut buf = Vec::with_capacity(entry.size() as usize);
     entry.read_to_end(&mut buf).ok()?;
-    let img = image::load_from_memory(&buf).ok()?.to_rgba8();
-    let cimg = ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw());
+    let decoded = image::load_from_memory(&buf).ok()?;
+    drop(buf);
+    let thumb = decoded.resize_exact(36, 36, image::imageops::FilterType::Triangle).to_rgba8();
+    let cimg = ColorImage::from_rgba_unmultiplied([36, 36], thumb.as_raw());
     Some(ctx.load_texture(format!("jar_icon_{}", mod_id), cimg, TextureOptions::LINEAR))
 }

@@ -1,3 +1,4 @@
+#![allow(deprecated)]
 use crate::audio::{AudioEngine, SfxEvent};
 use eframe::egui::{self, Color32, Pos2, Rect, Sense, Stroke, Vec2};
 

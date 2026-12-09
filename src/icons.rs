@@ -5,7 +5,7 @@ use std::fs;
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-const MAX_ICONS_IN_RAM: usize = 120;
+const MAX_ICONS_IN_RAM: usize = 48;
 
 #[derive(Default)]
 struct BoundedIconMap {

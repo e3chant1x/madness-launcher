@@ -29,7 +29,9 @@ mod friends_panel;
 mod lan_coop;
 mod seasonal;
 mod tater_pet;
+mod theme_palettes;
 mod pet_and_extras;
+mod pixel_sunset;
 mod ui_skins;
 mod weather;
 mod conflict_solver;
@@ -522,14 +524,14 @@ impl eframe::App for MadnessLauncher {
         });
         hud::render_hud_overlay(ui.ctx(), &self.hw_metrics, self.vfx.show_hw_hud, theme_accent, self.vfx.hw_hud_top);
         if self.vfx.konami.check(ui.ctx()) {
-            self.vfx.weather.set_weather(weather::WeatherType::Rainbow);
+            self.vfx.weather.set_weather(weather::WeatherType::MeteorShower);
             self.vfx.orb_speed = 2.4;
         }
-        self.vfx.weather.update_and_paint(ui.ctx());
+        self.vfx.weather.update_and_paint(ui.ctx(), ui.ctx().input(|i| i.viewport_rect()), theme_accent);
         let cur_season = self.vfx.season.resolve(); seasonal::paint_seasonal_garland(ui.ctx(), cur_season); self.vfx.pet.react_to_status(&self.status, &mut self.vfx.diary); self.vfx.pet.render(ui.ctx(), &self.audio, &self.vfx.snow.ledges, cur_season, &mut self.vfx.diary); self.vfx.tater.on_status(&self.status); self.vfx.tater.render(ui.ctx(), &self.audio, &self.vfx.snow.ledges, self.vfx.pet.pos); self.vfx.coop.render_modal(ui.ctx(), theme_accent);
         self.vfx.paint_foreground_fx(ui.ctx());
         side_player::render_side_player(ui.ctx(), &self.audio, &mut self.vfx.player_expanded, &mut self.vfx.vinyl, theme_accent);
-        let ac_i = self.vfx.accent();
+        let _ac_i = self.vfx.accent();
         if self.vfx.custom_cursor { cursor_fx::paint_cursor(ui.ctx(), self.vfx.cursor_style, theme_accent, &mut self.vfx.cursor_trail); }
     }
 }
@@ -581,6 +583,7 @@ impl MadnessLauncher {
             default_offline_nick: self.offline_input.clone(),
             api_host: self.api_host.clone(),
             github_token: self.github_token.clone(),
+            multi_palette_idx: self.vfx.multi_palette_idx,
             theme_idx: vfx::MadnessThemeId::ALL.iter().position(|&x| x == self.vfx.theme_id).unwrap_or(0),
             weather_idx: self.vfx.weather.target.to_idx(),
             ui_skin_idx: ui_skins::UiSkin::ALL.iter().position(|&x| x == self.vfx.ui_skin).unwrap_or(0),

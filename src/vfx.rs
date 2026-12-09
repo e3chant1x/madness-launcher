@@ -2,66 +2,41 @@ use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, Sense, Stroke, Vec2}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MadnessThemeId {
-    Emerald, Sapphire, Cyan, Amethyst, Pink, Ruby, Amber,
-    BloodMoon, Matrix, Cyberpunk, TokyoSunset, ArcticIce, ToxicLime, RoyalGold,
-    Synthwave, DeepOcean, MintFrost, NetherLava, EnderVoid,
-    CopperOxide, MidnightRose, PhantomSilver, ElectricLime, CobaltStorm,
-    PeachSunset, SculkPulse, HoneyAmber, NeonGrape, CherryBlossom,
+    Emerald, Sapphire, Cyan, Amethyst, Ruby, Amber, Pink, Matrix, ArcticIce, RoyalGold,
 }
 
 impl MadnessThemeId {
-    pub const ALL: [Self; 29] = [
-        Self::Emerald, Self::Sapphire, Self::Cyan, Self::Amethyst, Self::Pink, Self::Ruby, Self::Amber,
-        Self::BloodMoon, Self::Matrix, Self::Cyberpunk, Self::TokyoSunset, Self::ArcticIce, Self::ToxicLime, Self::RoyalGold,
-        Self::Synthwave, Self::DeepOcean, Self::MintFrost, Self::NetherLava, Self::EnderVoid,
-        Self::CopperOxide, Self::MidnightRose, Self::PhantomSilver, Self::ElectricLime, Self::CobaltStorm,
-        Self::PeachSunset, Self::SculkPulse, Self::HoneyAmber, Self::NeonGrape, Self::CherryBlossom,
+    pub const ALL: [Self; 10] = [
+        Self::Emerald, Self::Sapphire, Self::Cyan, Self::Amethyst, Self::Ruby,
+        Self::Amber, Self::Pink, Self::Matrix, Self::ArcticIce, Self::RoyalGold,
     ];
 
-    pub fn label(self) -> &'static str {
+    pub fn tag_label(self) -> &'static str {
         match self {
-            Self::Emerald => "Изумруд", Self::Sapphire => "Сапфир", Self::Cyan => "Бирюза",
-            Self::Amethyst => "Аметист", Self::Pink => "Розовый", Self::Ruby => "Рубин",
-            Self::Amber => "Янтарь", Self::BloodMoon => "Кровавая луна", Self::Matrix => "Матрица",
-            Self::Cyberpunk => "Киберпанк", Self::TokyoSunset => "Закат в Токио", Self::ArcticIce => "Арктический лёд",
-            Self::ToxicLime => "Токсичный лайм", Self::RoyalGold => "Королевское золото",
-            Self::Synthwave => "Синтвейв 80-х", Self::DeepOcean => "Марианская впадина", Self::MintFrost => "Мятный иней",
-            Self::NetherLava => "Лава Незера", Self::EnderVoid => "Пустота Энда", Self::CopperOxide => "Окисленная медь",
-            Self::MidnightRose => "Полночная роза", Self::PhantomSilver => "Фантомное серебро",
-            Self::ElectricLime => "Электрик-лайм", Self::CobaltStorm => "Кобальтовый шторм",
-            Self::PeachSunset => "Персиковый закат", Self::SculkPulse => "Скалковый импульс",
-            Self::HoneyAmber => "Мёд и янтарь", Self::NeonGrape => "Неоновый виноград",
-            Self::CherryBlossom => "Цветущая сакура",
+            Self::Emerald => "EMERALD", Self::Sapphire => "SAPPHIRE", Self::Cyan => "CYAN",
+            Self::Amethyst => "MYTHIC", Self::Ruby => "LEGENDARY", Self::Amber => "AMBER",
+            Self::Pink => "COSMETIC", Self::Matrix => "MATRIX", Self::ArcticIce => "RARE",
+            Self::RoyalGold => "ROYAL",
         }
     }
+
+    pub fn label(self) -> &'static str { self.tag_label() }
 
     pub fn primary_rgb(self) -> (u8, u8, u8) {
         match self {
             Self::Emerald => (27, 217, 106), Self::Sapphire => (59, 130, 246), Self::Cyan => (34, 211, 238),
-            Self::Amethyst => (168, 85, 247), Self::Pink => (244, 114, 182), Self::Ruby => (244, 63, 94),
-            Self::Amber => (245, 158, 11), Self::BloodMoon => (185, 28, 28), Self::Matrix => (0, 255, 65),
-            Self::Cyberpunk => (250, 204, 21), Self::TokyoSunset => (255, 94, 126), Self::ArcticIce => (186, 230, 253),
-            Self::ToxicLime => (163, 230, 53), Self::RoyalGold => (251, 191, 36),
-            Self::Synthwave => (255, 56, 184), Self::DeepOcean => (41, 121, 255), Self::MintFrost => (46, 229, 157),
-            Self::NetherLava => (255, 87, 34), Self::EnderVoid => (124, 77, 255), Self::CopperOxide => (56, 178, 156),
-            Self::MidnightRose => (233, 30, 99), Self::PhantomSilver => (176, 190, 197), Self::ElectricLime => (174, 234, 0),
-            Self::CobaltStorm => (0, 176, 255), Self::PeachSunset => (255, 138, 101), Self::SculkPulse => (0, 172, 193),
-            Self::HoneyAmber => (255, 179, 0), Self::NeonGrape => (213, 0, 249), Self::CherryBlossom => (255, 175, 204),
+            Self::Amethyst => (168, 85, 247), Self::Ruby => (244, 63, 94), Self::Amber => (245, 158, 11),
+            Self::Pink => (244, 114, 182), Self::Matrix => (0, 255, 65), Self::ArcticIce => (140, 225, 255),
+            Self::RoyalGold => (251, 191, 36),
         }
     }
 
     pub fn secondary_rgb(self) -> (u8, u8, u8) {
         match self {
-            Self::Emerald => (55, 140, 255), Self::Sapphire => (99, 102, 241), Self::Cyan => (16, 185, 129),
-            Self::Amethyst => (236, 72, 153), Self::Pink => (168, 85, 247), Self::Ruby => (249, 115, 22),
-            Self::Amber => (234, 179, 8), Self::BloodMoon => (69, 10, 10), Self::Matrix => (0, 115, 30),
-            Self::Cyberpunk => (6, 182, 212), Self::TokyoSunset => (99, 102, 241), Self::ArcticIce => (56, 189, 248),
-            Self::ToxicLime => (16, 185, 129), Self::RoyalGold => (147, 51, 234),
-            Self::Synthwave => (0, 229, 255), Self::DeepOcean => (0, 212, 255), Self::MintFrost => (14, 165, 233),
-            Self::NetherLava => (255, 193, 7), Self::EnderVoid => (224, 64, 251), Self::CopperOxide => (217, 119, 6),
-            Self::MidnightRose => (136, 14, 79), Self::PhantomSilver => (84, 110, 122), Self::ElectricLime => (0, 230, 118),
-            Self::CobaltStorm => (41, 98, 255), Self::PeachSunset => (240, 98, 146), Self::SculkPulse => (13, 71, 161),
-            Self::HoneyAmber => (230, 81, 0), Self::NeonGrape => (101, 31, 255), Self::CherryBlossom => (205, 180, 219),
+            Self::Emerald => (16, 145, 78), Self::Sapphire => (37, 99, 235), Self::Cyan => (14, 155, 185),
+            Self::Amethyst => (126, 34, 206), Self::Ruby => (190, 18, 60), Self::Amber => (180, 83, 9),
+            Self::Pink => (190, 24, 93), Self::Matrix => (0, 140, 38), Self::ArcticIce => (56, 189, 248),
+            Self::RoyalGold => (180, 120, 15),
         }
     }
 }
@@ -87,6 +62,12 @@ pub struct VfxEngine {
     pub shake_intensity: f32,
     pub tab_fade: f32,
     pub theme_id: MadnessThemeId,
+    pub theme_mode: u8,
+    pub mono_theme_idx: usize,
+    pub custom_mono_color: Color32,
+    pub custom_multi_colors: [Color32; 5],
+    pub multi_palette_idx: Option<usize>,
+    pub settings_dirty: bool,
     pub cur_p: (f32, f32, f32),
     pub cur_s: (f32, f32, f32),
     pub show_orbs: bool,
@@ -104,6 +85,7 @@ pub struct VfxEngine {
     pub dna_hardcore: bool,
     pub konami: crate::pet_and_extras::KonamiDetector,
     pub wallpaper: crate::pet_and_extras::ParallaxWallpaper,
+    pub sunset: crate::pixel_sunset::PixelSunsetBg,
     pub wallpaper_path: String,
     pub ui_skin: crate::ui_skins::UiSkin,
     pub show_hw_hud: bool,
@@ -125,7 +107,13 @@ impl Default for VfxEngine {
         let s = MadnessThemeId::Emerald.secondary_rgb();
         Self {
             particles: Vec::new(), mouse_offset: Vec2::ZERO, flash_alpha: 0.0, shake_intensity: 0.0, tab_fade: 1.0,
-            theme_id: MadnessThemeId::Emerald, cur_p: (p.0 as f32, p.1 as f32, p.2 as f32), cur_s: (s.0 as f32, s.1 as f32, s.2 as f32),
+            theme_id: MadnessThemeId::Emerald,
+            theme_mode: 0,
+            mono_theme_idx: 0,
+            custom_mono_color: Color32::from_rgb(27, 217, 106),
+            custom_multi_colors: [Color32::from_rgb(18, 16, 42), Color32::from_rgb(32, 34, 78), Color32::from_rgb(54, 72, 134), Color32::from_rgb(86, 168, 224), Color32::from_rgb(162, 236, 255)],
+            multi_palette_idx: None,
+            settings_dirty: false, cur_p: (p.0 as f32, p.1 as f32, p.2 as f32), cur_s: (s.0 as f32, s.1 as f32, s.2 as f32),
             show_orbs: true, show_grid: true, show_particles: true, orb_speed: 1.0,
             snow: crate::snow::SnowEngine::default(),
             weather: crate::weather::WeatherEngine::default(),
@@ -138,6 +126,7 @@ impl Default for VfxEngine {
             dna_hardcore: false,
             konami: crate::pet_and_extras::KonamiDetector::default(),
             wallpaper: crate::pet_and_extras::ParallaxWallpaper::default(),
+            sunset: crate::pixel_sunset::PixelSunsetBg::default(),
             wallpaper_path: String::new(),
             ui_skin: crate::ui_skins::UiSkin::default(),
             show_hw_hud: true,
@@ -156,7 +145,20 @@ impl Default for VfxEngine {
 }
 
 impl VfxEngine {
-    pub fn accent(&self) -> Color32 { Color32::from_rgb(self.cur_p.0.round() as u8, self.cur_p.1.round() as u8, self.cur_p.2.round() as u8) }
+    pub fn active_multi(&self) -> Option<[Color32; 5]> {
+        match self.theme_mode {
+            1 => self.multi_palette_idx.and_then(|i| crate::theme_palettes::MULTI_18.get(i).map(|p| p.colors)),
+            3 => Some(self.custom_multi_colors),
+            _ => None,
+        }
+    }
+
+    pub fn accent(&self) -> Color32 {
+        if let Some(pal) = self.active_multi() { return pal[4]; }
+        if self.theme_mode == 2 { return self.custom_mono_color; }
+        let (r, g, b) = crate::theme_palettes::MONO_18.get(self.mono_theme_idx).map(|m| m.primary).unwrap_or((27, 217, 106));
+        Color32::from_rgb(r, g, b)
+    }
     pub fn secondary(&self) -> Color32 { Color32::from_rgb(self.cur_s.0.round() as u8, self.cur_s.1.round() as u8, self.cur_s.2.round() as u8) }
     pub fn trigger_flash(&mut self, intensity: f32) { self.flash_alpha = intensity.clamp(0.0, 1.0); self.shake_intensity = 5.0 * intensity; }
     pub fn spawn_burst(&mut self, center: Pos2, base_color: Color32, count: usize) {
@@ -173,7 +175,14 @@ impl VfxEngine {
         let screen_rect = ctx.input(|i| i.viewport_rect());
 
         let lerp_t = (dt * 9.0).min(1.0);
-        let (tp, ts) = (self.theme_id.primary_rgb(), self.theme_id.secondary_rgb());
+        let (tp, ts) = if let Some(pal) = self.active_multi() {
+            ((pal[4].r(), pal[4].g(), pal[4].b()), (pal[2].r(), pal[2].g(), pal[2].b()))
+        } else if self.theme_mode == 2 {
+            let c = self.custom_mono_color;
+            ((c.r(), c.g(), c.b()), (c.r() / 2, c.g() / 2, c.b() / 2))
+        } else if let Some(mt) = crate::theme_palettes::MONO_18.get(self.mono_theme_idx) {
+            (mt.primary, mt.secondary)
+        } else { (self.theme_id.primary_rgb(), self.theme_id.secondary_rgb()) };
         let dp = (tp.0 as f32 - self.cur_p.0, tp.1 as f32 - self.cur_p.1, tp.2 as f32 - self.cur_p.2);
         let ds = (ts.0 as f32 - self.cur_s.0, ts.1 as f32 - self.cur_s.1, ts.2 as f32 - self.cur_s.2);
         let theme_anim = dp.0.abs() > 0.35 || dp.1.abs() > 0.35 || dp.2.abs() > 0.35 || ds.0.abs() > 0.35 || ds.1.abs() > 0.35 || ds.2.abs() > 0.35;
@@ -193,9 +202,11 @@ impl VfxEngine {
 
         let bg = ctx.layer_painter(egui::LayerId::background());
         let period = if self.weather_sync { DayPeriod::current() } else { DayPeriod::Day };
-        bg.rect_filled(screen_rect, 0.0, period.bg_color());
+        let base_bg = self.active_multi().map(|p| p[0]).unwrap_or_else(|| period.bg_color());
+        bg.rect_filled(screen_rect, 0.0, base_bg);
         self.wallpaper.load_if_needed(ctx, &self.wallpaper_path);
         self.wallpaper.paint(ctx, self.mouse_offset);
+        self.sunset.update_and_paint(ctx, self.mouse_offset);
         let (ac, sc) = (self.accent(), self.secondary());
 
         if self.show_orbs {
@@ -250,6 +261,18 @@ impl VfxEngine {
 }
 
 pub fn sync_theme_visuals(ctx: &egui::Context, vfx: &VfxEngine) {
+    if let Some(pal) = vfx.active_multi() {
+        { let mp_colors = pal;
+            let mut st = (*ctx.style_of(egui::Theme::Dark)).clone();
+            st.visuals.panel_fill = Color32::from_rgba_unmultiplied(mp_colors[1].r(), mp_colors[1].g(), mp_colors[1].b(), 232);
+            st.visuals.window_fill = Color32::from_rgba_unmultiplied(mp_colors[1].r(), mp_colors[1].g(), mp_colors[1].b(), 242);
+            st.visuals.widgets.inactive.bg_fill = mp_colors[2];
+            st.visuals.widgets.hovered.bg_fill = mp_colors[3];
+            st.visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, mp_colors[3]);
+            ctx.set_style_of(egui::Theme::Dark, st);
+            return;
+        }
+    }
     let accent = vfx.accent();
     let mut style = (*ctx.style_of(egui::Theme::Dark)).clone();
     style.visuals.dark_mode = true;
