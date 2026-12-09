@@ -40,6 +40,13 @@ pub fn render_settings_panel(app: &mut MadnessLauncher, ui: &mut egui::Ui) {
                 });
                 ui.add_space(8.0);
                 egui::Frame::group(ui.style()).corner_radius(egui::CornerRadius::same(10)).show(ui, |ui| {
+                    ui.heading("🌦 Погодные эффекты (независимо от темы)");
+                    ui.label(egui::RichText::new("Наведите на карточку для предпросмотра физики частиц").small().weak());
+                    ui.add_space(6.0);
+                    app.vfx.weather.render_selector_grid(ui, ac);
+                });
+                ui.add_space(8.0);
+                egui::Frame::group(ui.style()).corner_radius(egui::CornerRadius::same(10)).show(ui, |ui| {
                     ui.heading("Атмосфера, эффекты и звук");
                     ui.add_space(6.0);
                     ui.horizontal_wrapped(|ui| {
@@ -204,6 +211,7 @@ pub fn render_settings_panel(app: &mut MadnessLauncher, ui: &mut egui::Ui) {
                     default_offline_nick: app.offline_input.clone(),
                     api_host: app.api_host.clone(),
                     github_token: app.github_token.clone(),
+                    weather_idx: app.vfx.weather.target.to_idx(),
                     theme_idx: crate::vfx::MadnessThemeId::ALL.iter().position(|t| *t == app.vfx.theme_id).unwrap_or(0),
                     show_orbs: app.vfx.show_orbs,
                     show_grid: app.vfx.show_grid,

@@ -167,7 +167,10 @@ impl MadnessLauncher {
  if ui.add(title_btn).clicked() {
  let _ = open::that(format!("{}://{}/{}/{}", "https", web_host, item.project_type, item.slug));
  }
- ui.label(egui::RichText::new(format!("• {}", item.downloads)).weak().small());
+ let dl_str = if item.downloads >= 1_000_000 { format!("⬇ {:.1}M", item.downloads as f64 / 1_000_000.0) }
+     else if item.downloads >= 1_000 { format!("⬇ {:.1}K", item.downloads as f64 / 1_000.0) }
+     else { format!("⬇ {}", item.downloads) };
+ crate::ui_style::badge(ui, &dl_str, ac);
  });
  ui.add(egui::Label::new(egui::RichText::new(&item.description).small().color(egui::Color32::from_rgb(195, 202, 215))).wrap());
  });
@@ -180,7 +183,7 @@ impl MadnessLauncher {
 
  if ptype == "modpack"{
  let is_busy = self.progress.lock().unwrap_or_else(|e| e.into_inner()).active;
- if ui.add_enabled(!is_busy, egui::Button::new("Установить").small()).clicked() {
+ if ui.add_enabled(!is_busy, egui::Button::new(egui::RichText::new("✨ Установить").strong().color(egui::Color32::from_rgb(12, 16, 20))).fill(ac).corner_radius(egui::CornerRadius::same(7))).clicked() {
  {
  let mut p = self.progress.lock().unwrap_or_else(|e| e.into_inner());
  p.active = true; p.done = 0; p.total = 0;
@@ -190,8 +193,12 @@ impl MadnessLauncher {
  }
  } else if {
  let is_inst = installed_ids.contains(&item.project_id);
- let btn_lbl = if is_inst { "Установлен"} else { "Скачать"};
- ui.add_enabled(!is_cat_busy, egui::Button::new(btn_lbl).small()).clicked()
+ let btn = if is_inst {
+     egui::Button::new(egui::RichText::new("✓ Установлен").strong().color(ac)).fill(egui::Color32::from_rgba_unmultiplied(ac.r(), ac.g(), ac.b(), 28)).stroke(egui::Stroke::new(1.0, ac)).corner_radius(egui::CornerRadius::same(7))
+ } else {
+     egui::Button::new(egui::RichText::new("⬇ Скачать").strong().color(egui::Color32::from_rgb(12, 16, 20))).fill(ac).corner_radius(egui::CornerRadius::same(7))
+ };
+ ui.add_enabled(!is_cat_busy, btn).clicked()
  } {
  catalog_async::spawn_download(Arc::clone(&self.catalog_task), self.api_host.clone(), item.clone(), chosen_ver, gv_opt.map(str::to_owned), ld_opt, self.proxy_url.clone(), target_dir.clone(), ptype == "mod");
  }

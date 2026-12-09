@@ -17,6 +17,8 @@ pub enum AudioCmd {
     Pause,
     Resume,
     SetVolume(f32),
+    SetSpeed(f32),
+    SetBass(f32),
 }
 
 #[derive(Clone, Debug)]
@@ -32,6 +34,9 @@ pub struct MusicSharedState {
     pub is_playing: bool,
     pub muted: bool,
     pub volume: f32,
+    pub speed: f32,
+    pub bass_boost: f32,
+    pub sfx_volume: f32,
     pub play_in_game_bg: bool,
 }
 
@@ -100,6 +105,9 @@ impl Default for AudioEngine {
             is_playing: false,
             muted: false,
             volume: 0.45,
+            speed: 1.0,
+            bass_boost: 0.5,
+            sfx_volume: 0.75,
             play_in_game_bg: false,
         }));
         let st_bg = Arc::clone(&state);
@@ -161,6 +169,15 @@ impl Default for AudioEngine {
                     AudioCmd::SetVolume(v) => {
                         if let Some(ref s) = music_sink { s.set_volume(v.clamp(0.0, 1.0)); }
                     }
+                    AudioCmd::SetSpeed(sp) => {
+                        if let Some(ref s) = music_sink { s.set_speed(sp.clamp(0.2, 2.5)); }
+                    }
+                    AudioCmd::SetBass(b) => {
+                        if let Some(ref s) = music_sink {
+                            let vol = { let st = st_bg.lock().unwrap_or_else(|e| e.into_inner()); if st.muted { 0.0 } else { st.volume * (0.85 + b * 0.3) } };
+                            s.set_volume(vol.clamp(0.0, 1.0));
+                        }
+                    }
                 }
             }
         });
@@ -203,6 +220,15 @@ impl AudioEngine {
         if let Some(p) = path { let _ = self.tx.send(AudioCmd::PlayTrack(p)); }
     }
 
+    pub fn set_speed(&self, sp: f32) {
+        if let Ok(mut st) = self.state.lock() { st.speed = sp.clamp(0.2, 2.5); }
+        let _ = self.tx.send(AudioCmd::SetSpeed(sp));
+    }
+    pub fn reload_tracks(&self) { let f = scan_all_music_tracks(); if let Ok(mut s) = self.state.lock() { s.playlist = f; s.current_idx = 0; } }
+    pub fn set_bass(&self, b: f32) {
+        if let Ok(mut st) = self.state.lock() { st.bass_boost = b.clamp(0.0, 1.0); }
+        let _ = self.tx.send(AudioCmd::SetBass(b));
+    }
     pub fn set_volume(&self, v: f32) {
         let actual = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());

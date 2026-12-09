@@ -120,73 +120,11 @@ impl MadnessLauncher {
  }
 
  pub fn render_instances(&mut self, ui: &mut egui::Ui) {
- if let Some(edit_idx) = self.editing_instance {
- if edit_idx < self.instances.len() {
- self.render_instance_editor(ui, edit_idx);
+ if self.editing_instance.is_some() {
+ crate::instances_grid::render_instances_grid(self, ui);
  return;
  }
- self.editing_instance = None;
- }
- let ac = self.vfx.accent();
- egui::Frame::group(ui.style())
-     .fill(egui::Color32::from_rgb(18, 22, 30))
-     .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(ac.r(), ac.g(), ac.b(), 75)))
-     .corner_radius(egui::CornerRadius::same(10))
-     .show(ui, |ui| {
-         ui.horizontal(|ui| {
-             ui.heading("Управление сборками");
-             ui.colored_label(ac, egui::RichText::new(format!("• Всего: {}", self.instances.len())).strong());
-             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                 if ui.button("🔄 Обновить список").clicked() { self.instances = instances::list_instances(); }
-                 if ui.button("📂 Папка сборок").clicked() { let _ = open::that(crate::api::base_dir().join("instances")); }
-             });
-         });
-     });
- ui.add_space(6.0);
- let list_snap = self.instances.clone();
- egui::ScrollArea::vertical().max_height(210.0).show(ui, |ui| {
- for (idx, inst) in list_snap.iter().enumerate() {
- let is_sel = idx == self.selected_instance;
- let icon_info = self.icons.local_icon_and_color(ui.ctx(), &inst.icon_path());
- let dom_col = icon_info.as_ref().and_then(|(_, c)| *c);
- let mut card_frame = egui::Frame::group(ui.style()).corner_radius(egui::CornerRadius::same(10));
- if let Some(c) = dom_col {
-     card_frame = card_frame
-         .stroke(egui::Stroke::new(1.5, c))
-         .fill(egui::Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 14));
- }
- card_frame.show(ui, |ui| {
- ui.horizontal(|ui| {
- if let Some((src, _)) = icon_info {
-     ui.add(egui::Image::new(src).fit_to_exact_size(egui::vec2(32.0, 32.0)).corner_radius(7.0));
- } else {
-     let (ph_rect, _) = ui.allocate_exact_size(egui::vec2(32.0, 32.0), egui::Sense::hover());
-     ui.painter().rect_filled(ph_rect, 7.0, egui::Color32::from_rgb(38, 44, 56));
-     let ch = inst.name.chars().next().unwrap_or('M').to_uppercase().to_string();
-     ui.painter().text(ph_rect.center(), egui::Align2::CENTER_CENTER, ch, egui::FontId::proportional(14.0), egui::Color32::from_rgb(160, 175, 195));
- }
- if ui.selectable_label(is_sel, egui::RichText::new(&inst.name).size(15.0).strong()).clicked() { self.selected_instance = idx; }
- ui.label(format!("• MC {} • {}", inst.mc_version, inst.loader_name));
- ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
- if ui.small_button("Удалить").clicked() {
- let _ = instances::delete_instance(inst);
- self.instances = instances::list_instances();
- self.selected_instance = 0;
- }
- if ui.small_button("Параметры").clicked() {
- self.selected_instance = idx;
- self.editing_instance = Some(idx);
- if let Some(pos) = self.mc_versions.iter().position(|v| v.id == inst.mc_version) {
- self.only_releases = false; self.selected_idx = pos; self.loader = inst.mod_loader(); self.refresh_fabric();
- }
- }
- });
- });
- });
- ui.add_space(4.0);
- }
- });
- self.instances = list_snap;
+ crate::instances_grid::render_instances_grid(self, ui);
  ui.add_space(10.0);
  let ac_c = self.vfx.accent();
  crate::ui_style::card(ui, ac_c, |ui| {
@@ -770,13 +708,13 @@ impl MadnessLauncher {
          if let Some(inst) = self.active_instance() {
              if self.dep_graph.instance_id != inst.id || ui.button("Обновить").clicked() {
                  let nodes = crate::conflict_solver::build_mod_graph(&inst.dir());
-                 self.dep_graph.rebuild(&inst.id, nodes, ui.max_rect().center());
+                 self.dep_graph.rebuild(&inst.id, &inst.dir(), nodes, ui.max_rect().center());
              }
          }
      });
      ui.add_space(6.0);
      let manifest = self.active_instance().map(|i| crate::mod_versions::load_manifest(&i.dir())).unwrap_or_default();
-     self.dep_graph.render(ui, &manifest);
+     let ac_g = self.vfx.accent(); self.dep_graph.render(ui, &manifest, &mut self.icons, ac_g);
  }
 
  pub fn render_tools(&mut self, ui: &mut egui::Ui) {

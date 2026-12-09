@@ -23,6 +23,8 @@ pub struct LauncherConfig {
  pub github_token: String,
  #[serde(default)]
  pub theme_idx: usize,
+    #[serde(default = "default_weather")]
+    pub weather_idx: usize,
  #[serde(default = "default_true")]
  pub show_orbs: bool,
  #[serde(default = "default_true")]
@@ -53,6 +55,7 @@ impl Default for LauncherConfig {
             api_host: ["api", "modrinth", "com"].join("."),
  github_token: String::new(),
  theme_idx: 0,
+            weather_idx: 1,
  show_orbs: true,
  show_grid: true,
  show_particles: true,
@@ -96,3 +99,5 @@ impl LauncherConfig {
         Ok(())
     }
 }
+
+fn default_weather() -> usize { 1 }

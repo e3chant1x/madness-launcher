@@ -110,6 +110,7 @@ pub struct VfxEngine {
     pub show_particles: bool,
     pub orb_speed: f32,
     pub snow: crate::snow::SnowEngine,
+    pub weather: crate::weather::WeatherEngine,
     pub show_hw_hud: bool,
     pub hw_hud_top: bool,
     pub custom_cursor: bool,
@@ -119,6 +120,7 @@ pub struct VfxEngine {
     pub settings_subtab: usize,
     pub icicles: crate::icicles::IcicleEngine,
     pub player_expanded: bool,
+    pub vinyl: crate::vinyl_player::VinylPlayerState,
     pub cursor_style: crate::cursor_fx::CursorStyle,
     pub cursor_trail: Vec<Pos2>,
 }
@@ -132,6 +134,7 @@ impl Default for VfxEngine {
             theme_id: MadnessThemeId::Emerald, cur_p: (p.0 as f32, p.1 as f32, p.2 as f32), cur_s: (s.0 as f32, s.1 as f32, s.2 as f32),
             show_orbs: true, show_grid: true, show_particles: true, orb_speed: 1.0,
             snow: crate::snow::SnowEngine::default(),
+            weather: crate::weather::WeatherEngine::default(),
             show_hw_hud: true,
             hw_hud_top: false,
             custom_cursor: true,
@@ -141,6 +144,7 @@ impl Default for VfxEngine {
             settings_subtab: 0,
             icicles: crate::icicles::IcicleEngine::default(),
             player_expanded: false,
+            vinyl: crate::vinyl_player::VinylPlayerState::default(),
             cursor_style: crate::cursor_fx::CursorStyle::default(),
             cursor_trail: Vec::new(),
         }
