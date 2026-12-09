@@ -48,13 +48,13 @@ impl IcicleEngine {
                 let dy = if piece { top_y + (ic.cur_len - dlen) } else { top_y };
                 ic.cur_len = if piece { ic.cur_len - dlen } else { 0.0 }; ic.regrow = 5.0;
                 self.falling.push(Shard { x: ic.x, y: dy, len: dlen, vy: 50.0, vx: if i % 2 == 0 { 8.0 } else { -8.0 } });
-                audio.play(SfxEvent::Notify);
+                audio.play(SfxEvent::IceCrack);
             }
         }
         let mut splashes = Vec::new();
         self.falling.retain_mut(|f| { f.vy += 920.0 * dt; f.y += f.vy * dt; f.x += f.vx * dt; if f.y + f.len >= floor_y { splashes.push(Pos2::new(f.x, floor_y)); false } else { true } });
         for sp in splashes {
-            audio.play(SfxEvent::Click);
+            audio.play(SfxEvent::IceShatter);
             for k in 0..14 {
                 let ang = -std::f32::consts::PI * (0.1 + 0.8 * (k as f32 / 13.0));
                 parts.push(Particle { pos: sp, vel: Vec2::new(ang.cos() * 135.0, ang.sin() * 135.0), color: Color32::from_rgba_unmultiplied(185, 240, 255, 240), size: 2.8, life: 0.45, max_life: 0.65 });

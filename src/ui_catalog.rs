@@ -33,6 +33,33 @@ impl MadnessLauncher {
  _ => "mods",
  };
  let no_loader_filter = ptype == "resourcepack"|| ptype == "shader";
+ let (cat_title, cat_desc) = match ptype {
+     "modpack" => ("🗂 Каталог модпаков Modrinth", "Готовые сборки — устанавливаются как отдельный профиль в 1 клик"),
+     "resourcepack" => ("🎨 Ресурспаки Modrinth", "Текстуры и модели для активной сборки"),
+     "shader" => ("✨ Шейдеры Modrinth", "Освещение и графика (Iris / OptiFine) для активной сборки"),
+     _ => ("🧩 Каталог модов Modrinth", "Поиск совместимых модов с автоустановкой зависимостей"),
+ };
+ let ac_cat = self.vfx.accent();
+ egui::Frame::group(ui.style())
+     .fill(egui::Color32::from_rgb(18, 22, 30))
+     .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(ac_cat.r(), ac_cat.g(), ac_cat.b(), 75)))
+     .corner_radius(egui::CornerRadius::same(10))
+     .show(ui, |ui| {
+         ui.horizontal(|ui| {
+             ui.vertical(|ui| {
+                 ui.heading(cat_title);
+                 ui.label(egui::RichText::new(cat_desc).small().weak());
+             });
+             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                 if let Some(ref ai) = active_inst {
+                     ui.colored_label(ac_cat, egui::RichText::new(format!("🎯 Целевая сборка: {} (MC {} • {})", ai.name, ai.mc_version, ai.loader_name)).strong());
+                 } else if ptype != "modpack" {
+                     ui.colored_label(egui::Color32::from_rgb(255, 200, 70), "⚠️ Сначала выберите сборку во вкладке «Играть»");
+                 }
+             });
+         });
+     });
+ ui.add_space(6.0);
 
  let (target_gv, target_ld, target_dir, target_label) = if let Some(ref inst) = active_inst {
  let ld = if no_loader_filter { ModLoader::Vanilla } else { inst.mod_loader() };

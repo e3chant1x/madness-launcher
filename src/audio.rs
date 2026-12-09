@@ -9,7 +9,7 @@ use std::thread;
 use std::time::Duration;
 
 #[derive(Clone, Copy)]
-pub enum SfxEvent { Click, Notify, GameLaunch }
+pub enum SfxEvent { Click, Notify, GameLaunch, IceCrack, IceShatter }
 
 pub enum AudioCmd {
     Sfx(SfxEvent),
@@ -121,6 +121,15 @@ impl Default for AudioEngine {
                                 SfxEvent::GameLaunch => {
                                     sink.append(rodio::source::SineWave::new(110.0).take_duration(Duration::from_millis(380)).amplify(0.22));
                                     sink.append(rodio::source::SineWave::new(220.0).take_duration(Duration::from_millis(380)).amplify(0.16));
+                                }
+                                SfxEvent::IceCrack => {
+                                    sink.append(rodio::source::SineWave::new(3100.0).take_duration(Duration::from_millis(14)).amplify(0.09));
+                                    sink.append(rodio::source::SineWave::new(4200.0).take_duration(Duration::from_millis(18)).amplify(0.07));
+                                }
+                                SfxEvent::IceShatter => {
+                                    sink.append(rodio::source::SineWave::new(3600.0).take_duration(Duration::from_millis(12)).amplify(0.08));
+                                    sink.append(rodio::source::SineWave::new(4800.0).take_duration(Duration::from_millis(15)).amplify(0.06));
+                                    sink.append(rodio::source::SineWave::new(5400.0).take_duration(Duration::from_millis(12)).amplify(0.05));
                                 }
                             }
                             sink.detach();
