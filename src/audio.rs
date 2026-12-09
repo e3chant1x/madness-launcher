@@ -8,8 +8,34 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-#[derive(Clone, Copy)]
-pub enum SfxEvent { Click, Notify, GameLaunch, IceCrack, IceShatter }
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum AmbientMode { #[default] Off, Rain, Wind, Portal, Birds }
+struct SoftHissSource { idx: usize, len: usize, seed: u32, lp: f32, pitch_mod: f32 }
+impl Iterator for SoftHissSource {
+    type Item = f32;
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.idx >= self.len { return None; }
+        let t = self.idx as f32 / self.len as f32;
+        self.idx += 1;
+        self.seed ^= self.seed << 13;
+        self.seed ^= self.seed >> 17;
+        self.seed ^= self.seed << 5;
+        let white = ((self.seed >> 8) as f32 / 8388608.0) - 1.0;
+        let alpha = (0.18 + t * 0.25 * self.pitch_mod).clamp(0.05, 0.65);
+        self.lp += alpha * (white - self.lp);
+        let crackle = if (self.seed & 31) == 0 { white * 0.35 } else { 0.0 };
+        let env = (t * std::f32::consts::PI).sin().powf(0.7) * 0.055;
+        Some((self.lp + crackle) * env)
+    }
+}
+impl Source for SoftHissSource {
+    fn current_frame_len(&self) -> Option<usize> { Some(self.len - self.idx) }
+    fn channels(&self) -> u16 { 1 }
+    fn sample_rate(&self) -> u32 { 22050 }
+    fn total_duration(&self) -> Option<Duration> { Some(Duration::from_millis((self.len as u64 * 1000) / 22050)) }
+}
+
+pub enum SfxEvent { Click, Notify, GameLaunch, IceCrack, IceShatter, CreeperHiss }
 
 pub enum AudioCmd {
     Sfx(SfxEvent),
@@ -19,6 +45,7 @@ pub enum AudioCmd {
     SetVolume(f32),
     SetSpeed(f32),
     SetBass(f32),
+    SetAmbient(AmbientMode),
 }
 
 #[derive(Clone, Debug)]
@@ -134,6 +161,12 @@ impl Default for AudioEngine {
                                     sink.append(rodio::source::SineWave::new(3100.0).take_duration(Duration::from_millis(14)).amplify(0.09));
                                     sink.append(rodio::source::SineWave::new(4200.0).take_duration(Duration::from_millis(18)).amplify(0.07));
                                 }
+                                SfxEvent::CreeperHiss => {
+                                    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(12345) | 1;
+                                    let len = 4800 + (nanos % 2600) as usize;
+                                    let pmod = 0.75 + ((nanos >> 8) % 50) as f32 / 100.0;
+                                    sink.append(SoftHissSource { idx: 0, len, seed: nanos, lp: 0.0, pitch_mod: pmod });
+                                }
                                 SfxEvent::IceShatter => {
                                     sink.append(rodio::source::SineWave::new(3600.0).take_duration(Duration::from_millis(12)).amplify(0.08));
                                     sink.append(rodio::source::SineWave::new(4800.0).take_duration(Duration::from_millis(15)).amplify(0.06));
@@ -171,6 +204,15 @@ impl Default for AudioEngine {
                     }
                     AudioCmd::SetSpeed(sp) => {
                         if let Some(ref s) = music_sink { s.set_speed(sp.clamp(0.2, 2.5)); }
+                    }
+                    AudioCmd::SetAmbient(mode) => {
+                        if mode != AmbientMode::Off {
+                            if let Ok(sink) = Sink::try_new(&handle) {
+                                let freq = match mode { AmbientMode::Rain => 320.0, AmbientMode::Wind => 95.0, AmbientMode::Portal => 145.0, AmbientMode::Birds => 1850.0, AmbientMode::Off => 0.0 };
+                                sink.append(rodio::source::SineWave::new(freq).take_duration(Duration::from_millis(240)).amplify(0.03));
+                                sink.detach();
+                            }
+                        }
                     }
                     AudioCmd::SetBass(b) => {
                         if let Some(ref s) = music_sink {
@@ -225,6 +267,7 @@ impl AudioEngine {
         let _ = self.tx.send(AudioCmd::SetSpeed(sp));
     }
     pub fn reload_tracks(&self) { let f = scan_all_music_tracks(); if let Ok(mut s) = self.state.lock() { s.playlist = f; s.current_idx = 0; } }
+    pub fn set_ambient(&self, m: AmbientMode) { let _ = self.tx.send(AudioCmd::SetAmbient(m)); }
     pub fn set_bass(&self, b: f32) {
         if let Ok(mut st) = self.state.lock() { st.bass_boost = b.clamp(0.0, 1.0); }
         let _ = self.tx.send(AudioCmd::SetBass(b));

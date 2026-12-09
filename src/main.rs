@@ -3,7 +3,6 @@
 
 mod audio;
 mod cursor_fx;
-mod icicles;
 mod java_panel;
 mod side_player;
 mod vinyl_player;
@@ -23,6 +22,15 @@ mod scheduler;
 mod settings_ui;
 mod snow;
 mod vfx;
+mod creeper_diary;
+mod creeper_pet;
+mod dna_generator;
+mod friends_panel;
+mod lan_coop;
+mod seasonal;
+mod tater_pet;
+mod pet_and_extras;
+mod ui_skins;
 mod weather;
 mod conflict_solver;
 mod mod_updater;
@@ -513,11 +521,15 @@ impl eframe::App for MadnessLauncher {
             Tab::Settings => self.render_settings(ui),
         });
         hud::render_hud_overlay(ui.ctx(), &self.hw_metrics, self.vfx.show_hw_hud, theme_accent, self.vfx.hw_hud_top);
+        if self.vfx.konami.check(ui.ctx()) {
+            self.vfx.weather.set_weather(weather::WeatherType::Rainbow);
+            self.vfx.orb_speed = 2.4;
+        }
         self.vfx.weather.update_and_paint(ui.ctx());
+        let cur_season = self.vfx.season.resolve(); seasonal::paint_seasonal_garland(ui.ctx(), cur_season); self.vfx.pet.react_to_status(&self.status, &mut self.vfx.diary); self.vfx.pet.render(ui.ctx(), &self.audio, &self.vfx.snow.ledges, cur_season, &mut self.vfx.diary); self.vfx.tater.on_status(&self.status); self.vfx.tater.render(ui.ctx(), &self.audio, &self.vfx.snow.ledges, self.vfx.pet.pos); self.vfx.coop.render_modal(ui.ctx(), theme_accent);
         self.vfx.paint_foreground_fx(ui.ctx());
         side_player::render_side_player(ui.ctx(), &self.audio, &mut self.vfx.player_expanded, &mut self.vfx.vinyl, theme_accent);
         let ac_i = self.vfx.accent();
-        self.vfx.icicles.update_and_paint(ui.ctx(), ac_i, &mut self.vfx.particles, &self.audio);
         if self.vfx.custom_cursor { cursor_fx::paint_cursor(ui.ctx(), self.vfx.cursor_style, theme_accent, &mut self.vfx.cursor_trail); }
     }
 }
@@ -553,4 +565,39 @@ fn main() -> eframe::Result<()> {
         apply_madness_theme(&cc.egui_ctx);
         Ok(Box::new(MadnessLauncher::default()))
     }))
+}
+
+impl MadnessLauncher {
+    pub fn save_all_settings(&self) -> Result<(), String> {
+        let mvol = self.audio.state.lock().map(|s| s.volume).unwrap_or(0.45);
+        let cfg = config::LauncherConfig {
+            allow_unofficial_ports: self.allow_unofficial_ports,
+            ram_gb: self.ram_gb,
+            nvidia_offload: self.nvidia_offload,
+            java_path: self.java_path.clone(),
+            jvm_dir: self.jvm_dir.clone(),
+            proxy_url: self.proxy_url.clone(),
+            ms_client_id: self.ms_client_id.clone(),
+            default_offline_nick: self.offline_input.clone(),
+            api_host: self.api_host.clone(),
+            github_token: self.github_token.clone(),
+            theme_idx: vfx::MadnessThemeId::ALL.iter().position(|&x| x == self.vfx.theme_id).unwrap_or(0),
+            weather_idx: self.vfx.weather.target.to_idx(),
+            ui_skin_idx: ui_skins::UiSkin::ALL.iter().position(|&x| x == self.vfx.ui_skin).unwrap_or(0),
+            season_idx: seasonal::SeasonEvent::ALL.iter().position(|&x| x == self.vfx.season).unwrap_or(0),
+            wallpaper_path: self.vfx.wallpaper_path.clone(),
+            music_vol: mvol,
+            show_orbs: self.vfx.show_orbs,
+            show_grid: self.vfx.show_grid,
+            show_particles: self.vfx.show_particles,
+            orb_speed: self.vfx.orb_speed,
+        };
+        cfg.save()
+    }
+}
+
+impl Drop for MadnessLauncher {
+    fn drop(&mut self) {
+        let _ = self.save_all_settings();
+    }
 }

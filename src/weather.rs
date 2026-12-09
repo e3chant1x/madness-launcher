@@ -3,14 +3,14 @@ use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, Sense, Stroke, Vec2}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum WeatherType {
     None, #[default] Snow, Ash, Spores, Starfield, BasaltDust, CrimsonSpores, WarpedSpores,
-    Rain, Fireflies, CherryPetals, NetherPortal, MeteorShower, SoulFlames,
+    Rain, Fireflies, CherryPetals, NetherPortal, MeteorShower, SoulFlames, Rainbow,
 }
 
 impl WeatherType {
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::None, Self::Snow, Self::Rain, Self::Ash, Self::Spores, Self::Fireflies, Self::CherryPetals,
         Self::Starfield, Self::MeteorShower, Self::BasaltDust, Self::CrimsonSpores, Self::WarpedSpores,
-        Self::NetherPortal, Self::SoulFlames,
+        Self::NetherPortal, Self::SoulFlames, Self::Rainbow,
     ];
 
     pub fn label(self) -> &'static str {
@@ -19,7 +19,7 @@ impl WeatherType {
             Self::Spores => "Споры", Self::Fireflies => "Светлячки", Self::CherryPetals => "Сакура",
             Self::Starfield => "Звёзды", Self::MeteorShower => "Метеоры", Self::BasaltDust => "Базальт",
             Self::CrimsonSpores => "Багрянец", Self::WarpedSpores => "Искажение",
-            Self::NetherPortal => "Портал", Self::SoulFlames => "Огонь душ",
+            Self::NetherPortal => "Портал", Self::SoulFlames => "Огонь душ", Self::Rainbow => "🌈 Радуга",
         }
     }
 
@@ -31,7 +31,7 @@ impl WeatherType {
             Self::CherryPetals => Color32::from_rgb(255, 165, 205), Self::Starfield => Color32::from_rgb(255, 245, 200),
             Self::MeteorShower => Color32::from_rgb(255, 215, 130), Self::BasaltDust => Color32::from_rgb(145, 140, 155),
             Self::CrimsonSpores => Color32::from_rgb(255, 75, 105), Self::WarpedSpores => Color32::from_rgb(55, 235, 225),
-            Self::NetherPortal => Color32::from_rgb(190, 95, 255), Self::SoulFlames => Color32::from_rgb(50, 230, 245),
+            Self::NetherPortal => Color32::from_rgb(190, 95, 255), Self::SoulFlames => Color32::from_rgb(50, 230, 245), Self::Rainbow => Color32::from_rgb(255, 120, 240),
         }
     }
 
@@ -69,6 +69,8 @@ impl WeatherEngine {
         ctx.request_repaint();
 
         let base_col = self.active.color();
+        let pointer = ctx.input(|i| i.pointer.hover_pos());
+        let clicked = ctx.input(|i| if i.pointer.primary_clicked() { i.pointer.interact_pos() } else { None });
         let fg = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("weather_layer")));
         for (idx, d) in self.drops.iter_mut().enumerate() {
             match self.active {
@@ -88,9 +90,45 @@ impl WeatherEngine {
                     else { d.x += (dx / dist * 0.14 - dy / dist * 0.18) * dt; d.y += (dy / dist * 0.14 + dx / dist * 0.18) * dt; }
                 }
                 WeatherType::SoulFlames => { d.y = (d.y - dt * 0.16 * d.speed).rem_euclid(1.0); d.x = (d.x + (t * 3.2 + d.phase).sin() * dt * 0.02).rem_euclid(1.0); }
-                WeatherType::Starfield => {}
+                WeatherType::Starfield | WeatherType::Rainbow => {}
             }
-            let pos = Pos2::new(scr.left() + d.x * scr.width(), scr.top() + d.y * scr.height());
+            let mut pos = Pos2::new(scr.left() + d.x * scr.width(), scr.top() + d.y * scr.height());
+            // Интерактивная реакция на мышь!
+            if let Some(mp) = pointer {
+                let delta = pos - mp;
+                let dist = delta.length();
+                if dist < 95.0 && dist > 1.0 {
+                    match self.active {
+                        WeatherType::Spores | WeatherType::CrimsonSpores | WeatherType::WarpedSpores | WeatherType::CherryPetals => {
+                            let push = (delta / dist) * ((95.0 - dist) * 0.004);
+                            d.x = (d.x + push.x).rem_euclid(1.0);
+                            d.y = (d.y + push.y).rem_euclid(1.0);
+                        }
+                        WeatherType::Fireflies => {
+                            let pull = (delta / dist) * (dt * 0.18);
+                            d.x = (d.x - pull.x).rem_euclid(1.0);
+                            d.y = (d.y - pull.y).rem_euclid(1.0);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if let Some(cp) = clicked {
+                if pos.distance(cp) < 22.0 {
+                    d.y = 0.01;
+                    d.x = ((idx as f32 * 0.37).fract()).abs();
+                    fg.circle_stroke(cp, 14.0, Stroke::new(1.5, base_col));
+                }
+            }
+            pos = Pos2::new(scr.left() + d.x * scr.width(), scr.top() + d.y * scr.height());
+            if self.active == WeatherType::Rainbow {
+                d.y = (d.y + dt * 0.16 * d.speed).rem_euclid(1.0);
+                let r = ((t * 3.0 + d.phase).sin() * 127.0 + 128.0) as u8;
+                let g = ((t * 3.0 + d.phase + 2.0).sin() * 127.0 + 128.0) as u8;
+                let b = ((t * 3.0 + d.phase + 4.0).sin() * 127.0 + 128.0) as u8;
+                fg.circle_filled(pos, d.size * 1.2, Color32::from_rgba_unmultiplied(r, g, b, (220.0 * self.alpha) as u8));
+                continue;
+            }
             match self.active {
                 WeatherType::Rain => { fg.line_segment([pos, pos + Vec2::new(3.0, 14.0)], Stroke::new(1.3, Color32::from_rgba_unmultiplied(base_col.r(), base_col.g(), base_col.b(), (155.0 * self.alpha) as u8))); },
                 WeatherType::MeteorShower if idx % 5 == 0 => { fg.line_segment([pos - Vec2::new(38.0, 26.0), pos], Stroke::new(2.0, Color32::from_rgba_unmultiplied(base_col.r(), base_col.g(), base_col.b(), (90.0 * self.alpha) as u8))); fg.circle_filled(pos, 2.8, Color32::from_rgba_unmultiplied(255, 245, 210, (235.0 * self.alpha) as u8)); }

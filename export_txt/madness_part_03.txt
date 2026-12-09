@@ -1,0 +1,2217 @@
+
+============================================================
+=== FILE: src/instances_grid.rs ===
+============================================================
+use crate::instances;
+use crate::MadnessLauncher;
+use eframe::egui::{self, Color32, CornerRadius, Sense, Stroke};
+
+pub fn render_instances_grid(app: &mut MadnessLauncher, ui: &mut egui::Ui) {
+    let ac = app.vfx.accent();
+
+    // Если выбрана карточка для просмотра — показываем детальный экран сборки в стиле Modrinth App
+    if let Some(view_idx) = app.editing_instance {
+        if let Some(inst) = app.instances.get(view_idx).cloned() {
+            ui.horizontal(|ui| {
+                if ui.add(egui::Button::new("← Все сборки").corner_radius(CornerRadius::same(8))).clicked() {
+                    app.editing_instance = None;
+                    return;
+                }
+                ui.label(egui::RichText::new(format!("Сборки / {}", inst.name)).small().weak());
+            });
+            ui.add_space(6.0);
+            crate::instance_view::render_modrinth_instance_view(app, ui, &inst);
+            crate::instance_table::render_content_table(app, ui, &inst);
+            return;
+        }
+        app.editing_instance = None;
+    }
+
+    ui.horizontal(|ui| {
+        ui.heading("📦 Мои сборки");
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.button("🔄 Обновить").clicked() { app.instances = instances::list_instances(); }
+            if ui.button("🎲 Мне повезёт (ДНК)").clicked() {
+                crate::dna_generator::spawn_dna_random_pack(app.api_host.clone(), app.proxy_url.clone(), app.vfx.dna_hardcore, std::sync::Arc::clone(&app.progress));
+            }
+            crate::ios_toggle(ui, &mut app.vfx.dna_hardcore, "💀 Beta");
+            if ui.button("📂 Папка сборок").clicked() { let _ = open::that(crate::api::base_dir().join("instances")); }
+        });
+    });
+    ui.add_space(8.0);
+
+    let list = app.instances.clone();
+    let base_size = 164.0_f32;
+    let gap = 14.0_f32;
+    let cols = ((ui.available_width() + gap) / (base_size + gap)).floor().max(2.0) as usize;
+
+    egui::ScrollArea::vertical().max_height(370.0).show(ui, |ui| {
+        ui.add_space(6.0);
+        for row in list.chunks(cols) {
+            ui.horizontal(|ui| {
+                ui.add_space(4.0);
+                for (c_i, inst) in row.iter().enumerate() {
+                    let idx = list.iter().position(|x| x.id == inst.id).unwrap_or(c_i);
+                    let is_sel = idx == app.selected_instance;
+                    let icon_info = app.icons.local_icon_and_color(ui.ctx(), &inst.icon_path());
+
+                    let (slot_rect, resp) = ui.allocate_exact_size(egui::vec2(base_size, base_size), Sense::click());
+                    let hov_t = ui.ctx().animate_bool_with_time(ui.scope_id().with(("inst_hov", idx)), resp.hovered(), 0.14);
+
+                    // Плавное увеличение до 1.05x при наведении
+                    let scale = 1.0 + 0.05 * hov_t;
+                    let rect = egui::Rect::from_center_size(slot_rect.center(), slot_rect.size() * scale);
+
+                    let bg = if hov_t > 0.01 || is_sel {
+                        Color32::from_rgba_unmultiplied(
+                            (18.0 + ac.r() as f32 * 0.08 * hov_t) as u8,
+                            (23.0 + ac.g() as f32 * 0.08 * hov_t) as u8,
+                            (33.0 + ac.b() as f32 * 0.08 * hov_t) as u8,
+                            245,
+                        )
+                    } else {
+                        Color32::from_rgb(17, 21, 30)
+                    };
+                    let stroke_col = if hov_t > 0.05 || is_sel {
+                        ac
+                    } else {
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 22)
+                    };
+
+                    if hov_t > 0.05 {
+                        ui.painter().rect_filled(rect.expand(3.0), CornerRadius::same(16), Color32::from_rgba_unmultiplied(ac.r(), ac.g(), ac.b(), (32.0 * hov_t) as u8));
+                    }
+                    ui.painter().rect_filled(rect, CornerRadius::same(14), bg);
+                    ui.painter().rect_stroke(rect, CornerRadius::same(14), Stroke::new(if is_sel || hov_t > 0.2 { 1.8 } else { 1.1 }, stroke_col), egui::StrokeKind::Inside);
+
+                    // Квадратная иконка сборки по центру
+                    let icon_sz = 76.0 * scale;
+                    let icon_rect = egui::Rect::from_center_size(egui::pos2(rect.center().x, rect.top() + 56.0 * scale), egui::vec2(icon_sz, icon_sz));
+                    if let Some((src, _)) = icon_info {
+                        egui::Image::new(src).corner_radius(12.0).paint_at(ui, icon_rect);
+                    } else {
+                        ui.painter().rect_filled(icon_rect, 12.0, Color32::from_rgb(28, 35, 48));
+                        let ch = inst.name.chars().next().unwrap_or('M').to_uppercase().to_string();
+                        ui.painter().text(icon_rect.center(), egui::Align2::CENTER_CENTER, ch, egui::FontId::proportional(34.0 * scale), ac);
+                    }
+
+                    // Название сборки и версия под иконкой
+                    let short_name: String = inst.name.chars().take(16).collect();
+                    ui.painter().text(egui::pos2(rect.center().x, rect.bottom() - 46.0 * scale), egui::Align2::CENTER_TOP, short_name, egui::FontId::proportional(14.0 * scale), Color32::WHITE);
+                    ui.painter().text(egui::pos2(rect.center().x, rect.bottom() - 25.0 * scale), egui::Align2::CENTER_TOP, format!("{} • {}", inst.loader_name, inst.mc_version), egui::FontId::proportional(11.0 * scale), if hov_t > 0.2 { ac } else { Color32::from_rgb(150, 165, 185) });
+
+                    if resp.clicked() {
+                        app.selected_instance = idx;
+                        app.editing_instance = Some(idx);
+                    }
+                    ui.add_space(gap);
+                }
+            });
+            ui.add_space(gap);
+        }
+    });
+}
+
+
+============================================================
+=== FILE: src/jar_icon.rs ===
+============================================================
+use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions};
+use std::fs::File;
+use std::io::Read;
+use std::path::Path;
+use zip::ZipArchive;
+
+pub fn load_jar_texture(ctx: &egui::Context, jar_path: &Path, mod_id: &str) -> Option<TextureHandle> {
+    let mut zip = ZipArchive::new(File::open(jar_path).ok()?).ok()?;
+    let mut target = None::<String>;
+
+    if let Ok(mut f) = zip.by_name("fabric.mod.json") {
+        let mut raw = String::new();
+        if f.read_to_string(&mut raw).is_ok() {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if let Some(p) = v.get("icon").and_then(|x| x.as_str()) {
+                    target = Some(p.trim_start_matches('/').to_owned());
+                }
+            }
+        }
+    }
+
+    if target.is_none() {
+        for i in 0..zip.len() {
+            if let Ok(entry) = zip.by_index(i) {
+                if let Ok(raw_name) = entry.name() {
+                    let low = raw_name.to_ascii_lowercase();
+                    if low.ends_with(".png") && (low == "icon.png" || low == "logo.png" || low.ends_with("/icon.png") || low.ends_with("/logo.png")) {
+                        target = Some(raw_name.into_owned());
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut entry = zip.by_name(&target?).ok()?;
+    let mut buf = Vec::new();
+    entry.read_to_end(&mut buf).ok()?;
+    let img = image::load_from_memory(&buf).ok()?.to_rgba8();
+    let cimg = ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw());
+    Some(ctx.load_texture(format!("jar_icon_{}", mod_id), cimg, TextureOptions::LINEAR))
+}
+
+
+============================================================
+=== FILE: src/java_installer.rs ===
+============================================================
+use crate::api::{base_dir, client};
+use std::fs::{self, File};
+use std::io::{Cursor, Read};
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use zip::ZipArchive;
+
+#[derive(Default)]
+pub struct JavaInstallState {
+    pub busy: bool,
+    pub status: Option<String>,
+    pub installed_path: Option<String>,
+}
+
+pub fn find_portable_java(major: u32) -> Option<PathBuf> {
+    let dir = base_dir().join("jvm").join(format!("temurin-{}", major));
+    let bin_name = if cfg!(windows) { "java.exe" } else { "java" };
+    let direct = dir.join("bin").join(bin_name);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    if let Ok(entries) = fs::read_dir(&dir) {
+        for e in entries.flatten() {
+            let sub = e.path().join("bin").join(bin_name);
+            if sub.is_file() {
+                return Some(sub);
+            }
+        }
+    }
+    None
+}
+
+pub fn spawn_install_temurin(state: Arc<Mutex<JavaInstallState>>, major: u32, proxy_url: String) {
+    if let Ok(mut st) = state.lock() {
+        st.busy = true;
+        st.status = Some(format!("Скачивание Adoptium Temurin Java {}...", major));
+    }
+    thread::spawn(move || {
+        let res = install_temurin_blocking(major, &proxy_url);
+        if let Ok(mut st) = state.lock() {
+            st.busy = false;
+            match res {
+                Ok(p) => {
+                    let s = p.to_string_lossy().into_owned();
+                    st.installed_path = Some(s.clone());
+                    st.status = Some(format!("Java {} установлена: {}", major, s));
+                }
+                Err(e) => st.status = Some(format!("Ошибка установки Java {}: {}", major, e)),
+            }
+        }
+    });
+}
+
+fn install_temurin_blocking(major: u32, proxy_url: &str) -> Result<PathBuf, String> {
+    if let Some(existing) = find_portable_java(major) {
+        return Ok(existing);
+    }
+    let os = if cfg!(target_os = "windows") { "windows" } else if cfg!(target_os = "macos") { "mac" } else { "linux" };
+    let arch = if cfg!(target_arch = "aarch64") { "aarch64" } else { "x64" };
+    let api_host = "api".to_owned() + ".adoptium" + ".net";
+    let url = format!(
+        "https://{}/v3/binary/latest/{}/ga/{}/{}/jdk/hotspot/normal/eclipse?project=jdk",
+        api_host, major, os, arch
+    );
+
+    let http = client(proxy_url)?;
+    let resp = http.get(&url).send().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("Adoptium API вернул HTTP {}", resp.status()));
+    }
+    let bytes = resp.bytes().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+
+    let target_root = base_dir().join("jvm").join(format!("temurin-{}", major));
+    let _ = fs::remove_dir_all(&target_root);
+    fs::create_dir_all(&target_root).map_err(|e| e.to_string())?;
+
+    if cfg!(target_os = "windows") {
+        let mut archive = ZipArchive::new(Cursor::new(bytes)).map_err(|e| e.to_string())?;
+        for i in 0..archive.len() {
+            let mut file = archive.by_index(i).map_err(|e| e.to_string())?;
+            let Some(rel) = file.enclosed_name() else { continue; };
+            let out_p = target_root.join(rel);
+            if file.is_dir() {
+                let _ = fs::create_dir_all(&out_p);
+            } else {
+                if let Some(p) = out_p.parent() { let _ = fs::create_dir_all(p); }
+                let mut out_f = File::create(&out_p).map_err(|e| e.to_string())?;
+                let mut buf = Vec::new();
+                file.read_to_end(&mut buf).map_err(|e| e.to_string())?;
+                std::io::Write::write_all(&mut out_f, &buf).map_err(|e| e.to_string())?;
+            }
+        }
+    } else {
+        let tgz = target_root.join("jdk.tar.gz");
+        fs::write(&tgz, &bytes).map_err(|e| e.to_string())?;
+        let st = Command::new("tar")
+            .args(["-xzf", tgz.to_str().unwrap_or("jdk.tar.gz"), "-C", target_root.to_str().unwrap_or(".")])
+            .status()
+            .map_err(|e| format!("Не удалось запустить tar: {}", e))?;
+        let _ = fs::remove_file(&tgz);
+        if !st.success() {
+            return Err("Ошибка распаковки архива Temurin JDK".to_owned());
+        }
+    }
+
+    find_portable_java(major).ok_or_else(|| "Не найден исполняемый файл java после распаковки".to_owned())
+}
+
+
+============================================================
+=== FILE: src/java_panel.rs ===
+============================================================
+use crate::java_installer::{find_portable_java, spawn_install_temurin, JavaInstallState};
+use eframe::egui::{self, Color32};
+use std::sync::{Arc, Mutex};
+
+pub fn render_java_sidebar(ui: &mut egui::Ui, java_path: &mut String, inst: &Arc<Mutex<JavaInstallState>>, proxy: &str, status: &mut String, ac: Color32) {
+    let (busy, done) = { let mut s = inst.lock().unwrap_or_else(|e| e.into_inner()); if let Some(m) = s.status.take() { *status = m; } (s.busy, s.installed_path.take()) };
+    if busy { ui.ctx().request_repaint(); }
+    if let Some(p) = done { *java_path = p; }
+    egui::Frame::group(ui.style()).corner_radius(10.0).show(ui, |ui| {
+        ui.heading("☕ Среда Java (JDK)");
+        ui.horizontal(|ui| {
+            ui.add(egui::TextEdit::singleline(java_path).hint_text("Авто (под MC)").desired_width(155.0));
+            if !java_path.is_empty() && ui.small_button("Авто").clicked() { java_path.clear(); }
+        });
+        for (v, d) in [(25, "MC 26+"), (21, "MC 1.21"), (17, "MC 1.17-20"), (8, "MC <=1.16")] {
+            ui.horizontal(|ui| {
+                ui.strong(format!("Java {}", v)); ui.label(egui::RichText::new(d).small().weak());
+                if let Some(p) = find_portable_java(v) {
+                    let act = *java_path == p.to_string_lossy();
+                    if ui.add(egui::Button::new(if act { "✓ Активна" } else { "Выбрать" }).small().fill(if act { ac } else { Color32::from_rgb(32, 38, 50) })).clicked() { *java_path = p.to_string_lossy().into_owned(); }
+                } else if ui.add_enabled(!busy, egui::Button::new("⬇ Скачать").small()).clicked() { spawn_install_temurin(Arc::clone(inst), v, proxy.to_owned()); }
+            });
+        }
+    });
+}
+
+
+============================================================
+=== FILE: src/lan_coop.rs ===
+============================================================
+use eframe::egui::{self, Color32, CornerRadius, Rect, Vec2};
+
+#[derive(Default)]
+pub struct LanCoopState {
+    pub open: bool,
+    pub invite_addr: String,
+    pub status: String,
+}
+
+impl LanCoopState {
+    pub fn generate_invite(&mut self) {
+        let local_ip = std::net::UdpSocket::bind("0.0.0.0:0")
+            .and_then(|s| { s.connect("8.8.8.8:80")?; s.local_addr() })
+            .map(|a| a.ip().to_string())
+            .unwrap_or_else(|_| "127.0.0.1".to_owned());
+        self.invite_addr = format!("{}:25565", local_ip);
+        self.status = "Адрес LAN готов! Для игры через интернет запусти playit.gg или ngrok tcp 25565".to_owned();
+    }
+
+    pub fn render_modal(&mut self, ctx: &egui::Context, ac: Color32) {
+        if !self.open { return; }
+        if self.invite_addr.is_empty() { self.generate_invite(); }
+        let mut keep = true;
+        egui::Window::new("🤝 Кооперативный запуск (Позвать друга)")
+            .open(&mut keep)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.label("1. Открой мир для сети в Minecraft (ESC → Открыть для сети).");
+                ui.label("2. Отправь другу адрес ниже или покажи QR-код:");
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut self.invite_addr).desired_width(210.0));
+                    if ui.add(egui::Button::new(egui::RichText::new("📋 Копировать").strong().color(Color32::from_rgb(12, 16, 20))).fill(ac)).clicked() {
+                        ctx.copy_text(self.invite_addr.clone());
+                        self.status = "Адрес скопирован в буфер!".to_owned();
+                    }
+                });
+                ui.add_space(8.0);
+                // Процедурный матричный QR-код на основе адреса приглашения
+                let (qr_rect, _) = ui.allocate_exact_size(Vec2::splat(112.0), egui::Sense::hover());
+                ui.painter().rect_filled(qr_rect, CornerRadius::same(8), Color32::WHITE);
+                let bytes = self.invite_addr.as_bytes();
+                let cell = 6.0;
+                for r in 0..16 {
+                    for c in 0..16 {
+                        let finder = (r < 4 && c < 4) || (r < 4 && c > 11) || (r > 11 && c < 4);
+                        let b = bytes[(r * 16 + c) % bytes.len().max(1)];
+                        let bit = finder || (((b.wrapping_mul(31).wrapping_add((r * 7 + c * 13) as u8)) & 1) == 1);
+                        if bit {
+                            let p = qr_rect.min + Vec2::new(8.0 + c as f32 * cell, 8.0 + r as f32 * cell);
+                            ui.painter().rect_filled(Rect::from_min_size(p, Vec2::splat(cell - 0.5)), 0.0, Color32::from_rgb(14, 18, 24));
+                        }
+                    }
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("🌐 Открыть playit.gg (туннель без портов)").clicked() {
+                        let _ = open::that("https://playit.gg");
+                    }
+                });
+                ui.label(egui::RichText::new(&self.status).small().weak());
+            });
+        if !keep { self.open = false; }
+    }
+}
+
+
+============================================================
+=== FILE: src/local_server.rs ===
+============================================================
+use crate::api::{base_dir, client, fetch_versions};
+use serde_json::Value;
+use std::fs;
+use std::io::{BufRead, BufReader};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+#[derive(Default)]
+pub struct LocalServerState {
+    pub running: bool,
+    pub busy: bool,
+    pub port: u16,
+    pub online_mode: bool,
+    pub motd: String,
+    pub status: String,
+    pub logs: Vec<String>,
+    child: Option<Child>,
+}
+
+impl LocalServerState {
+    pub fn new() -> Self {
+        Self { port: 25565, online_mode: false, motd: "Madness Local Server".to_owned(), status: "Остановлен".to_owned(), ..Default::default() }
+    }
+
+    pub fn stop(&mut self) {
+        if let Some(mut c) = self.child.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        self.running = false;
+        self.status = "Сервер остановлен".to_owned();
+    }
+}
+
+pub fn spawn_start_server(state: Arc<Mutex<LocalServerState>>, mc_ver: String, ram_gb: u32, proxy_url: String) {
+    let (port, online_mode, motd) = {
+        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.running || st.busy { return; }
+        st.busy = true;
+        st.logs.clear();
+        st.status = format!("Подготовка server.jar для MC {}...", mc_ver);
+        (st.port, st.online_mode, st.motd.clone())
+    };
+
+    thread::spawn(move || {
+        let res = prepare_and_spawn(&state, &mc_ver, ram_gb, port, online_mode, &motd, &proxy_url);
+        if let Ok(mut st) = state.lock() {
+            st.busy = false;
+            if let Err(e) = res {
+                st.running = false;
+                st.status = format!("Ошибка сервера: {}", e);
+            }
+        }
+    });
+}
+
+fn prepare_and_spawn(state: &Arc<Mutex<LocalServerState>>, mc_ver: &str, ram_gb: u32, port: u16, online_mode: bool, motd: &str, proxy: &str) -> Result<(), String> {
+    let srv_dir = base_dir().join("local_server").join(mc_ver);
+    fs::create_dir_all(&srv_dir).map_err(|e| e.to_string())?;
+    let jar_path = srv_dir.join("server.jar");
+
+    if !jar_path.is_file() {
+        let list = fetch_versions(proxy)?;
+        let entry = list.into_iter().find(|v| v.id == mc_ver).ok_or("Версия не найдена у Mojang")?;
+        let http = client(proxy)?;
+        let meta: Value = http.get(&entry.url).send().map_err(|e| e.to_string())?.json().map_err(|e| e.to_string())?;
+        let srv_url = meta["downloads"]["server"]["url"].as_str().ok_or("У этой версии нет server.jar")?;
+        let bytes = http.get(srv_url).send().map_err(|e| e.to_string())?.bytes().map_err(|e| e.to_string())?;
+        fs::write(&jar_path, &bytes).map_err(|e| e.to_string())?;
+    }
+
+    fs::write(srv_dir.join("eula.txt"), "eula=true\n").map_err(|e| e.to_string())?;
+    let props = format!("server-port={}\nonline-mode={}\nmotd={}\nmax-players=10\n", port, online_mode, motd);
+    fs::write(srv_dir.join("server.properties"), props).map_err(|e| e.to_string())?;
+
+    let mut child = Command::new("java")
+        .current_dir(&srv_dir)
+        .arg(format!("-Xmx{}G", ram_gb.min(8)))
+        .arg("-jar")
+        .arg("server.jar")
+        .arg("nogui")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Не удалось запустить Java: {}", e))?;
+
+    if let Some(out) = child.stdout.take() {
+        let st_log = Arc::clone(state);
+        thread::spawn(move || {
+            for line in BufReader::new(out).lines().map_while(Result::ok) {
+                if let Ok(mut st) = st_log.lock() {
+                    if st.logs.len() > 200 { st.logs.remove(0); }
+                    st.logs.push(line);
+                }
+            }
+        });
+    }
+
+    if let Ok(mut st) = state.lock() {
+        st.running = true;
+        st.status = format!("Сервер MC {} запущен на 127.0.0.1:{}", mc_ver, port);
+        st.child = Some(child);
+    }
+    Ok(())
+}
+
+
+============================================================
+=== FILE: src/logs.rs ===
+============================================================
+use eframe::egui;
+use std::collections::VecDeque;
+use std::fs::{self, File};
+use std::io::{BufWriter, Write};
+use std::sync::{Arc, Mutex};
+
+const MAX_LOG_LINES: usize = 5000;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LogLevel {
+ Info,
+ Warn,
+ Error,
+}
+
+#[derive(Clone, Debug)]
+pub struct LogEntry {
+ pub level: LogLevel,
+ pub text: String,
+}
+
+pub struct LogStore {
+ pub entries: VecDeque<LogEntry>,
+ pub show_info: bool,
+ pub show_warn: bool,
+ pub show_error: bool,
+ pub auto_scroll: bool,
+ pub filter_text: String,
+ pub pending_crash_dir: Option<std::path::PathBuf>,
+ writer: Option<BufWriter<File>>,
+}
+
+impl Default for LogStore {
+ fn default() -> Self {
+ let log_dir = crate::api::base_dir().join("logs");
+ let _ = fs::create_dir_all(&log_dir);
+ let writer = File::create(log_dir.join("latest.log")).ok().map(BufWriter::new);
+ Self {
+ entries: VecDeque::with_capacity(512),
+ show_info: true,
+ show_warn: true,
+ show_error: true,
+ auto_scroll: true,
+ filter_text: String::new(),
+ pending_crash_dir: None,
+ writer,
+ }
+ }
+}
+
+pub fn classify_line(line: &str) -> LogLevel {
+ let up = line.to_ascii_uppercase();
+ if up.contains("/ERROR")
+ || up.contains("[ERROR]")
+ || up.contains("EXCEPTION")
+ || up.contains("FATAL")
+ || up.contains("CRASH")
+ || up.trim_start().starts_with("AT ")
+ || up.starts_with("CAUSED BY:")
+ {
+ LogLevel::Error
+ } else if up.contains("/WARN") || up.contains("[WARN]") || up.contains("WARNING") {
+ LogLevel::Warn
+ } else {
+ LogLevel::Info
+ }
+}
+
+impl LogStore {
+ pub fn push_line(&mut self, raw: String, force_error: bool) {
+ let level = if force_error {
+ let detected = classify_line(&raw);
+ if detected == LogLevel::Info { LogLevel::Warn } else { detected }
+ } else {
+ classify_line(&raw)
+ };
+ if let Some(ref mut w) = self.writer {
+ let _ = writeln!(w, "{}", raw);
+ if level == LogLevel::Error {
+ let _ = w.flush();
+ }
+ }
+ if self.entries.len() >= MAX_LOG_LINES {
+ self.entries.pop_front();
+ }
+ self.entries.push_back(LogEntry { level, text: raw });
+ }
+
+ pub fn clear(&mut self) {
+ self.entries.clear();
+ let log_dir = crate::api::base_dir().join("logs");
+ let _ = fs::create_dir_all(&log_dir);
+ self.writer = File::create(log_dir.join("latest.log")).ok().map(BufWriter::new);
+ }
+
+ pub fn flush(&mut self) {
+ if let Some(ref mut w) = self.writer {
+ let _ = w.flush();
+ }
+ }
+}
+
+pub type SharedLogs = Arc<Mutex<LogStore>>;
+
+pub fn render_logs_tab(ui: &mut egui::Ui, logs: &SharedLogs, status: &mut String) {
+    let (mut show_info, mut show_warn, mut show_error, mut auto_scroll, mut filter_text, c_info, c_warn, c_err, visible) = {
+        let store = logs.lock().unwrap_or_else(|e| e.into_inner());
+        let needle = store.filter_text.to_ascii_lowercase();
+        let (mut ci, mut cw, mut ce) = (0usize, 0usize, 0usize);
+        let mut vis = Vec::with_capacity(store.entries.len());
+        for (i, e) in store.entries.iter().enumerate() {
+            match e.level {
+                LogLevel::Info => ci += 1,
+                LogLevel::Warn => cw += 1,
+                LogLevel::Error => ce += 1,
+            }
+            let ok = match e.level {
+                LogLevel::Info => store.show_info,
+                LogLevel::Warn => store.show_warn,
+                LogLevel::Error => store.show_error,
+            };
+            if ok && (needle.is_empty() || e.text.to_ascii_lowercase().contains(&needle)) {
+                vis.push((i + 1, e.clone()));
+            }
+        }
+        (store.show_info, store.show_warn, store.show_error, store.auto_scroll, store.filter_text.clone(), ci, cw, ce, vis)
+    };
+
+    let mut do_copy = false;
+    let mut do_clear = false;
+
+    egui::Frame::group(ui.style())
+        .fill(egui::Color32::from_rgb(18, 22, 30))
+        .corner_radius(egui::CornerRadius::same(10))
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let pill = |ui: &mut egui::Ui, on: &mut bool, label: String, col: egui::Color32| {
+                    let bg = if *on { col.linear_multiply(0.24) } else { egui::Color32::from_rgb(24, 28, 38) };
+                    let fg = if *on { col } else { egui::Color32::from_rgb(130, 138, 152) };
+                    let btn = egui::Button::new(egui::RichText::new(label).strong().small().color(fg))
+                        .fill(bg)
+                        .stroke(egui::Stroke::new(1.0, if *on { col } else { egui::Color32::from_rgb(45, 52, 66) }))
+                        .corner_radius(egui::CornerRadius::same(14));
+                    if ui.add(btn).clicked() { *on = !*on; }
+                };
+                pill(ui, &mut show_info, format!("Info · {}", c_info), egui::Color32::from_rgb(120, 195, 255));
+                pill(ui, &mut show_warn, format!("Warn · {}", c_warn), egui::Color32::from_rgb(255, 196, 64));
+                pill(ui, &mut show_error, format!("Error · {}", c_err), egui::Color32::from_rgb(255, 88, 96));
+
+                ui.separator();
+                ui.add(egui::TextEdit::singleline(&mut filter_text).hint_text("Фильтр по тексту...").desired_width(190.0));
+                if !filter_text.is_empty() && ui.small_button("✕").clicked() { filter_text.clear(); }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("🗑 Очистить").clicked() { do_clear = true; }
+                    if ui.small_button("📋 Копировать").clicked() { do_copy = true; }
+                    if ui.small_button("📂 Папка").clicked() { let _ = open::that(crate::api::base_dir().join("logs")); }
+                    crate::ios_toggle(ui, &mut auto_scroll, "Автоскролл");
+                });
+            });
+        });
+
+    ui.add_space(6.0);
+
+    {
+        let mut store = logs.lock().unwrap_or_else(|e| e.into_inner());
+        store.show_info = show_info;
+        store.show_warn = show_warn;
+        store.show_error = show_error;
+        store.auto_scroll = auto_scroll;
+        store.filter_text = filter_text;
+        if do_copy {
+            let full: String = store.entries.iter().map(|e| e.text.as_str()).collect::<Vec<_>>().join("
+");
+            ui.ctx().copy_text(full);
+            *status = "Логи скопированы в буфер обмена.".to_owned();
+        }
+        if do_clear {
+            store.clear();
+            *status = "Консоль логов очищена.".to_owned();
+        }
+    }
+
+    egui::Frame::group(ui.style())
+        .fill(egui::Color32::from_rgb(11, 13, 18))
+        .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(34, 40, 52)))
+        .corner_radius(egui::CornerRadius::same(10))
+        .show(ui, |ui| {
+            if visible.is_empty() {
+                ui.centered_and_justified(|ui| {
+                    ui.label(egui::RichText::new("Записей по текущему фильтру пока нет").weak());
+                });
+                return;
+            }
+            egui::ScrollArea::both()
+                .auto_shrink([false, false])
+                .stick_to_bottom(auto_scroll)
+                .show_rows(ui, 18.0, visible.len(), |ui, row_range| {
+                    for idx in row_range {
+                        let (line_no, entry) = &visible[idx];
+                        let (badge, color) = match entry.level {
+                            LogLevel::Info => ("INF", egui::Color32::from_rgb(212, 218, 228)),
+                            LogLevel::Warn => ("WRN", egui::Color32::from_rgb(255, 200, 74)),
+                            LogLevel::Error => ("ERR", egui::Color32::from_rgb(255, 92, 98)),
+                        };
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.label(egui::RichText::new(format!("{:>4}", line_no)).monospace().size(11.0).color(egui::Color32::from_rgb(82, 90, 106)));
+                            ui.label(egui::RichText::new(badge).monospace().strong().size(11.0).color(color));
+                            ui.add(egui::Label::new(egui::RichText::new(&entry.text).monospace().size(12.0).color(color)).wrap_mode(egui::TextWrapMode::Extend));
+                        });
+                    }
+                });
+        });
+}
+
+
+============================================================
+=== FILE: src/main.rs ===
+============================================================
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![allow(dead_code)]
+
+mod audio;
+mod cursor_fx;
+mod icicles;
+mod java_panel;
+mod side_player;
+mod vinyl_player;
+mod bytecode_patcher;
+mod local_server;
+mod schematic_viewer;
+mod discord_rpc;
+mod social_sync;
+mod cas;
+mod graph_ui;
+mod jar_icon;
+mod hud;
+mod qol;
+mod backup;
+mod panorama;
+mod scheduler;
+mod settings_ui;
+mod snow;
+mod vfx;
+mod creeper_diary;
+mod creeper_pet;
+mod dna_generator;
+mod friends_panel;
+mod lan_coop;
+mod seasonal;
+mod pet_and_extras;
+mod ui_skins;
+mod weather;
+mod conflict_solver;
+mod mod_updater;
+mod crash_analyzer;
+mod deps_resolver;
+mod errors;
+mod logs;
+mod catalog_async;
+mod ui_catalog;
+mod config;
+mod mod_versions;
+mod instance_table;
+mod instance_view;
+mod instances;
+mod instances_grid;
+mod mrpack;
+mod mrpack_export;
+mod neoforge;
+mod auth;
+mod icons;
+mod java_installer;
+mod api;
+mod runner;
+mod ui;
+mod ui_style;
+
+use api::{FabricLoaderEntry, McVersionEntry, ModLoader, ModProject};
+use eframe::egui;
+use auth::{Account, AuthFlowState};
+use icons::IconCache;
+use instances::Instance;
+use runner::LaunchProgress;
+use mod_versions::RemoteModVersion;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+#[derive(PartialEq, Clone, Copy)]
+pub enum Tab {
+    UnofficialPorts,
+    QuickLaunch,
+    Instances,
+    Play,
+    Mods,
+    Modpacks,
+    ResourcePacks,
+    Shaders,
+    InstMods,
+    Graph,
+    Tools,
+    Logs,
+    Settings,
+}
+
+#[derive(Default)]
+pub struct AsyncBootState {
+    pub versions: Option<Vec<McVersionEntry>>,
+    pub fabric: Option<Vec<FabricLoaderEntry>>,
+    pub instances: Option<Vec<Instance>>,
+    pub status: Option<String>,
+}
+
+pub struct MadnessLauncher {
+    pub tab: Tab,
+    pub menu_open: bool,
+    pub nav_pill_y: f32,
+    pub account: Account,
+    pub offline_input: String,
+    pub auth_flow: Arc<Mutex<AuthFlowState>>,
+    pub ram_gb: u32,
+    pub nvidia_offload: bool,
+    pub allow_unofficial_ports: bool,
+    pub port_query: String,
+    pub inst_icon_input: String,
+    pub mrpack_ver_input: String,
+    pub cat_page: HashMap<String, usize>,
+    pub cat_total: HashMap<String, usize>,
+    pub cat_sort: String,
+    pub crash_diagnosis: Option<crash_analyzer::CrashDiagnosis>,
+    pub inst_conflicts: Vec<conflict_solver::ModConflict>,
+    pub inst_conflicts_key: String,
+    pub mod_updater: Arc<Mutex<mod_updater::ModUpdaterState>>,
+    pub java_installer: Arc<Mutex<java_installer::JavaInstallState>>,
+    pub boot_state: Arc<Mutex<AsyncBootState>>,
+    pub cas_saved_label: String,
+    pub java_path: String,
+    pub api_host: String,
+    pub ms_client_id: String,
+    pub jvm_dir: String,
+    pub proxy_url: String,
+    pub status: String,
+    pub error_modal: Option<String>,
+    pub last_err_shown: String,
+    pub mc_versions: Vec<McVersionEntry>,
+    pub selected_idx: usize,
+    pub only_releases: bool,
+    pub loader: ModLoader,
+    pub fabric_loaders: Vec<FabricLoaderEntry>,
+    pub fabric_idx: usize,
+    pub search_query: String,
+    pub pack_query: String,
+    pub rp_query: String,
+    pub shader_query: String,
+    pub filter_by_selected: bool,
+    pub mod_results: Vec<ModProject>,
+    pub pack_results: Vec<ModProject>,
+    pub rp_results: Vec<ModProject>,
+    pub shader_results: Vec<ModProject>,
+    pub selected_catalog_ver: HashMap<String, usize>,
+    pub progress: Arc<Mutex<LaunchProgress>>,
+    pub logs: logs::SharedLogs,
+    pub instances: Vec<Instance>,
+    pub selected_instance: usize,
+    pub editing_instance: Option<usize>,
+    pub mod_versions_cache: HashMap<String, Vec<RemoteModVersion>>,
+    pub catalog_task: Arc<Mutex<catalog_async::CatalogTaskState>>,
+    pub new_inst_name: String,
+    pub icons: IconCache,
+    pub vfx: vfx::VfxEngine,
+    pub panorama: panorama::PanoramaState,
+    pub scheduler: scheduler::LaunchScheduler,
+    pub audio: audio::AudioEngine,
+    pub discord: discord_rpc::DiscordRpc,
+    pub github_token: String,
+    pub share_code_input: String,
+    pub hw_metrics: Arc<Mutex<hud::HardwareMetrics>>,
+    pub dep_graph: graph_ui::DependencyGraphState,
+    pub local_srv: Arc<Mutex<local_server::LocalServerState>>,
+    pub schem_view: schematic_viewer::SchematicViewerState,
+}
+
+fn apply_madness_theme(ctx: &egui::Context) {
+    ctx.set_theme(egui::Theme::Dark);
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert("madness_jb".to_owned(), std::sync::Arc::new(egui::FontData::from_static(include_bytes!("../assets/JetBrainsMono-Regular.ttf"))));
+    fonts.families.entry(egui::FontFamily::Proportional).or_default().insert(0, "madness_jb".to_owned());
+    fonts.families.entry(egui::FontFamily::Monospace).or_default().insert(0, "madness_jb".to_owned());
+    ctx.set_fonts(fonts);
+    vfx::sync_theme_visuals(ctx, &vfx::VfxEngine::default());
+}
+
+impl Default for MadnessLauncher {
+    fn default() -> Self {
+        let cfg = config::LauncherConfig::load();
+        let app = Self {
+            allow_unofficial_ports: cfg.allow_unofficial_ports,
+            port_query: String::new(),
+            inst_icon_input: String::new(),
+            mrpack_ver_input: "1.0.0".to_owned(),
+            cat_page: HashMap::new(),
+            cat_total: HashMap::new(),
+            cat_sort: "downloads".to_owned(),
+            crash_diagnosis: None,
+            inst_conflicts: Vec::new(),
+            inst_conflicts_key: String::new(),
+            mod_updater: Arc::new(Mutex::new(mod_updater::ModUpdaterState::default())),
+            java_installer: Arc::new(Mutex::new(java_installer::JavaInstallState::default())),
+            error_modal: None,
+            nav_pill_y: 0.0,
+            last_err_shown: String::new(),
+            catalog_task: Arc::new(Mutex::new(catalog_async::CatalogTaskState::default())),
+            tab: Tab::QuickLaunch,
+            menu_open: true,
+            account: Account::load_or_offline("Madness"),
+            offline_input: Account::load_or_offline("Madness").username,
+            auth_flow: Arc::new(Mutex::new(AuthFlowState::default())),
+            ram_gb: cfg.ram_gb,
+            nvidia_offload: cfg.nvidia_offload,
+            java_path: cfg.java_path,
+            api_host: cfg.api_host,
+            ms_client_id: cfg.ms_client_id,
+            jvm_dir: cfg.jvm_dir,
+            proxy_url: cfg.proxy_url,
+            status: "Готов к работе!".to_owned(),
+            mc_versions: Vec::new(),
+            selected_idx: 0,
+            only_releases: true,
+            loader: ModLoader::Fabric,
+            fabric_loaders: Vec::new(),
+            fabric_idx: 0,
+            search_query: "sodium".to_owned(),
+            pack_query: "fabulously optimized".to_owned(),
+            rp_query: "faithful".to_owned(),
+            shader_query: "complementary".to_owned(),
+            filter_by_selected: true,
+            mod_results: Vec::new(),
+            pack_results: Vec::new(),
+            rp_results: Vec::new(),
+            shader_results: Vec::new(),
+            selected_catalog_ver: HashMap::new(),
+            progress: Arc::new(Mutex::new(LaunchProgress::default())),
+            logs: Arc::new(Mutex::new(logs::LogStore::default())),
+            instances: Vec::new(),
+            selected_instance: 0,
+            editing_instance: None,
+            mod_versions_cache: HashMap::new(),
+            new_inst_name: "My Fabric Pack".to_owned(),
+            icons: IconCache::default(),
+            panorama: panorama::PanoramaState::default(),
+            scheduler: scheduler::LaunchScheduler::default(),
+            vfx: {
+                let mut v = vfx::VfxEngine::default();
+                let all = vfx::MadnessThemeId::ALL;
+                v.theme_id = all[cfg.theme_idx % all.len()];
+                v.show_orbs = cfg.show_orbs;
+                v.show_grid = cfg.show_grid;
+                v.show_particles = cfg.show_particles;
+                v.orb_speed = cfg.orb_speed.clamp(0.2, 2.5);
+                v
+            },
+            audio: audio::AudioEngine::default(),
+            discord: discord_rpc::DiscordRpc::default(),
+            github_token: cfg.github_token,
+            share_code_input: String::new(),
+            hw_metrics: hud::spawn_hardware_monitor(),
+            dep_graph: graph_ui::DependencyGraphState::default(),
+            local_srv: Arc::new(Mutex::new(local_server::LocalServerState::new())),
+            schem_view: schematic_viewer::SchematicViewerState::default(),
+            boot_state: Arc::new(Mutex::new(AsyncBootState::default())),
+            cas_saved_label: {
+                let (cnt, b) = cas::cas_dedup_stats();
+                format!("CAS: сэкономлено {} ({} дубл.)", cas::format_bytes_human(b), cnt)
+            },
+        };
+        let boot_ref = Arc::clone(&app.boot_state);
+        let proxy_bg = app.proxy_url.clone();
+        std::thread::spawn(move || {
+            let insts = instances::list_instances();
+            if let Ok(mut st) = boot_ref.lock() { st.instances = Some(insts); }
+            let vers = api::fetch_versions(&proxy_bg).unwrap_or_else(|_| vec![
+                McVersionEntry { id: "1.21.4".to_owned(), ver_type: "release".to_owned(), url: String::new() },
+                McVersionEntry { id: "1.21.1".to_owned(), ver_type: "release".to_owned(), url: String::new() },
+                McVersionEntry { id: "1.20.4".to_owned(), ver_type: "release".to_owned(), url: String::new() },
+                McVersionEntry { id: "1.20.1".to_owned(), ver_type: "release".to_owned(), url: String::new() },
+            ]);
+            let first_rel = vers.iter().find(|v| v.ver_type == "release").map(|v| v.id.clone()).unwrap_or_else(|| "1.21.4".to_owned());
+            let fab = api::fetch_fabric_loaders(&first_rel, &proxy_bg).unwrap_or_default();
+            if let Ok(mut st) = boot_ref.lock() {
+                st.status = Some(format!("Готово • версий MC: {}", vers.len()));
+                st.versions = Some(vers);
+                st.fabric = Some(fab);
+            }
+        });
+        app
+    }
+}
+
+impl MadnessLauncher {
+    pub fn current_mc(&self) -> Option<McVersionEntry> {
+        self.mc_versions.iter().filter(|v| !self.only_releases || v.ver_type == "release").nth(self.selected_idx).cloned()
+    }
+    pub fn refresh_fabric(&mut self) {
+        if self.loader != ModLoader::Fabric { return; }
+        if let Some(mc) = self.current_mc() {
+            if let Ok(list) = api::fetch_fabric_loaders(&mc.id, &self.proxy_url) {
+                self.fabric_loaders = list;
+                self.fabric_idx = 0;
+            }
+        }
+    }
+    pub fn help_hint(&self) -> Option<&'static str> {
+        if self.instances.is_empty() {
+            Some("Подсказка: создайте первую сборку во вкладке «Играть» или установите модпак во вкладке «Сборки».")
+        } else if self.active_instance().is_none() {
+            Some("Подсказка: кликните по сборке в списке, чтобы сделать её активной и управлять модами.")
+        } else { None }
+    }
+    fn poll_boot_state(&mut self, ctx: &egui::Context) {
+        let mut boot = self.boot_state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(insts) = boot.instances.take() { self.instances = insts; }
+        if let Some(vers) = boot.versions.take() { self.selected_idx = 0; self.mc_versions = vers; }
+        if let Some(fab) = boot.fabric.take() { self.fabric_loaders = fab; self.fabric_idx = 0; }
+        if let Some(msg) = boot.status.take() { self.status = msg; }
+        let pending = boot.instances.is_some() || boot.versions.is_some();
+        drop(boot);
+        if pending { ctx.request_repaint(); }
+    }
+}
+
+impl eframe::App for MadnessLauncher {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let is_busy_now = self.progress.lock().unwrap_or_else(|e| e.into_inner()).active;
+        self.vfx.update_and_paint_background(ui.ctx(), is_busy_now);
+        vfx::sync_theme_visuals(ui.ctx(), &self.vfx);
+        let theme_accent = self.vfx.accent();
+
+        if let Some(drop_msg) = qol::handle_dropped_jars(ui.ctx(), self.active_instance().as_ref(), &self.api_host, &self.proxy_url) {
+            self.status = drop_msg;
+            self.inst_conflicts_key.clear();
+            self.vfx.trigger_flash(0.6);
+            self.audio.play(audio::SfxEvent::Notify);
+        }
+        if self.vfx.sfx_enabled && ui.input(|i| i.pointer.any_click()) { self.audio.play(audio::SfxEvent::Click); }
+        self.poll_boot_state(ui.ctx());
+        if self.scheduler.enabled {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
+            if self.scheduler.poll_should_launch() {
+                if let Some(inst) = self.active_instance() {
+                    self.launch_instance(&inst, "⏰ Автозапуск по расписанию");
+                }
+            }
+        }
+
+        let mut flow_snap = self.auth_flow.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if flow_snap.active {
+            ui.ctx().request_repaint();
+            self.status = flow_snap.status.clone();
+        }
+        if let Some(new_acc) = flow_snap.result_account.take() {
+            self.account = new_acc;
+            self.status = format!("Аккаунт активирован: {} ({})", self.account.username, if self.account.is_microsoft { "Лицензия" } else { "Оффлайн" });
+            self.auth_flow.lock().unwrap_or_else(|e| e.into_inner()).result_account = None;
+        }
+
+        egui::Panel::top("top").show(ui, |ui| {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui.add(egui::Button::new(egui::RichText::new("☰").size(16.0))).clicked() {
+                    self.menu_open = !self.menu_open;
+                }
+                ui.heading(egui::RichText::new("MADNESS LAUNCHER").color(theme_accent));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let badge = if self.account.is_microsoft {
+                        egui::RichText::new("Лицензия").color(theme_accent).strong()
+                    } else {
+                        egui::RichText::new("Оффлайн").color(egui::Color32::from_rgb(255, 200, 70)).strong()
+                    };
+                    ui.label(badge);
+                    ui.separator();
+                    ui.label(egui::RichText::new(&self.account.username).strong());
+                });
+            });
+            ui.add_space(6.0);
+        });
+
+        if self.menu_open {
+            let compact_nav = ui.ctx().viewport_rect().width() < 900.0;
+            let side_w = if compact_nav { 58.0 } else { 184.0 };
+            egui::Panel::left("burger_menu").resizable(false).exact_size(side_w).show(ui, |ui| {
+                egui::Panel::bottom("burger_profile_footer")
+                    .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(4, 6)))
+                    .show(ui, |ui| {
+                        let bw = ui.available_width();
+                        if let Some(act_inst) = self.active_instance() {
+                            let is_busy_play = self.progress.lock().unwrap_or_else(|e| e.into_inner()).active;
+                            let play_lbl = if compact_nav { "▶".to_owned() } else { "▶  ИГРАТЬ".to_owned() };
+                            let side_play = egui::Button::new(
+                                egui::RichText::new(play_lbl).size(14.0).strong().color(egui::Color32::from_rgb(12, 16, 20))
+                            )
+                            .min_size(egui::vec2(bw, 36.0))
+                            .corner_radius(egui::CornerRadius::same(9))
+                            .fill(theme_accent);
+                            if ui.add_enabled(!is_busy_play, side_play)
+                                .on_hover_text(format!("Запустить «{}» ({})", act_inst.name, act_inst.mc_version))
+                                .clicked()
+                            {
+                                self.launch_instance(&act_inst, "Запуск сборки");
+                            }
+                            ui.add_space(6.0);
+                        }
+                        if compact_nav {
+                            ui.centered_and_justified(|ui| {
+                                let dot = if self.account.is_microsoft { theme_accent } else { egui::Color32::from_rgb(255, 200, 70) };
+                                ui.colored_label(dot, "●").on_hover_text(format!("Профиль: {}", self.account.username));
+                            });
+                        } else {
+                            egui::Frame::group(ui.style()).corner_radius(egui::CornerRadius::same(9)).show(ui, |ui| {
+                                ui.set_width((bw - 8.0).max(110.0));
+                                ui.horizontal(|ui| {
+                                    if let Some(src) = self.icons.get_or_fetch_crisp_head(ui.ctx(), &self.account.username, self.account.skin_url.as_deref(), &self.proxy_url) {
+                                        ui.add(
+                                            egui::Image::new(src)
+                                                .texture_options(egui::TextureOptions::NEAREST)
+                                                .fit_to_exact_size(egui::vec2(28.0, 28.0))
+                                                .corner_radius(4.0),
+                                        );
+                                    }
+                                    ui.strong(&self.account.username);
+                                });
+                                if self.account.is_microsoft {
+                                    ui.colored_label(theme_accent, "● Лицензия");
+                                } else {
+                                    ui.colored_label(egui::Color32::from_rgb(255, 200, 70), "● Оффлайн");
+                                    if ui.small_button("Войти →").clicked() { self.tab = Tab::Settings; }
+                                }
+                            });
+                        }
+                    });
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(4, 6)))
+                    .show(ui, |ui| {
+                        egui::ScrollArea::vertical().id_salt("side_nav_scroll").auto_shrink([false, false]).show(ui, |ui| {
+                            let game_items = [(Tab::QuickLaunch, "▶", "Играть"), (Tab::Instances, "📦", "Сборки")];
+                            let content_items = [(Tab::Mods, "🧩", "Моды"), (Tab::Modpacks, "🗂", "Модпаки"), (Tab::ResourcePacks, "🎨", "Ресурспаки"), (Tab::Shaders, "✨", "Шейдеры"), (Tab::InstMods, "🔧", "Моды сборки")];
+                            let mut sys_items = vec![(Tab::Graph, "🕸", "Граф")];
+                            if self.allow_unofficial_ports { sys_items.push((Tab::UnofficialPorts, "🔌", "Порты (Риск)")); }
+                            sys_items.push((Tab::Logs, "📜", "Логи"));
+                            sys_items.push((Tab::Settings, "⚙", "Настройки"));
+
+                            let groups: [(&str, &[(Tab, &str, &str)]); 3] = [("ИГРА", &game_items), ("КОНТЕНТ", &content_items), ("СИСТЕМА", &sys_items)];
+                            let btn_w = ui.available_width();
+                            let mut item_rects = Vec::new();
+                            let mut target_y = None;
+
+                            for (g_idx, (cat, list)) in groups.iter().enumerate() {
+                                if g_idx > 0 { ui.add_space(6.0); }
+                                if !compact_nav {
+                                    ui.label(egui::RichText::new(*cat).size(9.5).monospace().color(egui::Color32::from_rgb(115, 130, 155)));
+                                    ui.add_space(2.0);
+                                }
+                                for &(t, icon, title) in *list {
+                                    let selected = self.tab == t;
+                                    let (rect, resp) = ui.allocate_exact_size(egui::vec2(btn_w, 30.0), egui::Sense::click());
+                                    if selected { target_y = Some(rect.min.y); }
+                                    if resp.hovered() && !selected {
+                                        ui.painter().rect_filled(rect, 7.0, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 14));
+                                    }
+                                    let label = if compact_nav { icon.to_owned() } else { format!("{} {}", icon, title) };
+                                    item_rects.push((rect, label, selected));
+                                    self.vfx.snow.add_ledge(rect);
+                            let resp = if compact_nav { resp.on_hover_text(title) } else { resp };
+                                    if resp.clicked() { self.tab = t; }
+                                    ui.add_space(2.0);
+                                }
+                            }
+
+                            if let Some(ty) = target_y {
+                                if self.nav_pill_y <= 1.0 { self.nav_pill_y = ty; }
+                                else if (ty - self.nav_pill_y).abs() > 0.5 { self.nav_pill_y += (ty - self.nav_pill_y) * 0.25; ui.ctx().request_repaint(); }
+                                else { self.nav_pill_y = ty; }
+                                if let Some((first_rect, _, _)) = item_rects.first() {
+                                    let pill_rect = egui::Rect::from_min_size(egui::pos2(first_rect.min.x, self.nav_pill_y), egui::vec2(btn_w, 30.0));
+                                    ui.painter().rect_filled(pill_rect, 7.0, egui::Color32::from_rgba_unmultiplied(theme_accent.r(), theme_accent.g(), theme_accent.b(), 38));
+                                    ui.painter().rect_stroke(pill_rect, 7.0, egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(theme_accent.r(), theme_accent.g(), theme_accent.b(), 145)), egui::StrokeKind::Inside);
+                                }
+                            }
+
+                            for (rect, label, selected) in item_rects {
+                                let txt_color = if selected { theme_accent } else { egui::Color32::from_rgb(210, 218, 232) };
+                                let align = if compact_nav { egui::Align2::CENTER_CENTER } else { egui::Align2::LEFT_CENTER };
+                                let pos = if compact_nav { rect.center() } else { egui::pos2(rect.min.x + 10.0, rect.center().y) };
+                                ui.painter().text(pos, align, label, egui::FontId::proportional(13.0), txt_color);
+                            }
+                        });
+                    });
+            });
+        }
+
+        let prog_snap = self.progress.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if prog_snap.active { ui.ctx().request_repaint(); self.status = prog_snap.message.clone(); }
+        else if !prog_snap.message.is_empty() {
+            self.status = prog_snap.message.clone();
+            self.instances = instances::list_instances();
+            self.vfx.trigger_flash(0.75);
+            self.audio.play(audio::SfxEvent::Notify);
+            if let Ok(mut p) = self.progress.lock() { p.message.clear(); }
+        }
+
+        egui::Panel::bottom("bottom").show(ui, |ui| {
+            self.vfx.snow.add_ledge(ui.max_rect());
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(&self.status);
+                if !prog_snap.active {
+                    if let Some(hint) = self.help_hint() { ui.separator(); ui.label(egui::RichText::new(hint).weak().small()); }
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| { ui.label(egui::RichText::new("v2.1.0").weak().small()); });
+            });
+            if prog_snap.active && prog_snap.total > 0 {
+                let ratio = prog_snap.done as f32 / prog_snap.total as f32;
+                vfx::liquid_progress_bar(ui, ratio, prog_snap.done, prog_snap.total, &prog_snap.message);
+            }
+            ui.add_space(4.0);
+        });
+
+        egui::CentralPanel::default().frame(egui::Frame::NONE.inner_margin(16.0)).show(ui, |ui| match self.tab {
+            Tab::QuickLaunch => self.render_launch_screen(ui),
+            Tab::Play => self.render_play(ui),
+            Tab::Instances => self.render_instances(ui),
+            Tab::Mods => self.render_catalog(ui, "mod"),
+            Tab::Modpacks => self.render_catalog(ui, "modpack"),
+            Tab::ResourcePacks => self.render_catalog(ui, "resourcepack"),
+            Tab::Shaders => self.render_catalog(ui, "shader"),
+            Tab::InstMods => self.render_inst_mods(ui),
+            Tab::Graph => self.render_graph(ui),
+            Tab::Tools => self.render_tools(ui),
+            Tab::Logs => self.render_logs_screen(ui),
+            Tab::UnofficialPorts => self.render_unofficial_ports(ui),
+            Tab::Settings => self.render_settings(ui),
+        });
+        hud::render_hud_overlay(ui.ctx(), &self.hw_metrics, self.vfx.show_hw_hud, theme_accent, self.vfx.hw_hud_top);
+        if self.vfx.konami.check(ui.ctx()) {
+            self.vfx.weather.set_weather(weather::WeatherType::Rainbow);
+            self.vfx.orb_speed = 2.4;
+        }
+        self.vfx.weather.update_and_paint(ui.ctx());
+        let cur_season = self.vfx.season.resolve(); seasonal::paint_seasonal_garland(ui.ctx(), cur_season); self.vfx.pet.react_to_status(&self.status, &mut self.vfx.diary); self.vfx.pet.render(ui.ctx(), &self.audio, &self.vfx.snow.ledges, cur_season, &mut self.vfx.diary); self.vfx.coop.render_modal(ui.ctx(), theme_accent);
+        self.vfx.paint_foreground_fx(ui.ctx());
+        side_player::render_side_player(ui.ctx(), &self.audio, &mut self.vfx.player_expanded, &mut self.vfx.vinyl, theme_accent);
+        let ac_i = self.vfx.accent();
+        self.vfx.icicles.update_and_paint(ui.ctx(), ac_i, &mut self.vfx.particles, &self.audio);
+        if self.vfx.custom_cursor { cursor_fx::paint_cursor(ui.ctx(), self.vfx.cursor_style, theme_accent, &mut self.vfx.cursor_trail); }
+    }
+}
+
+pub fn build_lightning_icon() -> egui::IconData {
+    let size = 32usize;
+    let mut rgba = vec![0u8; size * size * 4];
+    for idx in (0..rgba.len()).step_by(4) { rgba[idx] = 24; rgba[idx + 1] = 28; rgba[idx + 2] = 36; rgba[idx + 3] = 255; }
+    egui::IconData { rgba, width: size as u32, height: size as u32 }
+}
+
+pub fn ios_toggle(ui: &mut egui::Ui, on: &mut bool, label: impl Into<egui::WidgetText>) -> egui::Response {
+    ui.horizontal(|ui| {
+        let (rect, mut response) = ui.allocate_exact_size(egui::vec2(38.0, 20.0), egui::Sense::click());
+        if response.clicked() { *on = !*on; response.mark_changed(); }
+        let how_on = ui.ctx().animate_bool_with_time(response.id, *on, 0.08);
+        let bg = egui::lerp(egui::Rgba::from_rgb(0.24, 0.26, 0.30)..=egui::Rgba::from_rgb(0.11, 0.85, 0.42), how_on);
+        let radius = rect.height() * 0.5;
+        ui.painter().rect_filled(rect, radius, bg);
+        ui.painter().circle_filled(egui::pos2(egui::lerp((rect.left() + radius)..=(rect.right() - radius), how_on), rect.center().y), radius - 2.5, egui::Color32::WHITE);
+        ui.label(label);
+        response
+    }).inner
+}
+
+fn main() -> eframe::Result<()> {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default().with_inner_size([960.0, 620.0]).with_icon(std::sync::Arc::new(build_lightning_icon())),
+        ..Default::default()
+    };
+    eframe::run_native("Madness Launcher v2.1", options, Box::new(|cc| {
+        egui_extras::install_image_loaders(&cc.egui_ctx);
+        apply_madness_theme(&cc.egui_ctx);
+        Ok(Box::new(MadnessLauncher::default()))
+    }))
+}
+
+
+============================================================
+=== FILE: src/mod_updater.rs ===
+============================================================
+use crate::api::client;
+use crate::instances::Instance;
+use crate::mod_versions::{load_manifest, save_manifest, InstalledModMeta, RemoteModVersion};
+use serde::Serialize;
+use sha2::{Digest, Sha512};
+use std::collections::HashMap;
+use std::fs;
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+#[derive(Clone, Debug)]
+pub struct ModUpdateItem {
+    pub old_filename: String,
+    pub project_id: String,
+    pub title: String,
+    pub current_ver: String,
+    pub new_version: RemoteModVersion,
+}
+
+#[derive(Default)]
+pub struct ModUpdaterState {
+    pub busy: bool,
+    pub status: Option<String>,
+    pub updates: Vec<ModUpdateItem>,
+}
+
+#[derive(Serialize)]
+struct BatchUpdateReq<'a> {
+    hashes: Vec<String>,
+    algorithm: &'a str,
+    loaders: Vec<&'a str>,
+    game_versions: Vec<&'a str>,
+}
+
+pub fn spawn_check_updates(
+    state: Arc<Mutex<ModUpdaterState>>,
+    api_host: String,
+    inst: Instance,
+    proxy_url: String,
+) {
+    if let Ok(mut st) = state.lock() {
+        st.busy = true;
+        st.updates.clear();
+        st.status = Some("Проверка обновлений через Modrinth Batch API...".to_owned());
+    }
+    thread::spawn(move || {
+        let res = check_updates_blocking(&api_host, &inst, &proxy_url);
+        if let Ok(mut st) = state.lock() {
+            st.busy = false;
+            match res {
+                Ok(list) => {
+                    st.status = Some(if list.is_empty() {
+                        "Все моды сборки обновлены до последних версий.".to_owned()
+                    } else {
+                        format!("Доступно обновлений: {}", list.len())
+                    });
+                    st.updates = list;
+                }
+                Err(e) => st.status = Some(format!("Ошибка проверки обновлений: {}", e)),
+            }
+        }
+    });
+}
+
+fn check_updates_blocking(api_host: &str, inst: &Instance, proxy_url: &str) -> Result<Vec<ModUpdateItem>, String> {
+    let manifest = load_manifest(&inst.dir());
+    let mods_dir = inst.dir().join("mods");
+    let mut hash_to_meta: HashMap<String, (String, InstalledModMeta)> = HashMap::new();
+
+    if let Ok(entries) = fs::read_dir(&mods_dir) {
+        for e in entries.flatten() {
+            let fname = e.file_name().to_string_lossy().into_owned();
+            if !fname.ends_with(".jar") { continue; }
+            if let Ok(bytes) = fs::read(e.path()) {
+                let mut h = Sha512::new();
+                h.update(&bytes);
+                let hex: String = h.finalize().iter().map(|b| format!("{:02x}", b)).collect();
+                let meta = manifest.get(&fname).cloned().unwrap_or(InstalledModMeta {
+                    project_id: String::new(),
+                    title: fname.trim_end_matches(".jar").to_owned(),
+                    version_id: String::new(),
+                    version_number: "local".to_owned(),
+                    filename: fname.clone(),
+                });
+                hash_to_meta.insert(hex, (fname, meta));
+            }
+        }
+    }
+
+    if hash_to_meta.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let base = format!("{}://{}", "https", api_host.trim().trim_start_matches("https://").trim_end_matches('/'));
+    let loaders_vec: Vec<&str> = inst.mod_loader().slug().into_iter().collect();
+    let req_body = BatchUpdateReq {
+        hashes: hash_to_meta.keys().cloned().collect(),
+        algorithm: "sha512",
+        loaders: loaders_vec,
+        game_versions: vec![inst.mc_version.as_str()],
+    };
+
+    let http = client(proxy_url)?;
+    let resp_map: HashMap<String, RemoteModVersion> = http
+        .post(format!("{}/v2/version_files/update", base))
+        .json(&req_body)
+        .send()
+        .map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?
+        .json()
+        .map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+
+    let mut out = Vec::new();
+    for (old_hash, new_ver) in resp_map {
+        if let Some((old_fname, meta)) = hash_to_meta.get(&old_hash) {
+            let new_primary_hash = new_ver.files.iter().find(|f| f.primary).or(new_ver.files.first()).and_then(|f| f.hashes.get("sha512"));
+            if new_primary_hash.map(|h| !h.eq_ignore_ascii_case(&old_hash)).unwrap_or(false) {
+                out.push(ModUpdateItem {
+                    old_filename: old_fname.clone(),
+                    project_id: meta.project_id.clone(),
+                    title: meta.title.clone(),
+                    current_ver: meta.version_number.clone(),
+                    new_version: new_ver,
+                });
+            }
+        }
+    }
+    out.sort_by(|a, b| a.title.cmp(&b.title));
+    Ok(out)
+}
+
+pub fn spawn_apply_all_updates(
+    state: Arc<Mutex<ModUpdaterState>>,
+    inst: Instance,
+    items: Vec<ModUpdateItem>,
+    proxy_url: String,
+) {
+    if let Ok(mut st) = state.lock() {
+        st.busy = true;
+        st.status = Some(format!("Обновление {} модов через CAS...", items.len()));
+    }
+    thread::spawn(move || {
+        let mods_dir = inst.dir().join("mods");
+        let mut manifest = load_manifest(&inst.dir());
+        let mut updated = 0usize;
+
+        for item in &items {
+            let Some(file) = item.new_version.files.iter().find(|f| f.primary).or(item.new_version.files.first()) else { continue; };
+            let exp512 = file.hashes.get("sha512").map(String::as_str);
+            let exp1 = file.hashes.get("sha1").map(String::as_str);
+            if crate::cas::install_mod_via_cas(&file.url, &file.filename, exp512, exp1, &proxy_url, &mods_dir).is_ok() {
+                if item.old_filename != file.filename {
+                    let _ = fs::remove_file(mods_dir.join(&item.old_filename));
+                    let _ = fs::remove_file(mods_dir.join(format!("{}.disabled", item.old_filename)));
+                }
+                manifest.remove(&item.old_filename);
+                manifest.insert(
+                    file.filename.clone(),
+                    InstalledModMeta {
+                        project_id: item.project_id.clone(),
+                        title: item.title.clone(),
+                        version_id: item.new_version.id.clone(),
+                        version_number: item.new_version.version_number.clone(),
+                        filename: file.filename.clone(),
+                    },
+                );
+                updated += 1;
+            }
+        }
+
+        let _ = save_manifest(&inst.dir(), &manifest);
+        let _ = crate::cas::gc_unreferenced_blobs();
+
+        if let Ok(mut st) = state.lock() {
+            st.busy = false;
+            st.updates.clear();
+            st.status = Some(format!("Обновлено модов: {} из {} (CAS hard-link).", updated, items.len()));
+        }
+    });
+}
+
+
+============================================================
+=== FILE: src/mod_versions.rs ===
+============================================================
+use crate::api::{client, ModLoader};
+use crate::instances::Instance;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::fs;
+use std::path::Path;
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct InstalledModMeta {
+    pub project_id: String,
+    pub title: String,
+    pub version_id: String,
+    pub version_number: String,
+    pub filename: String,
+}
+
+#[derive(Deserialize, Debug, Clone)]
+pub struct RemoteModFile {
+    pub url: String,
+    pub filename: String,
+    pub primary: bool,
+    pub hashes: HashMap<String, String>,
+}
+
+#[derive(Deserialize, Debug, Clone)]
+pub struct RemoteModVersion {
+    pub id: String,
+    pub name: String,
+    pub version_number: String,
+    pub game_versions: Vec<String>,
+    pub loaders: Vec<String>,
+    pub files: Vec<RemoteModFile>,
+}
+
+pub fn load_manifest(inst_dir: &Path) -> HashMap<String, InstalledModMeta> {
+    let p = inst_dir.join("mods_manifest.json");
+    fs::read_to_string(p)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_manifest(inst_dir: &Path, map: &HashMap<String, InstalledModMeta>) -> Result<(), String> {
+    let json = serde_json::to_string_pretty(map).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+    fs::write(inst_dir.join("mods_manifest.json"), json).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())
+}
+
+pub fn record_installed_mod(inst_dir: &Path, meta: InstalledModMeta) {
+    let mut map = load_manifest(inst_dir);
+    map.insert(meta.filename.clone(), meta);
+    let _ = save_manifest(inst_dir, &map);
+}
+
+pub fn fetch_compatible_versions(
+    api_host: &str,
+    project_id: &str,
+    mc_ver: &str,
+    loader: ModLoader,
+    proxy_url: &str,
+) -> Result<Vec<RemoteModVersion>, String> {
+    let base = format!("{}://{}", "https", api_host.trim().trim_start_matches("https://").trim_end_matches('/'));
+    let mut params = vec![format!("game_versions=[\"{}\"]", mc_ver)];
+    if let Some(ld) = loader.slug() {
+        params.push(format!("loaders=[\"{}\"]", ld));
+    }
+    let url = format!("{}/v2/project/{}/version?{}", base, project_id, params.join("&"));
+    let http = client(proxy_url)?;
+    let list: Vec<RemoteModVersion> = http
+        .get(&url)
+        .send()
+        .map_err(|e| format!("Ошибка сети при запросе версий: {}", e))?
+        .json()
+        .map_err(|e| format!("Ошибка ответа API: {}", e))?;
+    if list.is_empty() {
+        return Err(format!("Нет версий мода, совместимых с MC {} ({})", mc_ver, loader.label()));
+    }
+    Ok(list)
+}
+
+pub fn switch_mod_version(
+    inst: &Instance,
+    old_filename: &str,
+    project_id: &str,
+    title: &str,
+    target_ver: &RemoteModVersion,
+    proxy_url: &str,
+) -> Result<String, String> {
+    let file = target_ver
+        .files
+        .iter()
+        .find(|f| f.primary)
+        .or(target_ver.files.first())
+        .ok_or("В выбранной версии нет .jar файла")?;
+
+    let mods_dir = inst.dir().join("mods");
+    let exp512 = file.hashes.get("sha512").map(String::as_str);
+    let exp1 = file.hashes.get("sha1").map(String::as_str);
+    let (_, linked) = crate::cas::install_mod_via_cas(&file.url, &file.filename, exp512, exp1, proxy_url, &mods_dir)?;
+
+    if old_filename != file.filename {
+        let _ = fs::remove_file(mods_dir.join(old_filename));
+        let _ = fs::remove_file(mods_dir.join(format!("{}.disabled", old_filename)));
+        let _ = crate::cas::gc_unreferenced_blobs();
+    }
+
+    let mut manifest = load_manifest(&inst.dir());
+    manifest.remove(old_filename);
+    manifest.insert(
+        file.filename.clone(),
+        InstalledModMeta {
+            project_id: project_id.to_owned(),
+            title: title.to_owned(),
+            version_id: target_ver.id.clone(),
+            version_number: target_ver.version_number.clone(),
+            filename: file.filename.clone(),
+        },
+    );
+    save_manifest(&inst.dir(), &manifest)?;
+
+    Ok(format!("Мод «{}» обновлён до {} ({})", title, target_ver.version_number, if linked { "CAS hard-link" } else { "CAS copy" }))
+}
+
+pub fn install_specific_version(
+    target_dir: &Path,
+    project_id: &str,
+    title: &str,
+    target_ver: &RemoteModVersion,
+    proxy_url: &str,
+    record_to_manifest: bool,
+) -> Result<String, String> {
+    let file = target_ver
+        .files
+        .iter()
+        .find(|f| f.primary)
+        .or(target_ver.files.first())
+        .ok_or("В выбранной версии нет файла")?;
+
+    let exp512 = file.hashes.get("sha512").map(String::as_str);
+    let exp1 = file.hashes.get("sha1").map(String::as_str);
+    let (_, linked) = crate::cas::install_mod_via_cas(&file.url, &file.filename, exp512, exp1, proxy_url, target_dir)?;
+
+    if record_to_manifest {
+        if let Some(inst_dir) = target_dir.parent() {
+            record_installed_mod(
+                inst_dir,
+                InstalledModMeta {
+                    project_id: project_id.to_owned(),
+                    title: title.to_owned(),
+                    version_id: target_ver.id.clone(),
+                    version_number: target_ver.version_number.clone(),
+                    filename: file.filename.clone(),
+                },
+            );
+        }
+    }
+
+    Ok(format!("«{}» ({}) установлен ({})!", title, target_ver.version_number, if linked { "CAS hard-link" } else { "CAS copy" }))
+}
+
+
+============================================================
+=== FILE: src/mrpack.rs ===
+============================================================
+static PACK_INSTALL_LOCK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+use crate::api::{client, download_client_by_id, install_fabric_profile, ModLoader, ModProject};
+use crate::instances::{slugify, Instance};
+use crate::runner::LaunchProgress;
+use serde::Deserialize;
+use std::collections::HashMap;
+use std::fs;
+use std::io::{Cursor, Read};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use zip::ZipArchive;
+
+#[derive(Deserialize)]
+struct PackEnv {
+    client: Option<String>,
+}
+
+use std::path::{Component, Path, PathBuf};
+
+fn safe_join_inside(root: &Path, rel: &str) -> Result<PathBuf, String> {
+    let rel_path = Path::new(rel);
+    let mut clean = PathBuf::new();
+    for comp in rel_path.components() {
+        match comp {
+            Component::Normal(p) => clean.push(p),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(format!("Небезопасный путь в архиве .mrpack (Path Traversal): {}", rel));
+            }
+        }
+    }
+    let joined = root.join(&clean);
+    if !joined.starts_with(root) {
+        return Err(format!("Путь выходит за пределы инстанса: {}", rel));
+    }
+    Ok(joined)
+}
+
+#[derive(Deserialize)]
+struct PackFile {
+    path: String,
+    #[serde(default)]
+    hashes: HashMap<String, String>,
+    downloads: Vec<String>,
+    env: Option<PackEnv>,
+}
+
+#[derive(Deserialize)]
+struct MrpackIndex {
+    name: String,
+    dependencies: HashMap<String, String>,
+    files: Vec<PackFile>,
+}
+
+#[derive(Deserialize)]
+struct VerFile {
+    url: String,
+    primary: bool,
+}
+
+#[derive(Deserialize)]
+struct VerInfo {
+    id: String,
+    files: Vec<VerFile>,
+}
+
+pub fn install_modpack_async(
+    api_host: String,
+    project: ModProject,
+    game_ver: Option<String>,
+    loader: ModLoader,
+    preferred_ver_id: Option<String>,
+    proxy_url: String,
+    prog: Arc<Mutex<LaunchProgress>>,
+) {
+    if PACK_INSTALL_LOCK.swap(true, Ordering::SeqCst) {
+        if let Ok(mut p) = prog.lock() {
+            p.active = false;
+            p.message = "⏳ Другая сборка уже устанавливается. Дождись завершения.".to_owned();
+        }
+        return;
+    }
+    thread::spawn(move || {
+        struct LockGuard;
+        impl Drop for LockGuard { fn drop(&mut self) { PACK_INSTALL_LOCK.store(false, Ordering::SeqCst); } }
+        let _guard = LockGuard;
+        let res = run_install(&api_host, &project, game_ver.as_deref(), loader, preferred_ver_id.as_deref(), &proxy_url, &prog);
+        if let Ok(mut p) = prog.lock() {
+            p.active = false;
+            p.message = match res {
+                Ok(msg) => msg,
+                Err(e) => format!("❌ Ошибка установки модпака: {}", e),
+            };
+        }
+    });
+}
+
+fn run_install(
+    api_host: &str,
+    project: &ModProject,
+    game_ver: Option<&str>,
+    loader: ModLoader,
+    preferred_ver_id: Option<&str>,
+    proxy_url: &str,
+    prog: &Arc<Mutex<LaunchProgress>>,
+) -> Result<String, String> {
+    let base = format!("{}://{}", "https", api_host.trim().trim_start_matches("https://").trim_end_matches('/'));
+    let mut params = Vec::new();
+    if let Some(gv) = game_ver {
+        params.push(format!("game_versions=[\"{}\"]", gv));
+    }
+    if let Some(ld) = loader.slug() {
+        params.push(format!("loaders=[\"{}\"]", ld));
+    }
+    let url = if params.is_empty() {
+        format!("{}/v2/project/{}/version", base, project.project_id)
+    } else {
+        format!("{}/v2/project/{}/version?{}", base, project.project_id, params.join("&"))
+    };
+
+    let http = client(proxy_url)?;
+    let versions: Vec<VerInfo> = http.get(&url).send().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?.json().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+    let target = preferred_ver_id.and_then(|pid| versions.iter().find(|v| v.id == pid)).or_else(|| versions.first()).ok_or("Нет версии сборки под выбранный MC/загрузчик")?;
+    let file = target.files.iter().find(|f| f.primary).or(target.files.first()).ok_or("Нет .mrpack файла")?;
+
+    if let Ok(mut p) = prog.lock() {
+        p.message = format!("Скачивание архива сборки «{}»...", project.title);
+    }
+
+    let zip_bytes = http.get(&file.url).send().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?.bytes().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+    let mut archive = ZipArchive::new(Cursor::new(zip_bytes)).map_err(|e| format!("Ошибка ZIP: {}", e))?;
+
+    let mut index_str = String::new();
+    archive
+        .by_name("modrinth.index.json")
+        .map_err(|_| "В архиве нет modrinth.index.json".to_owned())?
+        .read_to_string(&mut index_str)
+        .map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+
+    let index: MrpackIndex = serde_json::from_str(&index_str).map_err(|e| format!("Ошибка JSON индекса: {}", e))?;
+    let mc_req = index.dependencies.get("minecraft").cloned().ok_or("В сборке не указана версия minecraft")?;
+    let fab_req = index.dependencies.get("fabric-loader").cloned();
+
+    let inst = Instance {
+        id: slugify(&index.name),
+        name: index.name.clone(),
+        mc_version: mc_req.clone(),
+        loader_name: if fab_req.is_some() { "Fabric".to_owned() } else { "Vanilla".to_owned() },
+        fabric_version: fab_req.clone(),
+        ram_gb: None,
+        jvm_args: String::new(),
+    };
+    inst.save()?;
+    let inst_dir = inst.dir();
+
+    if let Ok(mut p) = prog.lock() {
+        p.message = format!("Установка ядра MC {} для «{}»...", mc_req, index.name);
+    }
+    let _ = download_client_by_id(&mc_req, proxy_url);
+    if let Some(ref fl) = fab_req {
+        let _ = install_fabric_profile(&mc_req, fl, proxy_url);
+    }
+
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+        let name = entry.name().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?.into_owned();
+        if let Some(rel) = name.strip_prefix("overrides/") {
+            if !rel.is_empty() && !name.ends_with('/') {
+                let dest = safe_join_inside(&inst_dir, rel)?;
+                if let Some(parent) = dest.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                let mut buf = Vec::new();
+                if entry.read_to_end(&mut buf).is_ok() {
+                    let _ = fs::write(dest, buf);
+                }
+            }
+        }
+    }
+
+    let tasks: Vec<(String, String, Option<String>)> = index
+        .files
+        .into_iter()
+        .filter(|f| f.env.as_ref().and_then(|e| e.client.as_deref()) != Some("unsupported"))
+        .filter_map(|f| {
+            let sha = f.hashes.get("sha1").cloned();
+            f.downloads.into_iter().next().map(|u| (u, f.path, sha))
+        })
+        .collect();
+
+    let total = tasks.len();
+    if let Ok(mut p) = prog.lock() {
+        p.total = total;
+        p.done = 0;
+        p.message = format!("Установка модов сборки «{}»: 0 / {}", index.name, total);
+    }
+
+    let queue = Arc::new(Mutex::new(tasks));
+    let counter = Arc::new(AtomicUsize::new(0));
+    let mut handles = Vec::new();
+
+    for _ in 0..4 {
+        let q = Arc::clone(&queue);
+        let cnt = Arc::clone(&counter);
+        let pr = Arc::clone(prog);
+        let px = proxy_url.to_owned();
+        let rt = inst_dir.clone();
+        let pack_name = index.name.clone();
+
+        handles.push(thread::spawn(move || {
+            let Ok(hc) = client(&px) else { return };
+            loop {
+                let next = q.lock().unwrap_or_else(|e| e.into_inner()).pop();
+                let Some((dl_url, rel_path, expected_sha1)) = next else { break };
+                if let Ok(dest) = safe_join_inside(&rt, &rel_path) {
+                    let already_valid = dest.is_file() && expected_sha1.as_deref().map(|exp| {
+                        use sha1::{Digest, Sha1};
+                        let Ok(bytes) = fs::read(&dest) else { return false; };
+                        let mut h = Sha1::new();
+                        h.update(&bytes);
+                        let act: String = h.finalize().iter().map(|b| format!("{:02x}", b)).collect();
+                        act.eq_ignore_ascii_case(exp)
+                    }).unwrap_or(true);
+                    if !already_valid {
+                        if let Some(parent) = dest.parent() {
+                            let _ = fs::create_dir_all(parent);
+                        }
+                        if let Ok(resp) = hc.get(&dl_url).send() {
+                            if let Ok(b) = resp.bytes() {
+                                let hash_ok = if let Some(ref exp) = expected_sha1 {
+                                    use sha1::{Digest, Sha1};
+                                    let mut h = Sha1::new();
+                                    h.update(&b);
+                                    let act: String = h.finalize().iter().map(|byte| format!("{:02x}", byte)).collect();
+                                    &act == exp
+                                } else {
+                                    true
+                                };
+                                if hash_ok {
+                                    let _ = fs::write(&dest, &b);
+                                } else {
+                                    eprintln!("[MRPACK SHA1 MISMATCH]: {}", dest.display());
+                                }
+                            }
+                        }
+                    }
+                }
+                let done = cnt.fetch_add(1, Ordering::Relaxed) + 1;
+                if let Ok(mut p) = pr.lock() {
+                    p.done = done;
+                    p.message = format!("Сборка «{}»: {} / {} модов", pack_name, done, total);
+                }
+            }
+        }));
+    }
+
+    for h in handles {
+        let _ = h.join();
+    }
+
+    let mut manifest = crate::mod_versions::load_manifest(&inst_dir);
+    if let Ok(idx_again) = serde_json::from_str::<MrpackIndex>(&index_str) {
+        for pf in idx_again.files {
+            if let Some(dl) = pf.downloads.first() {
+                let parts: Vec<&str> = dl.split('/').collect();
+                if let Some(pos) = parts.iter().position(|&s| s == "data") {
+                    if let (Some(&pid), Some(&vid)) = (parts.get(pos + 1), parts.get(pos + 3)) {
+                        let fname = std::path::Path::new(&pf.path)
+                            .file_name()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        if fname.ends_with(".jar") {
+                            let title = fname.split('-').next().unwrap_or(&fname).to_owned();
+                            manifest.insert(
+                                fname.clone(),
+                                crate::mod_versions::InstalledModMeta {
+                                    project_id: pid.to_owned(),
+                                    title,
+                                    version_id: vid.to_owned(),
+                                    version_number: "из сборки".to_owned(),
+                                    filename: fname,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        let _ = crate::mod_versions::save_manifest(&inst_dir, &manifest);
+    }
+
+    Ok(format!("✅ Сборка «{}» (MC {}) добавлена во вкладку Играть!", index.name, mc_req))
+}
+
+
+============================================================
+=== FILE: src/mrpack_export.rs ===
+============================================================
+use crate::api::base_dir;
+use crate::instances::Instance;
+use crate::mod_versions::load_manifest;
+use serde::Serialize;
+use sha1::{Digest, Sha1};
+use sha2::Sha512;
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use zip::write::SimpleFileOptions;
+use zip::ZipWriter;
+
+#[derive(Serialize)]
+struct MrpackHashes {
+    sha1: String,
+    sha512: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MrpackIndexFile {
+    path: String,
+    hashes: MrpackHashes,
+    downloads: Vec<String>,
+    file_size: u64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MrpackIndex {
+    format_version: u32,
+    game: &'static str,
+    version_id: String,
+    name: String,
+    summary: String,
+    files: Vec<MrpackIndexFile>,
+    dependencies: HashMap<String, String>,
+}
+
+pub fn export_instance_mrpack(inst: &Instance, pack_ver: &str) -> Result<PathBuf, String> {
+    let out_dir = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).map(|h| PathBuf::from(h).join("Downloads")).ok().filter(|d| d.is_dir()).unwrap_or_else(|| base_dir().join("exports"));
+    fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
+    let clean_ver = if pack_ver.trim().is_empty() { "1.0.0" } else { pack_ver.trim() };
+    let out_path = out_dir.join(format!("{}-{}.mrpack", inst.id, clean_ver));
+
+    let file = File::create(&out_path).map_err(|e| e.to_string())?;
+    let mut zip = ZipWriter::new(file);
+    let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+
+    let manifest = load_manifest(&inst.dir());
+    let mods_dir = inst.dir().join("mods");
+    let mut index_files = Vec::new();
+
+    if let Ok(entries) = fs::read_dir(&mods_dir) {
+        for e in entries.flatten() {
+            let p = e.path();
+            let fname = e.file_name().to_string_lossy().into_owned();
+            if !p.is_file() || !fname.ends_with(".jar") { continue; }
+            let Ok(bytes) = fs::read(&p) else { continue; };
+
+            if let Some(meta) = manifest.get(&fname).filter(|m| !m.project_id.is_empty() && !m.version_id.is_empty()) {
+                let mut h1 = Sha1::new();
+                h1.update(&bytes);
+                let sha1: String = h1.finalize().iter().map(|b| format!("{:02x}", b)).collect();
+
+                let mut h512 = Sha512::new();
+                h512.update(&bytes);
+                let sha512: String = h512.finalize().iter().map(|b| format!("{:02x}", b)).collect();
+
+                let dl_url = format!("https://cdn.modrinth.com/data/{}/versions/{}/{}", meta.project_id, meta.version_id, fname);
+                index_files.push(MrpackIndexFile {
+                    path: format!("mods/{}", fname),
+                    hashes: MrpackHashes { sha1, sha512 },
+                    downloads: vec![dl_url],
+                    file_size: bytes.len() as u64,
+                });
+            } else {
+                zip.start_file(format!("overrides/mods/{}", fname), opts).map_err(|e| e.to_string())?;
+                zip.write_all(&bytes).map_err(|e| e.to_string())?;
+            }
+        }
+    }
+
+    for extra in ["options.txt", "icon.png"] {
+        let ep = inst.dir().join(extra);
+        if ep.is_file() {
+            if let Ok(b) = fs::read(&ep) {
+                zip.start_file(format!("overrides/{}", extra), opts).map_err(|e| e.to_string())?;
+                zip.write_all(&b).map_err(|e| e.to_string())?;
+            }
+        }
+    }
+    let cfg_dir = inst.dir().join("config");
+    if cfg_dir.is_dir() {
+        add_dir_to_zip(&mut zip, &cfg_dir, "overrides/config", opts)?;
+    }
+
+    let mut deps = HashMap::new();
+    deps.insert("minecraft".to_owned(), inst.mc_version.clone());
+    if let Some(ref fl) = inst.fabric_version {
+        deps.insert("fabric-loader".to_owned(), fl.clone());
+    }
+
+    let index = MrpackIndex {
+        format_version: 1,
+        game: "minecraft",
+        version_id: clean_ver.to_owned(),
+        name: inst.name.clone(),
+        summary: format!("Exported from Madness Launcher (MC {})", inst.mc_version),
+        files: index_files,
+        dependencies: deps,
+    };
+
+    let json = serde_json::to_string_pretty(&index).map_err(|e| e.to_string())?;
+    zip.start_file("modrinth.index.json", opts).map_err(|e| e.to_string())?;
+    zip.write_all(json.as_bytes()).map_err(|e| e.to_string())?;
+    zip.finish().map_err(|e| e.to_string())?;
+    Ok(out_path)
+}
+
+fn add_dir_to_zip(zip: &mut ZipWriter<File>, dir: &Path, prefix: &str, opts: SimpleFileOptions) -> Result<(), String> {
+    let Ok(entries) = fs::read_dir(dir) else { return Ok(()); };
+    for e in entries.flatten() {
+        let p = e.path();
+        let name = e.file_name().to_string_lossy().into_owned();
+        let rel = format!("{}/{}", prefix, name);
+        if p.is_dir() {
+            add_dir_to_zip(zip, &p, &rel, opts)?;
+        } else if p.is_file() {
+            if let Ok(b) = fs::read(&p) {
+                zip.start_file(&rel, opts).map_err(|e| e.to_string())?;
+                zip.write_all(&b).map_err(|e| e.to_string())?;
+            }
+        }
+    }
+    Ok(())
+}
+
+
+============================================================
+=== FILE: src/neoforge.rs ===
+============================================================
+use crate::api::{base_dir, client};
+use serde::Deserialize;
+use serde_json::Value;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+#[derive(Deserialize)]
+struct MavenVersionsResp {
+    versions: Vec<String>,
+}
+
+pub struct NeoForgeProfile {
+    pub main_class: String,
+    pub extra_jvm_args: Vec<String>,
+    pub extra_game_args: Vec<String>,
+    pub lib_jars: Vec<PathBuf>,
+}
+
+pub fn latest_neoforge_for_mc(mc_ver: &str, proxy_url: &str) -> Result<String, String> {
+    let prefix = mc_ver
+        .strip_prefix("1.")
+        .map(|s| format!("{}.", s))
+        .ok_or_else(|| format!("NeoForge не поддерживает версию MC {}", mc_ver))?;
+
+    let host = "maven".to_owned() + ".neoforged" + ".net";
+    let url = format!("https://{}/api/maven/versions/releases/net/neoforged/neoforge", host);
+    let http = client(proxy_url)?;
+    let resp: MavenVersionsResp = http
+        .get(&url)
+        .send()
+        .map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?
+        .json()
+        .map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+
+    resp.versions
+        .into_iter()
+        .rev()
+        .find(|v| v.starts_with(&prefix) && !v.contains("beta"))
+        .or_else(|| None)
+        .ok_or_else(|| format!("Не найдена стабильная версия NeoForge для MC {}", mc_ver))
+}
+
+pub fn ensure_neoforge_profile(mc_ver: &str, java_bin: &str, proxy_url: &str) -> Result<NeoForgeProfile, String> {
+    let root = base_dir();
+    let nf_ver = latest_neoforge_for_mc(mc_ver, proxy_url)?;
+    let version_id = format!("neoforge-{}", nf_ver);
+    let ver_json = root.join("versions").join(&version_id).join(format!("{}.json", version_id));
+
+    if !ver_json.is_file() {
+        let lp = root.join("launcher_profiles.json");
+        if !lp.is_file() {
+            let _ = fs::write(&lp, r#"{"profiles":{}}"#);
+        }
+        let cache_dir = root.join("cache").join("neoforge");
+        fs::create_dir_all(&cache_dir).map_err(|e| e.to_string())?;
+        let installer_jar = cache_dir.join(format!("neoforge-{}-installer.jar", nf_ver));
+
+        if !installer_jar.is_file() {
+            let host = "maven".to_owned() + ".neoforged" + ".net";
+            let url = format!(
+                "https://{}/releases/net/neoforged/neoforge/{}/neoforge-{}-installer.jar",
+                host, nf_ver, nf_ver
+            );
+            let http = client(proxy_url)?;
+            let bytes = http
+                .get(&url)
+                .send()
+                .map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?
+                .bytes()
+                .map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+            fs::write(&installer_jar, &bytes).map_err(|e| e.to_string())?;
+        }
+
+        let out = Command::new(java_bin)
+            .arg("-jar")
+            .arg(&installer_jar)
+            .arg("--installClient")
+            .arg(&root)
+            .output()
+            .map_err(|e| format!("Не удалось запустить установщик NeoForge: {}", e))?;
+        if !out.status.success() || !ver_json.is_file() {
+            let err_txt = String::from_utf8_lossy(&out.stderr);
+            return Err(format!("Ошибка установки NeoForge {}: {}", nf_ver, err_txt.chars().take(200).collect::<String>()));
+        }
+    }
+
+    parse_neoforge_json(&ver_json, &root.join("libraries"), &version_id)
+}
+
+fn parse_neoforge_json(ver_json: &Path, libs_dir: &Path, version_id: &str) -> Result<NeoForgeProfile, String> {
+    let raw = fs::read_to_string(ver_json).map_err(|e| e.to_string())?;
+    let val: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+    let main_class = val["mainClass"].as_str().unwrap_or("cpw.mods.bootstraplauncher.BootstrapLauncher").to_owned();
+
+    let cp_sep = if cfg!(windows) { ";" } else { ":" };
+    let libs_str = libs_dir.to_string_lossy();
+    let subst = |s: &str| -> String {
+        s.replace("${library_directory}", &libs_str)
+            .replace("${classpath_separator}", cp_sep)
+            .replace("${version_name}", version_id)
+    };
+
+    let mut extra_jvm_args = Vec::new();
+    if let Some(arr) = val["arguments"]["jvm"].as_array() {
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                extra_jvm_args.push(subst(s));
+            }
+        }
+    }
+
+    let mut extra_game_args = Vec::new();
+    if let Some(arr) = val["arguments"]["game"].as_array() {
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                extra_game_args.push(subst(s));
+            }
+        }
+    }
+
+    let mut lib_jars = Vec::new();
+    if let Some(libs) = val["libraries"].as_array() {
+        for lib in libs {
+            if let Some(rel) = lib["downloads"]["artifact"]["path"].as_str() {
+                let p = libs_dir.join(rel);
+                if p.is_file() {
+                    lib_jars.push(p);
+                }
+            }
+        }
+    }
+
+    Ok(NeoForgeProfile {
+        main_class,
+        extra_jvm_args,
+        extra_game_args,
+        lib_jars,
+    })
+}
+

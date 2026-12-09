@@ -2,82 +2,66 @@ use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, Sense, Stroke, Vec2}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MadnessThemeId {
-    Emerald,
-    Sapphire,
-    Cyan,
-    Amethyst,
-    Pink,
-    Ruby,
-    Amber,
-    BloodMoon,
-    Matrix,
-    Cyberpunk,
-    TokyoSunset,
-    ArcticIce,
-    ToxicLime,
-    RoyalGold,
+    Emerald, Sapphire, Cyan, Amethyst, Pink, Ruby, Amber,
+    BloodMoon, Matrix, Cyberpunk, TokyoSunset, ArcticIce, ToxicLime, RoyalGold,
+    Synthwave, DeepOcean, MintFrost, NetherLava, EnderVoid,
+    CopperOxide, MidnightRose, PhantomSilver, ElectricLime, CobaltStorm,
+    PeachSunset, SculkPulse, HoneyAmber, NeonGrape, CherryBlossom,
 }
 
 impl MadnessThemeId {
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 29] = [
         Self::Emerald, Self::Sapphire, Self::Cyan, Self::Amethyst, Self::Pink, Self::Ruby, Self::Amber,
         Self::BloodMoon, Self::Matrix, Self::Cyberpunk, Self::TokyoSunset, Self::ArcticIce, Self::ToxicLime, Self::RoyalGold,
+        Self::Synthwave, Self::DeepOcean, Self::MintFrost, Self::NetherLava, Self::EnderVoid,
+        Self::CopperOxide, Self::MidnightRose, Self::PhantomSilver, Self::ElectricLime, Self::CobaltStorm,
+        Self::PeachSunset, Self::SculkPulse, Self::HoneyAmber, Self::NeonGrape, Self::CherryBlossom,
     ];
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Emerald => "Изумруд",
-            Self::Sapphire => "Сапфир",
-            Self::Cyan => "Бирюза",
-            Self::Amethyst => "Аметист",
-            Self::Pink => "Розовый",
-            Self::Ruby => "Рубин",
-            Self::Amber => "Янтарь",
-            Self::BloodMoon => "Кровавая луна",
-            Self::Matrix => "Матрица",
-            Self::Cyberpunk => "Киберпанк",
-            Self::TokyoSunset => "Закат в Токио",
-            Self::ArcticIce => "Арктический лёд",
-            Self::ToxicLime => "Токсичный лайм",
-            Self::RoyalGold => "Королевское золото",
+            Self::Emerald => "Изумруд", Self::Sapphire => "Сапфир", Self::Cyan => "Бирюза",
+            Self::Amethyst => "Аметист", Self::Pink => "Розовый", Self::Ruby => "Рубин",
+            Self::Amber => "Янтарь", Self::BloodMoon => "Кровавая луна", Self::Matrix => "Матрица",
+            Self::Cyberpunk => "Киберпанк", Self::TokyoSunset => "Закат в Токио", Self::ArcticIce => "Арктический лёд",
+            Self::ToxicLime => "Токсичный лайм", Self::RoyalGold => "Королевское золото",
+            Self::Synthwave => "Синтвейв 80-х", Self::DeepOcean => "Марианская впадина", Self::MintFrost => "Мятный иней",
+            Self::NetherLava => "Лава Незера", Self::EnderVoid => "Пустота Энда", Self::CopperOxide => "Окисленная медь",
+            Self::MidnightRose => "Полночная роза", Self::PhantomSilver => "Фантомное серебро",
+            Self::ElectricLime => "Электрик-лайм", Self::CobaltStorm => "Кобальтовый шторм",
+            Self::PeachSunset => "Персиковый закат", Self::SculkPulse => "Скалковый импульс",
+            Self::HoneyAmber => "Мёд и янтарь", Self::NeonGrape => "Неоновый виноград",
+            Self::CherryBlossom => "Цветущая сакура",
         }
     }
 
     pub fn primary_rgb(self) -> (u8, u8, u8) {
         match self {
-            Self::Emerald => (27, 217, 106),
-            Self::Sapphire => (59, 130, 246),
-            Self::Cyan => (34, 211, 238),
-            Self::Amethyst => (168, 85, 247),
-            Self::Pink => (244, 114, 182),
-            Self::Ruby => (244, 63, 94),
-            Self::Amber => (245, 158, 11),
-            Self::BloodMoon => (185, 28, 28),
-            Self::Matrix => (0, 255, 65),
-            Self::Cyberpunk => (250, 204, 21),
-            Self::TokyoSunset => (255, 94, 126),
-            Self::ArcticIce => (186, 230, 253),
-            Self::ToxicLime => (163, 230, 53),
-            Self::RoyalGold => (251, 191, 36),
+            Self::Emerald => (27, 217, 106), Self::Sapphire => (59, 130, 246), Self::Cyan => (34, 211, 238),
+            Self::Amethyst => (168, 85, 247), Self::Pink => (244, 114, 182), Self::Ruby => (244, 63, 94),
+            Self::Amber => (245, 158, 11), Self::BloodMoon => (185, 28, 28), Self::Matrix => (0, 255, 65),
+            Self::Cyberpunk => (250, 204, 21), Self::TokyoSunset => (255, 94, 126), Self::ArcticIce => (186, 230, 253),
+            Self::ToxicLime => (163, 230, 53), Self::RoyalGold => (251, 191, 36),
+            Self::Synthwave => (255, 56, 184), Self::DeepOcean => (41, 121, 255), Self::MintFrost => (46, 229, 157),
+            Self::NetherLava => (255, 87, 34), Self::EnderVoid => (124, 77, 255), Self::CopperOxide => (56, 178, 156),
+            Self::MidnightRose => (233, 30, 99), Self::PhantomSilver => (176, 190, 197), Self::ElectricLime => (174, 234, 0),
+            Self::CobaltStorm => (0, 176, 255), Self::PeachSunset => (255, 138, 101), Self::SculkPulse => (0, 172, 193),
+            Self::HoneyAmber => (255, 179, 0), Self::NeonGrape => (213, 0, 249), Self::CherryBlossom => (255, 175, 204),
         }
     }
 
     pub fn secondary_rgb(self) -> (u8, u8, u8) {
         match self {
-            Self::Emerald => (55, 140, 255),
-            Self::Sapphire => (99, 102, 241),
-            Self::Cyan => (16, 185, 129),
-            Self::Amethyst => (236, 72, 153),
-            Self::Pink => (168, 85, 247),
-            Self::Ruby => (249, 115, 22),
-            Self::Amber => (234, 179, 8),
-            Self::BloodMoon => (69, 10, 10),
-            Self::Matrix => (0, 115, 30),
-            Self::Cyberpunk => (6, 182, 212),
-            Self::TokyoSunset => (99, 102, 241),
-            Self::ArcticIce => (56, 189, 248),
-            Self::ToxicLime => (16, 185, 129),
-            Self::RoyalGold => (147, 51, 234),
+            Self::Emerald => (55, 140, 255), Self::Sapphire => (99, 102, 241), Self::Cyan => (16, 185, 129),
+            Self::Amethyst => (236, 72, 153), Self::Pink => (168, 85, 247), Self::Ruby => (249, 115, 22),
+            Self::Amber => (234, 179, 8), Self::BloodMoon => (69, 10, 10), Self::Matrix => (0, 115, 30),
+            Self::Cyberpunk => (6, 182, 212), Self::TokyoSunset => (99, 102, 241), Self::ArcticIce => (56, 189, 248),
+            Self::ToxicLime => (16, 185, 129), Self::RoyalGold => (147, 51, 234),
+            Self::Synthwave => (0, 229, 255), Self::DeepOcean => (0, 212, 255), Self::MintFrost => (14, 165, 233),
+            Self::NetherLava => (255, 193, 7), Self::EnderVoid => (224, 64, 251), Self::CopperOxide => (217, 119, 6),
+            Self::MidnightRose => (136, 14, 79), Self::PhantomSilver => (84, 110, 122), Self::ElectricLime => (0, 230, 118),
+            Self::CobaltStorm => (41, 98, 255), Self::PeachSunset => (240, 98, 146), Self::SculkPulse => (13, 71, 161),
+            Self::HoneyAmber => (230, 81, 0), Self::NeonGrape => (101, 31, 255), Self::CherryBlossom => (205, 180, 219),
         }
     }
 }
@@ -111,6 +95,17 @@ pub struct VfxEngine {
     pub orb_speed: f32,
     pub snow: crate::snow::SnowEngine,
     pub weather: crate::weather::WeatherEngine,
+    pub pet: crate::creeper_pet::MascotPet,
+    pub tater: crate::tater_pet::TaterPet,
+    pub diary: crate::creeper_diary::CreeperDiary,
+    pub season: crate::seasonal::SeasonEvent,
+    pub coop: crate::lan_coop::LanCoopState,
+    pub friends: crate::friends_panel::FriendsState,
+    pub dna_hardcore: bool,
+    pub konami: crate::pet_and_extras::KonamiDetector,
+    pub wallpaper: crate::pet_and_extras::ParallaxWallpaper,
+    pub wallpaper_path: String,
+    pub ui_skin: crate::ui_skins::UiSkin,
     pub show_hw_hud: bool,
     pub hw_hud_top: bool,
     pub custom_cursor: bool,
@@ -118,7 +113,6 @@ pub struct VfxEngine {
     pub auto_backup_on_launch: bool,
     pub sfx_enabled: bool,
     pub settings_subtab: usize,
-    pub icicles: crate::icicles::IcicleEngine,
     pub player_expanded: bool,
     pub vinyl: crate::vinyl_player::VinylPlayerState,
     pub cursor_style: crate::cursor_fx::CursorStyle,
@@ -135,6 +129,17 @@ impl Default for VfxEngine {
             show_orbs: true, show_grid: true, show_particles: true, orb_speed: 1.0,
             snow: crate::snow::SnowEngine::default(),
             weather: crate::weather::WeatherEngine::default(),
+            pet: crate::creeper_pet::MascotPet::default(),
+            tater: crate::tater_pet::TaterPet::default(),
+            diary: crate::creeper_diary::CreeperDiary::default(),
+            season: crate::seasonal::SeasonEvent::default(),
+            coop: crate::lan_coop::LanCoopState::default(),
+            friends: crate::friends_panel::FriendsState::default(),
+            dna_hardcore: false,
+            konami: crate::pet_and_extras::KonamiDetector::default(),
+            wallpaper: crate::pet_and_extras::ParallaxWallpaper::default(),
+            wallpaper_path: String::new(),
+            ui_skin: crate::ui_skins::UiSkin::default(),
             show_hw_hud: true,
             hw_hud_top: false,
             custom_cursor: true,
@@ -142,7 +147,6 @@ impl Default for VfxEngine {
             auto_backup_on_launch: true,
             sfx_enabled: true,
             settings_subtab: 0,
-            icicles: crate::icicles::IcicleEngine::default(),
             player_expanded: false,
             vinyl: crate::vinyl_player::VinylPlayerState::default(),
             cursor_style: crate::cursor_fx::CursorStyle::default(),
@@ -190,6 +194,8 @@ impl VfxEngine {
         let bg = ctx.layer_painter(egui::LayerId::background());
         let period = if self.weather_sync { DayPeriod::current() } else { DayPeriod::Day };
         bg.rect_filled(screen_rect, 0.0, period.bg_color());
+        self.wallpaper.load_if_needed(ctx, &self.wallpaper_path);
+        self.wallpaper.paint(ctx, self.mouse_offset);
         let (ac, sc) = (self.accent(), self.secondary());
 
         if self.show_orbs {

@@ -1,5 +1,5 @@
 use crate::api::{self, download_client_by_id, install_fabric_profile, McVersionEntry, ModLoader};
-use crate::auth::{self, Account};
+
 use crate::instances::{self, slugify, Instance};
 use crate::{runner, MadnessLauncher, Tab};
 use eframe::egui;
@@ -21,6 +21,14 @@ impl MadnessLauncher {
     }
 
  pub fn render_play(&mut self, ui: &mut egui::Ui) {
+        let ac_fr = self.vfx.accent();
+        egui::Panel::right("friends_discord_panel")
+            .resizable(false)
+            .default_size(242.0)
+            .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(6, 4)))
+            .show(ui, |ui| {
+                self.vfx.friends.render_discord_sidebar(ui, ac_fr, &mut self.status);
+            });
  let is_busy = self.progress.lock().unwrap_or_else(|e| e.into_inner()).active;
  ui.horizontal(|ui| {
  ui.heading("Главная");
@@ -117,8 +125,9 @@ impl MadnessLauncher {
  }
  });
  }
- }
+ 
 
+    }
  pub fn render_instances(&mut self, ui: &mut egui::Ui) {
  if self.editing_instance.is_some() {
  crate::instances_grid::render_instances_grid(self, ui);
@@ -634,7 +643,7 @@ impl MadnessLauncher {
                         ui.painter().text(ph_rect.center(), egui::Align2::CENTER_CENTER, ch, egui::FontId::proportional(16.0), egui::Color32::from_rgb(160, 175, 195));
                     }
                     ui.add_space(4.0);
-                    ui.vertical(|ui| {
+                    ui.allocate_ui(egui::vec2((ui.available_width() - 246.0).max(320.0), ui.available_height()), |ui| {
                         ui.strong(title);
                         ui.label(egui::RichText::new(desc).weak().small());
                     });
@@ -653,7 +662,7 @@ impl MadnessLauncher {
  pub fn render_logs_screen(&mut self, ui: &mut egui::Ui) {
  let mut run_analysis = false;
  ui.horizontal(|ui| {
- if ui.button("Анализировать последний краш").clicked() { run_analysis = true; }
+ if let Some(ref ai) = self.active_instance() { self.vfx.diary.scan_crash_for_quest(ai); } let ac_d = self.vfx.accent(); self.vfx.diary.render_quest_and_diary(ui, ac_d); ui.add_space(6.0); if ui.button("Анализировать последний краш").clicked() { run_analysis = true; }
  if self.crash_diagnosis.is_some() && ui.button("Скрыть отчёт").clicked() { self.crash_diagnosis = None; }
  });
  if run_analysis {
@@ -779,6 +788,14 @@ impl MadnessLauncher {
  }
 
  pub fn render_launch_screen(&mut self, ui: &mut egui::Ui) {
+        let ac_fr = self.vfx.accent();
+        egui::Panel::right("friends_discord_panel_main")
+            .resizable(false)
+            .default_size(242.0)
+            .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(6, 4)))
+            .show(ui, |ui| {
+                self.vfx.friends.render_discord_sidebar(ui, ac_fr, &mut self.status);
+            });
      let is_busy = self.progress.lock().unwrap_or_else(|e| e.into_inner()).active;
      let act = crate::panorama::render_panorama(ui, &mut self.panorama, &self.instances, self.selected_instance, is_busy, &self.icons, &mut self.vfx);
      match act {

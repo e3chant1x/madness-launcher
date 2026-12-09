@@ -91,3 +91,19 @@ fn push_ipc_activity(p: &PresencePayload) -> std::io::Result<()> {
     if let Some(frame) = encode_frame(1, &act) { f.write_all(&frame)?; }
     Ok(())
 }
+
+pub fn build_rich_status(tab_name: &str, inst_name: Option<&str>, mod_count: usize, playing_track: Option<&str>) -> String {
+    if let Some(tr) = playing_track {
+        return format!("Слушает {} (винил)", tr);
+    }
+    if tab_name == "Graph" {
+        return "Пытается разобраться в зависимостях".to_owned();
+    }
+    if let Some(name) = inst_name {
+        if mod_count >= 150 {
+            return format!("Играет в {} (хардкор, {} модов)", name, mod_count);
+        }
+        return format!("Собирает «{}» ({} модов)", name, mod_count);
+    }
+    "В главном меню Madness Launcher".to_owned()
+}

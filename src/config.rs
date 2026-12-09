@@ -11,7 +11,6 @@ pub const DEFAULT_JVM_DIR: &str = "/usr/lib/jvm";
 pub struct LauncherConfig {
     pub ram_gb: u32,
     pub nvidia_offload: bool,
-    #[serde(default)]
     pub allow_unofficial_ports: bool,
     pub java_path: String,
     pub jvm_dir: String,
@@ -19,24 +18,18 @@ pub struct LauncherConfig {
     pub ms_client_id: String,
     pub default_offline_nick: String,
     pub api_host: String,
- #[serde(default)]
- pub github_token: String,
- #[serde(default)]
- pub theme_idx: usize,
-    #[serde(default = "default_weather")]
+    pub github_token: String,
+    pub theme_idx: usize,
     pub weather_idx: usize,
- #[serde(default = "default_true")]
- pub show_orbs: bool,
- #[serde(default = "default_true")]
- pub show_grid: bool,
- #[serde(default = "default_true")]
- pub show_particles: bool,
- #[serde(default = "default_orb_speed")]
- pub orb_speed: f32,
+    pub ui_skin_idx: usize,
+    pub season_idx: usize,
+    pub wallpaper_path: String,
+    pub music_vol: f32,
+    pub show_orbs: bool,
+    pub show_grid: bool,
+    pub show_particles: bool,
+    pub orb_speed: f32,
 }
-
-fn default_true() -> bool { true }
-fn default_orb_speed() -> f32 { 1.0 }
 
 impl Default for LauncherConfig {
     fn default() -> Self {
@@ -53,13 +46,17 @@ impl Default for LauncherConfig {
             ms_client_id: DEFAULT_MS_CLIENT_ID.to_owned(),
             default_offline_nick: DEFAULT_OFFLINE_NICK.to_owned(),
             api_host: ["api", "modrinth", "com"].join("."),
- github_token: String::new(),
- theme_idx: 0,
+            github_token: String::new(),
+            theme_idx: 0,
             weather_idx: 1,
- show_orbs: true,
- show_grid: true,
- show_particles: true,
- orb_speed: 1.0,
+            ui_skin_idx: 0,
+            season_idx: 0,
+            wallpaper_path: String::new(),
+            music_vol: 0.45,
+            show_orbs: true,
+            show_grid: true,
+            show_particles: true,
+            orb_speed: 1.0,
         }
     }
 }
@@ -90,7 +87,6 @@ impl LauncherConfig {
         }
         let json = serde_json::to_string_pretty(self).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
         fs::write(&path, &json).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
-
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -99,5 +95,3 @@ impl LauncherConfig {
         Ok(())
     }
 }
-
-fn default_weather() -> usize { 1 }

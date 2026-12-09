@@ -24,7 +24,35 @@ pub fn render_settings_panel(app: &mut MadnessLauncher, ui: &mut egui::Ui) {
         match app.vfx.settings_subtab {
             0 => {
                 egui::Frame::group(ui.style()).corner_radius(egui::CornerRadius::same(10)).show(ui, |ui| {
-                    ui.heading("Неоновая тема оформления (14 стилей)");
+                    ui.heading("🎁 Сезонный ивент (праздники)");
+                    ui.horizontal_wrapped(|ui| {
+                        for sv in crate::seasonal::SeasonEvent::ALL {
+                            if ui.selectable_label(app.vfx.season == sv, sv.label()).clicked() {
+                                app.vfx.season = sv;
+                                if sv.resolve() == crate::seasonal::SeasonEvent::NewYear { app.vfx.weather.set_weather(crate::weather::WeatherType::Snow); }
+                                else if sv.resolve() == crate::seasonal::SeasonEvent::Halloween { app.vfx.weather.set_weather(crate::weather::WeatherType::Ash); }
+                            }
+                        }
+                    });
+                    ui.separator();
+                    ui.heading("🎭 Скин интерфейса");
+                    ui.horizontal_wrapped(|ui| {
+                        for sk in crate::ui_skins::UiSkin::ALL {
+                            if ui.selectable_label(app.vfx.ui_skin == sk, sk.label()).clicked() {
+                                app.vfx.ui_skin = sk;
+                                sk.apply(ui.ctx(), ac);
+                                if sk == crate::ui_skins::UiSkin::Minimalism { app.vfx.show_orbs = false; app.vfx.weather.set_weather(crate::weather::WeatherType::None); }
+                            }
+                        }
+                    });
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label("🖼 Обои (3D-параллакс):");
+                        ui.add(egui::TextEdit::singleline(&mut app.vfx.wallpaper_path).hint_text("/путь/к/картинке.png").desired_width(220.0));
+                        if !app.vfx.wallpaper_path.is_empty() && ui.small_button("✖").clicked() { app.vfx.wallpaper_path.clear(); }
+                    });
+                    ui.separator();
+                    ui.heading("Неоновая тема оформления (29 стилей)");
                     ui.add_space(6.0);
                     ui.horizontal_wrapped(|ui| {
                         for tid in crate::vfx::MadnessThemeId::ALL {
@@ -199,26 +227,10 @@ pub fn render_settings_panel(app: &mut MadnessLauncher, ui: &mut egui::Ui) {
 
         ui.add_space(12.0);
         ui.vertical_centered(|ui| {
+            if ui.input(|i| i.pointer.any_released()) { let _ = app.save_all_settings(); }
             if ui.add(egui::Button::new(egui::RichText::new("Сохранить настройки").size(15.0).strong().color(egui::Color32::from_rgb(12, 16, 20))).min_size(egui::vec2(220.0, 38.0)).corner_radius(egui::CornerRadius::same(9)).fill(ac)).clicked() {
-                let cfg = crate::config::LauncherConfig {
-                    allow_unofficial_ports: app.allow_unofficial_ports,
-                    ram_gb: app.ram_gb,
-                    nvidia_offload: app.nvidia_offload,
-                    java_path: app.java_path.clone(),
-                    jvm_dir: app.jvm_dir.clone(),
-                    proxy_url: app.proxy_url.clone(),
-                    ms_client_id: app.ms_client_id.clone(),
-                    default_offline_nick: app.offline_input.clone(),
-                    api_host: app.api_host.clone(),
-                    github_token: app.github_token.clone(),
-                    weather_idx: app.vfx.weather.target.to_idx(),
-                    theme_idx: crate::vfx::MadnessThemeId::ALL.iter().position(|t| *t == app.vfx.theme_id).unwrap_or(0),
-                    show_orbs: app.vfx.show_orbs,
-                    show_grid: app.vfx.show_grid,
-                    show_particles: app.vfx.show_particles,
-                    orb_speed: app.vfx.orb_speed,
-                };
-                app.status = match cfg.save() { Ok(_) => "Настройки сохранены.".to_owned(), Err(e) => format!("Ошибка: {}", e) };
+                
+                app.status = match app.save_all_settings() { Ok(_) => "Настройки сохранены.".to_owned(), Err(e) => format!("Ошибка: {}", e) };
             }
         });
     });

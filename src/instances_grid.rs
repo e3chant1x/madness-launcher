@@ -27,6 +27,10 @@ pub fn render_instances_grid(app: &mut MadnessLauncher, ui: &mut egui::Ui) {
         ui.heading("📦 Мои сборки");
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui.button("🔄 Обновить").clicked() { app.instances = instances::list_instances(); }
+            if ui.button("🎲 Мне повезёт (ДНК)").clicked() {
+                crate::dna_generator::spawn_dna_random_pack(app.api_host.clone(), app.proxy_url.clone(), app.vfx.dna_hardcore, std::sync::Arc::clone(&app.progress));
+            }
+            crate::ios_toggle(ui, &mut app.vfx.dna_hardcore, "💀 Beta");
             if ui.button("📂 Папка сборок").clicked() { let _ = open::that(crate::api::base_dir().join("instances")); }
         });
     });

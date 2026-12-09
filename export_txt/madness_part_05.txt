@@ -1,0 +1,1838 @@
+
+============================================================
+=== FILE: src/social_sync.rs ===
+============================================================
+use crate::api::{client, download_client_by_id, install_fabric_profile};
+use crate::instances::{slugify, Instance};
+use crate::mod_versions::{load_manifest, record_installed_mod, InstalledModMeta, RemoteModVersion};
+use crate::runner::LaunchProgress;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::collections::HashMap;
+use std::fs;
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct SharedModRef { pub pid: String, pub vid: String, pub title: String, pub fname: String }
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct SharedPackSnapshot {
+    pub name: String, pub mc: String, pub loader: String, pub fabric: Option<String>,
+    pub mods: Vec<SharedModRef>,
+    #[serde(default)] pub configs: HashMap<String, String>,
+}
+
+pub fn encode_share_code(inst: &Instance) -> Result<String, String> {
+    let mods = load_manifest(&inst.dir()).into_values()
+        .filter(|m| !m.project_id.is_empty() && !m.version_id.is_empty())
+        .map(|m| SharedModRef { pid: m.project_id, vid: m.version_id, title: m.title, fname: m.filename }).collect();
+    let snap = SharedPackSnapshot { name: inst.name.clone(), mc: inst.mc_version.clone(), loader: inst.loader_name.clone(), fabric: inst.fabric_version.clone(), mods, configs: HashMap::new() };
+    let hex: String = serde_json::to_vec(&snap).map_err(|e| e.to_string())?.iter().map(|b| format!("{:02x}", b)).collect();
+    Ok(format!("MDNS2:{}", hex))
+}
+
+pub fn decode_share_code(code: &str) -> Result<SharedPackSnapshot, String> {
+    let clean = code.trim().strip_prefix("MDNS2:").ok_or("Ожидается префикс MDNS2:")?;
+    if clean.len() % 2 != 0 { return Err("Повреждённый код".to_owned()); }
+    let mut bytes = Vec::with_capacity(clean.len() / 2);
+    for i in (0..clean.len()).step_by(2) { bytes.push(u8::from_str_radix(&clean[i..i + 2], 16).map_err(|_| "Некорректный hex".to_owned())?); }
+    serde_json::from_slice(&bytes).map_err(|e| e.to_string())
+}
+
+pub fn spawn_import_from_snapshot(snap: SharedPackSnapshot, api_host: String, proxy_url: String, prog: Arc<Mutex<LaunchProgress>>) {
+    thread::spawn(move || {
+        let res = import_snapshot_blocking(&snap, &api_host, &proxy_url, &prog);
+        if let Ok(mut p) = prog.lock() { p.active = false; p.message = res.unwrap_or_else(|e| format!("Ошибка импорта: {}", e)); }
+    });
+}
+
+fn import_snapshot_blocking(snap: &SharedPackSnapshot, api_host: &str, proxy_url: &str, prog: &Arc<Mutex<LaunchProgress>>) -> Result<String, String> {
+    let inst = Instance { id: slugify(&snap.name), name: snap.name.clone(), mc_version: snap.mc.clone(), loader_name: snap.loader.clone(), fabric_version: snap.fabric.clone(), ram_gb: None, jvm_args: String::new() };
+    inst.save()?;
+    let (inst_dir, mods_dir) = (inst.dir(), inst.dir().join("mods"));
+    for (rel_cfg, content) in &snap.configs {
+        if !rel_cfg.contains("..") {
+            let target = inst_dir.join("config").join(rel_cfg);
+            if let Some(p) = target.parent() { let _ = fs::create_dir_all(p); }
+            let _ = fs::write(target, content);
+        }
+    }
+    let _ = download_client_by_id(&snap.mc, proxy_url);
+    if let Some(ref fl) = snap.fabric { let _ = install_fabric_profile(&snap.mc, fl, proxy_url); }
+    let base = format!("https://{}", api_host.trim().trim_start_matches("https://").trim_end_matches('/'));
+    let http = client(proxy_url)?;
+    let mut linked_cnt = 0usize;
+    for (idx, m) in snap.mods.iter().enumerate() {
+        if let Ok(mut p) = prog.lock() { p.done = idx + 1; p.message = format!("CAS: {} ({}/{})", m.title, idx + 1, snap.mods.len()); }
+        let Ok(resp) = http.get(format!("{}/v2/version/{}", base, m.vid)).send() else { continue; };
+        let Ok(ver) = resp.json::<RemoteModVersion>() else { continue; };
+        let Some(file) = ver.files.iter().find(|f| f.primary).or(ver.files.first()) else { continue; };
+        if let Ok((_, linked)) = crate::cas::install_mod_via_cas(&file.url, &file.filename, file.hashes.get("sha512").map(String::as_str), file.hashes.get("sha1").map(String::as_str), proxy_url, &mods_dir) {
+            if linked { linked_cnt += 1; }
+            record_installed_mod(&inst_dir, InstalledModMeta { project_id: m.pid.clone(), title: m.title.clone(), version_id: ver.id, version_number: ver.version_number, filename: file.filename.clone() });
+        }
+    }
+    Ok(format!("Сборка «{}» развёрнута ({} модов, {} из CAS)!", snap.name, snap.mods.len(), linked_cnt))
+}
+
+pub fn cloud_push_github_gist(token: &str, proxy_url: &str, instances: &[Instance]) -> Result<String, String> {
+    let tok = token.trim();
+    if tok.is_empty() { return Err("Укажите GitHub Token (право gist).".to_owned()); }
+    let mut snaps = Vec::new();
+    for inst in instances {
+        let mods = load_manifest(&inst.dir()).into_values().filter(|m| !m.project_id.is_empty()).map(|m| SharedModRef { pid: m.project_id, vid: m.version_id, title: m.title, fname: m.filename }).collect();
+        let mut configs = HashMap::new();
+        if let Ok(entries) = fs::read_dir(inst.dir().join("config")) {
+            for e in entries.flatten().take(30) {
+                let p = e.path();
+                if p.is_file() && p.metadata().map(|m| m.len() < 65_536).unwrap_or(false) {
+                    if let Ok(txt) = fs::read_to_string(&p) { configs.insert(e.file_name().to_string_lossy().into_owned(), txt); }
+                }
+            }
+        }
+        snaps.push(SharedPackSnapshot { name: inst.name.clone(), mc: inst.mc_version.clone(), loader: inst.loader_name.clone(), fabric: inst.fabric_version.clone(), mods, configs });
+    }
+    let http = client(proxy_url)?;
+    let gh_api = "https://github.com";
+    let list: serde_json::Value = http.get(gh_api).bearer_auth(tok).header("Accept", "application/vnd.github+json").send().map_err(|e| e.to_string())?.json().map_err(|e| e.to_string())?;
+    let existing = list.as_array().and_then(|arr| arr.iter().find_map(|g| g["files"].get("madness-launcher-sync.json").and(g["id"].as_str())));
+    let body = json!({ "description": "Madness Launcher v2.0 Cloud Sync", "public": false, "files": { "madness-launcher-sync.json": { "content": serde_json::to_string_pretty(&snaps).map_err(|e| e.to_string())? } } });
+    let req = if let Some(gid) = existing { http.patch(format!("{}/{}", gh_api, gid)) } else { http.post(gh_api) };
+    let resp = req.bearer_auth(tok).header("Accept", "application/vnd.github+json").json(&body).send().map_err(|e| e.to_string())?;
+    if !resp.status().is_success() { return Err(format!("GitHub HTTP {}", resp.status())); }
+    Ok(format!("Выгружено {} сборок в GitHub Gist.", snaps.len()))
+}
+
+pub fn cloud_pull_github_gist(token: &str, proxy_url: &str) -> Result<Vec<SharedPackSnapshot>, String> {
+    let tok = token.trim();
+    if tok.is_empty() { return Err("Укажите GitHub Token.".to_owned()); }
+    let http = client(proxy_url)?;
+    let gh_api = "https://github.com";
+    let list: serde_json::Value = http.get(gh_api).bearer_auth(tok).header("Accept", "application/vnd.github+json").send().map_err(|e| e.to_string())?.json().map_err(|e| e.to_string())?;
+    let gid = list.as_array().and_then(|arr| arr.iter().find_map(|g| g["files"].get("madness-launcher-sync.json").and(g["id"].as_str()))).ok_or("Gist не найден")?;
+    let detail: serde_json::Value = http.get(format!("{}/{}", gh_api, gid)).bearer_auth(tok).header("Accept", "application/vnd.github+json").send().map_err(|e| e.to_string())?.json().map_err(|e| e.to_string())?;
+    let content = detail["files"]["madness-launcher-sync.json"]["content"].as_str().ok_or("Пустой Gist")?;
+    serde_json::from_str(content).map_err(|e| e.to_string())
+}
+
+
+============================================================
+=== FILE: src/ui.rs ===
+============================================================
+use crate::api::{self, download_client_by_id, install_fabric_profile, McVersionEntry, ModLoader};
+
+use crate::instances::{self, slugify, Instance};
+use crate::{runner, MadnessLauncher, Tab};
+use eframe::egui;
+use std::sync::Arc;
+
+impl MadnessLauncher {
+ pub fn active_instance(&self) -> Option<Instance> {
+ self.instances.get(self.selected_instance).cloned()
+ }
+
+    pub fn launch_instance(&mut self, inst: &Instance, prefix: &str) {
+        let ram = inst.ram_gb.unwrap_or(self.ram_gb);
+        {
+            let mut p = self.progress.lock().unwrap_or_else(|e| e.into_inner());
+            p.active = true; p.done = 0; p.total = 0;
+            p.message = format!("{} «{}»...", prefix, inst.name);
+        }
+        runner::launch_game_async(inst.mc_version.clone(), inst.mod_loader(), inst.fabric_version.clone(), self.account.clone(), ram, inst.jvm_args.clone(), self.proxy_url.clone(), self.java_path.clone(), inst.dir(), Arc::clone(&self.progress), Arc::clone(&self.logs));
+    }
+
+ pub fn render_play(&mut self, ui: &mut egui::Ui) {
+        let ac_fr = self.vfx.accent();
+        egui::Panel::right("friends_discord_panel")
+            .resizable(false)
+            .default_size(242.0)
+            .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(6, 4)))
+            .show_inside(ui, |ui| {
+                self.vfx.friends.render_discord_sidebar(ui, ac_fr, &mut self.status);
+            });
+ let is_busy = self.progress.lock().unwrap_or_else(|e| e.into_inner()).active;
+ ui.horizontal(|ui| {
+ ui.heading("Главная");
+ ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+ if ui.button("+ Новая сборка").clicked() {
+ self.tab = Tab::Instances;
+ }
+ ui.colored_label(egui::Color32::from_rgb(130, 255, 180), egui::RichText::new(&self.cas_saved_label).small().strong())
+ .on_hover_text("Жёсткие ссылки Content-Addressable Storage: общие моды хранятся на диске в одном экземпляре.");
+ });
+ });
+ ui.add_space(10.0);
+
+ if self.instances.is_empty() {
+ egui::Frame::group(ui.style()).corner_radius(egui::CornerRadius::same(12)).show(ui, |ui| {
+ ui.add_space(16.0);
+ ui.vertical_centered(|ui| {
+ ui.heading("Нет ни одной сборки");
+ ui.add_space(6.0);
+ ui.label("Создайте сборку с нуля или скачайте готовый модпак.");
+ ui.add_space(12.0);
+ ui.horizontal(|ui| {
+ if ui.button("Создать сборку").clicked() { self.tab = Tab::Instances; }
+ if ui.button("Каталог модпаков").clicked() { self.tab = Tab::Modpacks; }
+ });
+ });
+ ui.add_space(16.0);
+ });
+ return;
+ }
+
+ let list_snap = std::mem::take(&mut self.instances);
+ egui::ScrollArea::vertical().max_height(310.0).show(ui, |ui| {
+ for (idx, inst) in list_snap.iter().enumerate() {
+ let is_sel = idx == self.selected_instance;
+ let icon_info = self.icons.local_icon_and_color(ui.ctx(), &inst.icon_path());
+ let dom_col = icon_info.as_ref().and_then(|(_, c)| *c);
+ let mut card_frame = egui::Frame::group(ui.style()).corner_radius(egui::CornerRadius::same(10));
+ if let Some(c) = dom_col {
+     let width = if is_sel { 2.2 } else { 1.5 };
+     card_frame = card_frame
+         .stroke(egui::Stroke::new(width, c))
+         .fill(egui::Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), if is_sel { 24 } else { 14 }));
+ } else if is_sel {
+     let ac = self.vfx.accent();
+     card_frame = card_frame
+         .stroke(egui::Stroke::new(2.0, ac))
+         .fill(egui::Color32::from_rgba_unmultiplied(ac.r(), ac.g(), ac.b(), 20));
+ }
+ card_frame.show(ui, |ui| {
+ ui.horizontal(|ui| {
+ if let Some((src, _)) = icon_info {
+     ui.add(egui::Image::new(src).fit_to_exact_size(egui::vec2(36.0, 36.0)).corner_radius(8.0));
+ } else {
+     let (ph_rect, _) = ui.allocate_exact_size(egui::vec2(36.0, 36.0), egui::Sense::hover());
+     ui.painter().rect_filled(ph_rect, 8.0, egui::Color32::from_rgb(38, 44, 56));
+     let ch = inst.name.chars().next().unwrap_or('M').to_uppercase().to_string();
+     ui.painter().text(ph_rect.center(), egui::Align2::CENTER_CENTER, ch, egui::FontId::proportional(16.0), egui::Color32::from_rgb(160, 175, 195));
+ }
+ ui.add_space(4.0);
+ if ui.selectable_label(is_sel, egui::RichText::new(&inst.name).size(16.0).strong()).clicked() {
+ self.selected_instance = idx;
+ }
+ ui.label(egui::RichText::new(format!("• MC {} • {}", inst.mc_version, inst.loader_name)).weak());
+ ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+ if ui.small_button("Настроить").clicked() {
+ self.selected_instance = idx;
+ self.editing_instance = Some(idx);
+ self.tab = Tab::Instances;
+ }
+ });
+ });
+ });
+ ui.add_space(6.0);
+ }
+ });
+
+ ui.add_space(14.0);
+ if let Some(inst) = self.active_instance() {
+ let play_btn = egui::Button::new(egui::RichText::new(format!("ИГРАТЬ • {}", inst.name)).size(16.0).strong().color(egui::Color32::from_rgb(12, 16, 20)))
+ .min_size(egui::vec2(260.0, 44.0))
+ .corner_radius(egui::CornerRadius::same(10))
+ .fill(self.active_instance().and_then(|i| self.icons.local_icon_and_color(ui.ctx(), &i.icon_path())).and_then(|(_, c)| c).unwrap_or_else(|| self.vfx.accent()));
+
+ ui.horizontal(|ui| {
+ if ui.add_enabled(!is_busy, play_btn).clicked() {
+ self.launch_instance(&inst, "Запуск сборки");
+ }
+ let quick_btn = egui::Button::new(egui::RichText::new("⚡ Быстрый старт").size(15.0).strong())
+ .min_size(egui::vec2(165.0, 44.0))
+ .corner_radius(egui::CornerRadius::same(10));
+ if ui.add_enabled(!is_busy, quick_btn).on_hover_text("Мгновенный запуск последней активной сборки в 1 клик").clicked() {
+ self.launch_instance(&inst, "⚡ Быстрый старт");
+ }
+ });
+ }
+ 
+
+    }
+ pub fn render_instances(&mut self, ui: &mut egui::Ui) {
+ if self.editing_instance.is_some() {
+ crate::instances_grid::render_instances_grid(self, ui);
+ return;
+ }
+ crate::instances_grid::render_instances_grid(self, ui);
+ ui.add_space(10.0);
+ let ac_c = self.vfx.accent();
+ crate::ui_style::card(ui, ac_c, |ui| {
+ ui.horizontal(|ui| {
+ ui.heading(egui::RichText::new("✨ Создать новую сборку").color(ac_c));
+ ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+ if crate::ios_toggle(ui, &mut self.only_releases, "Только релизы").changed() { self.selected_idx = 0; self.refresh_fabric(); }
+ });
+ });
+ ui.add_space(8.0);
+ ui.horizontal(|ui| {
+ ui.label("Название:");
+ ui.add(egui::TextEdit::singleline(&mut self.new_inst_name).hint_text("Моя сборка...").desired_width(220.0));
+ });
+ ui.add_space(4.0);
+ let filtered: Vec<McVersionEntry> = self.mc_versions.iter().filter(|v| !self.only_releases || v.ver_type == "release").cloned().collect();
+ let mc_label = filtered.get(self.selected_idx).map(|v| v.id.clone()).unwrap_or_default();
+ let prev = self.selected_idx;
+ egui::ComboBox::from_label("Версия MC").selected_text(&mc_label).show_ui(ui, |ui| {
+ for (i, v) in filtered.iter().enumerate() { ui.selectable_value(&mut self.selected_idx, i, &v.id); }
+ });
+ if prev != self.selected_idx { self.refresh_fabric(); }
+ ui.horizontal(|ui| {
+ ui.label("Загрузчик:");
+ for ld in [ModLoader::Vanilla, ModLoader::Fabric, ModLoader::NeoForge] {
+ if ui.selectable_value(&mut self.loader, ld, ld.label()).clicked() { self.refresh_fabric(); }
+ }
+ if self.loader == ModLoader::Fabric {
+ let fl_label = self.fabric_loaders.get(self.fabric_idx).map(|f| f.loader.version.clone()).unwrap_or_else(|| "Нет".to_owned());
+ egui::ComboBox::from_id_salt("fl_combo").selected_text(fl_label).show_ui(ui, |ui| {
+ for (i, f) in self.fabric_loaders.iter().enumerate() { ui.selectable_value(&mut self.fabric_idx, i, &f.loader.version); }
+ });
+ }
+ });
+ if ui.button("Создать и скачать ядро сборки").clicked() {
+ if let Some(mc) = self.current_mc() {
+ let fver = if self.loader == ModLoader::Fabric { self.fabric_loaders.get(self.fabric_idx).map(|f| f.loader.version.clone()) } else { None };
+ let inst = Instance { id: slugify(&self.new_inst_name), name: self.new_inst_name.trim().to_owned(), mc_version: mc.id.clone(), loader_name: self.loader.label().to_owned(), fabric_version: fver.clone(), ram_gb: None, jvm_args: String::new() };
+ if inst.save().is_ok() {
+ self.instances = instances::list_instances();
+ self.tab = Tab::Play;
+ let prog_c = Arc::clone(&self.progress);
+ let px_c = self.proxy_url.clone();
+ let name_c = inst.name.clone();
+ {
+ let mut p = prog_c.lock().unwrap_or_else(|e| e.into_inner());
+ p.active = true; p.done = 0; p.total = 0;
+ p.message = format!("Скачивание ядра для «{}»...", name_c);
+ }
+ std::thread::spawn(move || {
+ let res = api::download_client(&mc, &px_c).and_then(|mut msg| {
+ if let Some(ref fl) = fver {
+ let fm = api::install_fabric_profile(&mc.id, fl, &px_c)?;
+ msg = format!("{} + {}", msg, fm);
+ }
+ Ok(format!("Сборка «{}» готова! ({})", name_c, msg))
+ });
+ if let Ok(mut p) = prog_c.lock() {
+ p.active = false;
+ p.message = match res { Ok(m) => m, Err(e) => format!("Ошибка ядра: {}", e) };
+ }
+ });
+ }
+ }
+ }
+ });
+ }
+
+ pub fn render_instance_editor(&mut self, ui: &mut egui::Ui, idx: usize) {
+ let mut inst = self.instances[idx].clone();
+ ui.horizontal(|ui| {
+ if ui.button("← Назад к сборкам").clicked() {
+ self.editing_instance = None;
+ return;
+ }
+ ui.heading(format!("Настройка сборки: {}", inst.name));
+ });
+ ui.add_space(8.0);
+
+ egui::Frame::group(ui.style()).corner_radius(egui::CornerRadius::same(10)).show(ui, |ui| {
+ ui.horizontal(|ui| {
+ ui.label("Название:");
+ ui.add(egui::TextEdit::singleline(&mut inst.name).desired_width(240.0));
+ if ui.button("Открыть папку").clicked() {
+ let _ = open::that(inst.dir());
+ }
+ });
+ ui.add_space(6.0);
+ ui.horizontal(|ui| {
+ ui.label("Иконка сборки (путь PNG/JPG/WEBP):");
+ ui.add(egui::TextEdit::singleline(&mut self.inst_icon_input).hint_text("/home/.../icon.png").desired_width(220.0));
+ if ui.button("Установить").clicked() {
+     let src_p = std::path::Path::new(self.inst_icon_input.trim());
+     if src_p.is_file() {
+         let _ = std::fs::create_dir_all(inst.dir());
+         if std::fs::copy(src_p, inst.icon_path()).is_ok() {
+             self.icons.invalidate_local(ui.ctx(), &inst.icon_path());
+             self.status = "Иконка сборки обновлена.".to_owned();
+         }
+     } else {
+         self.status = "Ошибка: файл картинки не найден по указанному пути.".to_owned();
+     }
+ }
+ if inst.icon_path().is_file() && ui.button("Сбросить").clicked() {
+     let _ = std::fs::remove_file(inst.icon_path());
+     self.icons.invalidate_local(ui.ctx(), &inst.icon_path());
+     self.status = "Иконка сборки сброшена.".to_owned();
+ }
+ });
+ ui.add_space(6.0);
+ ui.horizontal(|ui| {
+ if ui.button("Моды сборки").clicked() {
+ self.tab = Tab::InstMods;
+ }
+ if ui.button("Добавить моды из Modrinth").clicked() {
+ self.tab = Tab::Mods;
+ }
+ ui.add(egui::TextEdit::singleline(&mut self.mrpack_ver_input).hint_text("1.0.0").desired_width(64.0));
+ if ui.button("Экспортировать .mrpack").clicked() {
+ match crate::mrpack_export::export_instance_mrpack(&inst, &self.mrpack_ver_input) {
+ Ok(p) => {
+ if let Some(parent) = p.parent() { let _ = open::that(parent); }
+ self.status = format!("Сборка экспортирована: {}", p.display());
+ }
+ Err(e) => self.status = format!("Ошибка экспорта: {}", e),
+ }
+ }
+ });
+ ui.add_space(8.0);
+
+ let mut use_custom_ram = inst.ram_gb.is_some();
+ if crate::ios_toggle(ui, &mut use_custom_ram, "Индивидуальная память ОЗУ для этой сборки").changed() {
+     inst.ram_gb = if use_custom_ram { Some(self.ram_gb) } else { None };
+     self.instances[idx] = inst.clone();
+     let _ = inst.save();
+ }
+ if let Some(ref mut r) = inst.ram_gb {
+     if ui.add(egui::Slider::new(r, 2..=12).text("ОЗУ сборки (ГБ)")).changed() {
+         self.instances[idx].ram_gb = Some(*r);
+         let _ = self.instances[idx].save();
+     }
+ }
+
+ ui.add_space(6.0);
+ ui.horizontal(|ui| {
+ ui.label("Флаги JVM:");
+ ui.add(egui::TextEdit::singleline(&mut inst.jvm_args).hint_text("-XX:+UseG1GC").desired_width(340.0));
+ });
+ });
+
+ ui.add_space(8.0);
+ let ac_j = self.vfx.accent();
+ ui.columns(2, |cols| {
+ {
+ let ui = &mut cols[0];
+ egui::Frame::group(ui.style()).corner_radius(egui::CornerRadius::same(10)).show(ui, |ui| {
+ ui.strong("Версия ядра и загрузчика");
+ let filtered: Vec<McVersionEntry> = self.mc_versions.iter().filter(|v| !self.only_releases || v.ver_type == "release").cloned().collect();
+ let mc_label = filtered.get(self.selected_idx).map(|v| v.id.clone()).unwrap_or_else(|| inst.mc_version.clone());
+ let prev = self.selected_idx;
+ egui::ComboBox::from_label("Версия MC").selected_text(&mc_label).show_ui(ui, |ui| {
+ for (i, v) in filtered.iter().enumerate() {
+ ui.selectable_value(&mut self.selected_idx, i, &v.id);
+ }
+ });
+ if prev != self.selected_idx {
+ self.refresh_fabric();
+ }
+
+ ui.horizontal(|ui| {
+ ui.label("Загрузчик:");
+ for ld in [ModLoader::Vanilla, ModLoader::Fabric, ModLoader::NeoForge] {
+ if ui.selectable_value(&mut self.loader, ld, ld.label()).clicked() {
+ self.refresh_fabric();
+ }
+ }
+ });
+ if self.loader == ModLoader::Fabric {
+ let fl_label = self.fabric_loaders.get(self.fabric_idx).map(|f| f.loader.version.clone()).unwrap_or_else(|| "Нет".to_owned());
+ egui::ComboBox::from_id_salt("edit_fl_combo").selected_text(fl_label).show_ui(ui, |ui| {
+ for (i, f) in self.fabric_loaders.iter().enumerate() {
+ ui.selectable_value(&mut self.fabric_idx, i, &f.loader.version);
+ }
+ });
+ }
+ });
+
+ let has_mods = std::fs::read_dir(inst.dir().join("mods"))
+ .map(|rd| rd.flatten().any(|e| e.file_name().to_string_lossy().ends_with(".jar")))
+ .unwrap_or(false);
+ let ver_changed = self.current_mc().map(|m| m.id != inst.mc_version).unwrap_or(false);
+ if has_mods && ver_changed {
+ ui.add_space(6.0);
+ ui.colored_label(
+ egui::Color32::from_rgb(255, 200, 70),
+ "Моды могут не работать, обновите их вручную во вкладке « Моды сборки».",
+ );
+ }
+
+ ui.add_space(10.0);
+ if ui.add(egui::Button::new(egui::RichText::new("Сохранить настройки сборки").strong()).fill(self.vfx.accent())).clicked() {
+ if let Some(mc) = self.current_mc() {
+ inst.mc_version = mc.id.clone();
+ inst.loader_name = self.loader.label().to_owned();
+ inst.fabric_version = if self.loader == ModLoader::Fabric {
+ self.fabric_loaders.get(self.fabric_idx).map(|f| f.loader.version.clone())
+ } else {
+ None
+ };
+ let prog_e = Arc::clone(&self.progress);
+ let px_e = self.proxy_url.clone();
+ let mc_e = inst.mc_version.clone();
+ let fl_e = inst.fabric_version.clone();
+ {
+ let mut p = prog_e.lock().unwrap_or_else(|e| e.into_inner());
+ p.active = true; p.done = 0; p.total = 0;
+ p.message = format!("Обновление ядра MC {}...", mc_e);
+ }
+ std::thread::spawn(move || {
+ let res = download_client_by_id(&mc_e, &px_e).and_then(|mut msg| {
+ if let Some(ref fl) = fl_e {
+ let fm = install_fabric_profile(&mc_e, fl, &px_e)?;
+ msg = format!("{} + {}", msg, fm);
+ }
+ Ok(format!("Ядро обновлено: {}", msg))
+ });
+ if let Ok(mut p) = prog_e.lock() {
+ p.active = false;
+ p.message = match res { Ok(m) => m, Err(e) => format!("Ошибка ядра: {}", e) };
+ }
+ });
+ }
+ if let Err(e) = inst.save() {
+ self.status = format!("Ошибка сохранения: {}", e);
+ } else {
+ self.instances[idx] = inst;
+ self.status = "Настройки сборки сохранены!".to_owned();
+ self.editing_instance = None;
+ }
+ }
+ }
+ {
+ crate::java_panel::render_java_sidebar(&mut cols[1], &mut self.java_path, &self.java_installer, &self.proxy_url, &mut self.status, ac_j);
+ }
+ });
+ }
+
+ pub fn render_inst_mods(&mut self, ui: &mut egui::Ui) {
+ let Some(inst) = self.active_instance() else {
+ ui.label("Сначала выбери сборку во вкладке « Играть»!");
+ return;
+ };
+ let ac = self.vfx.accent();
+ egui::Frame::group(ui.style())
+     .fill(egui::Color32::from_rgb(18, 22, 30))
+     .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(ac.r(), ac.g(), ac.b(), 75)))
+     .corner_radius(egui::CornerRadius::same(10))
+     .show(ui, |ui| {
+         ui.horizontal(|ui| {
+             ui.heading(format!("Моды сборки: {}", inst.name));
+             ui.colored_label(ac, egui::RichText::new(format!("MC {} • {}", inst.mc_version, inst.loader_name)).strong());
+             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                 if ui.small_button("📂 Папка mods").clicked() {
+                     let d = inst.dir().join("mods");
+                     let _ = std::fs::create_dir_all(&d);
+                     let _ = open::that(d);
+                 }
+             });
+         });
+     });
+ ui.add_space(4.0);
+ let manifest = crate::mod_versions::load_manifest(&inst.dir());
+
+ let mut files: Vec<_> = std::fs::read_dir(inst.dir().join("mods"))
+ .into_iter()
+ .flatten()
+ .flatten()
+ .filter(|e| {
+ let n = e.file_name().to_string_lossy().into_owned();
+ n.ends_with(".jar") || n.ends_with(".jar.disabled")
+ })
+ .collect();
+ files.sort_by_key(|e| e.file_name());
+ let mut state_sig = format!("{}:{}:", inst.id, files.len());
+ for f in &files {
+     state_sig.push_str(&f.file_name().to_string_lossy());
+     state_sig.push(';');
+ }
+ if self.inst_conflicts_key != state_sig {
+     self.inst_conflicts = crate::conflict_solver::analyze_instance_mods(&inst.dir(), &inst.mc_version);
+     self.inst_conflicts_key = state_sig;
+ }
+
+ let (upd_busy, upd_list) = {
+     let mut ust = self.mod_updater.lock().unwrap_or_else(|e| e.into_inner());
+     if let Some(msg) = ust.status.take() {
+         self.status = msg;
+         self.inst_conflicts_key.clear();
+     }
+     (ust.busy, ust.updates.clone())
+ };
+ if upd_busy { ui.ctx().request_repaint(); }
+
+ ui.horizontal(|ui| {
+     ui.label(format!("Всего файлов: {} (Modrinth: {})", files.len(), manifest.len()));
+     if ui.small_button("Пересчитать граф").clicked() {
+         self.inst_conflicts_key.clear();
+     }
+     if ui.add_enabled(!upd_busy, egui::Button::new("Проверить обновления").small()).clicked() {
+         crate::mod_updater::spawn_check_updates(Arc::clone(&self.mod_updater), self.api_host.clone(), inst.clone(), self.proxy_url.clone());
+     }
+     if !upd_list.is_empty() && ui.add_enabled(!upd_busy, egui::Button::new(egui::RichText::new(format!("Обновить все ({})", upd_list.len())).strong().color(egui::Color32::from_rgb(12, 16, 20))).fill(self.vfx.accent()).small()).clicked() {
+         crate::mod_updater::spawn_apply_all_updates(Arc::clone(&self.mod_updater), inst.clone(), upd_list.clone(), self.proxy_url.clone());
+     }
+     if upd_busy { ui.spinner(); }
+ });
+ if !upd_list.is_empty() {
+     let preview: Vec<String> = upd_list.iter().take(6).map(|u| format!("{} ({} -> {})", u.title, u.current_ver, u.new_version.version_number)).collect();
+     ui.colored_label(egui::Color32::from_rgb(130, 255, 180), format!("Доступны обновления: {}", preview.join(", ")));
+ }
+
+ if self.inst_conflicts.is_empty() {
+     ui.colored_label(self.vfx.accent(), "Граф зависимостей чист: конфликтов версий и циклов не обнаружено.");
+ } else {
+     for c in self.inst_conflicts.clone() {
+         egui::Frame::group(ui.style())
+             .fill(egui::Color32::from_rgba_unmultiplied(190, 45, 45, 38))
+             .stroke(egui::Stroke::new(1.5, egui::Color32::from_rgb(240, 85, 85)))
+             .corner_radius(egui::CornerRadius::same(9))
+             .show(ui, |ui| {
+                 ui.colored_label(egui::Color32::from_rgb(255, 115, 115), egui::RichText::new(&c.summary).strong());
+                 ui.label(egui::RichText::new(&c.detail).small());
+                 ui.add_space(4.0);
+                 ui.horizontal(|ui| {
+                     if ui.small_button(format!("Отключить «{}»", c.culprit_name)).clicked() {
+                         let src_p = inst.dir().join("mods").join(&c.culprit_filename);
+                         let dst_p = inst.dir().join("mods").join(format!("{}.disabled", c.culprit_filename));
+                         if std::fs::rename(&src_p, &dst_p).is_ok() {
+                             self.inst_conflicts_key.clear();
+                             self.status = format!("Мод «{}» отключён (.disabled).", c.culprit_name);
+                         }
+                     }
+                     if ui.small_button(format!("Удалить «{}»", c.culprit_name)).clicked() {
+                         let src_p = inst.dir().join("mods").join(&c.culprit_filename);
+                         if std::fs::remove_file(&src_p).is_ok() {
+                             let _ = crate::cas::gc_unreferenced_blobs();
+                             let mut m = crate::mod_versions::load_manifest(&inst.dir());
+                             m.remove(&c.culprit_filename);
+                             let _ = crate::mod_versions::save_manifest(&inst.dir(), &m);
+                             self.inst_conflicts_key.clear();
+                             self.status = format!("Мод «{}» удалён.", c.culprit_name);
+                         }
+                     }
+                     if ui.small_button(format!("Подобрать «{}» в Modrinth", c.target_mod_id)).clicked() {
+                         self.search_query = c.target_mod_id.clone();
+                         self.tab = Tab::Mods;
+                         self.status = format!("Открыт поиск «{}» для разрешения конфликта.", c.target_mod_id);
+                     }
+                 });
+             });
+         ui.add_space(4.0);
+     }
+ }
+ ui.separator();
+
+ egui::ScrollArea::vertical().show(ui, |ui| {
+ for entry in files {
+ let path = entry.path();
+ let name = entry.file_name().to_string_lossy().into_owned();
+ let enabled = name.ends_with(".jar");
+ let clean_name = name.trim_end_matches(".disabled").to_owned();
+
+ crate::ui_style::card(ui, ac, |ui| {
+ ui.horizontal(|ui| {
+ let display = if let Some(meta) = manifest.get(&clean_name) {
+ format!("{} [v: {}]", clean_name, meta.version_number)
+ } else {
+ clean_name.clone()
+ };
+ ui.label(if enabled {
+ egui::RichText::new(&display)
+ } else {
+ egui::RichText::new(format!("{} (откл.)", display)).weak()
+ });
+
+ ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+ if ui.small_button("").on_hover_text("Удалить файл").clicked() {
+ let _ = std::fs::remove_file(&path);
+ let mut mf = crate::mod_versions::load_manifest(&inst.dir());
+ if mf.remove(&clean_name).is_some() {
+ let _ = crate::mod_versions::save_manifest(&inst.dir(), &mf);
+ }
+ }
+ if ui.small_button(if enabled { "Выкл"} else { "Вкл"}).clicked() {
+ let np = if enabled {
+ path.with_extension("jar.disabled")
+ } else {
+ path.with_file_name(&clean_name)
+ };
+ let _ = std::fs::rename(&path, np);
+ }
+
+ if let Some(meta) = manifest.get(&clean_name).cloned() {
+ let cache_key = format!("{}:{}:{}", meta.project_id, inst.mc_version, inst.loader_name);
+ if let Some(ver_list) = self.mod_versions_cache.get(&cache_key).cloned() {
+ let combo_id = format!("ver_{}", clean_name);
+ egui::ComboBox::from_id_salt(combo_id)
+ .selected_text(format!("{}", meta.version_number))
+ .width(130.0)
+ .show_ui(ui, |ui| {
+ for rv in &ver_list {
+ let is_cur = rv.id == meta.version_id;
+ let lbl = format!("{} ({})", rv.version_number, rv.name);
+ if ui.selectable_label(is_cur, lbl).clicked() && !is_cur {
+ self.status = match crate::mod_versions::switch_mod_version(
+ &inst,
+ &clean_name,
+ &meta.project_id,
+ &meta.title,
+ rv,
+ &self.proxy_url,
+ ) {
+ Ok(msg) => msg,
+ Err(e) => format!("{}", e),
+ };
+ }
+ }
+ });
+ } else if ui.small_button("Версии").on_hover_text("Загрузить список версий с Modrinth").clicked() {
+ match crate::mod_versions::fetch_compatible_versions(
+ &self.api_host,
+ &meta.project_id,
+ &inst.mc_version,
+ inst.mod_loader(),
+ &self.proxy_url,
+ ) {
+ Ok(list) => {
+ self.status = format!("Загружено версий для «{}»: {}", meta.title, list.len());
+ self.mod_versions_cache.insert(cache_key, list);
+ }
+ Err(e) => self.status = format!("{}", e),
+ }
+ }
+ }
+ });
+ });
+ });
+ ui.add_space(6.0);
+ }
+ });
+ }
+
+ pub fn render_settings(&mut self, ui: &mut egui::Ui) {
+     crate::settings_ui::render_settings_panel(self, ui);
+ }
+
+ pub fn render_unofficial_ports(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Неофициальные порты и сторонние каталоги");
+        ui.add_space(8.0);
+        egui::Frame::group(ui.style())
+            .fill(egui::Color32::from_rgba_unmultiplied(180, 35, 35, 45))
+            .stroke(egui::Stroke::new(1.5, egui::Color32::from_rgb(235, 75, 75)))
+            .corner_radius(egui::CornerRadius::same(10))
+            .show(ui, |ui| {
+                ui.colored_label(egui::Color32::from_rgb(255, 110, 110), egui::RichText::new("ВНИМАНИЕ: Это неофициальные порты и непроверенные источники.").strong());
+                ui.label("Лаунчер не скачивает файлы с этих сайтов напрямую. Авторы Madness Launcher не несут ответственности за возможный вред, вирусы или краши сборки. Скачивайте в браузере и переносите в папку mods на свой страх и риск.");
+            });
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            ui.label("Название мода:");
+            ui.add(egui::TextEdit::singleline(&mut self.port_query).desired_width(240.0).hint_text("Например: Create, JEI, Twilight Forest..."));
+            if let Some(inst) = self.active_instance() {
+                if ui.button("Открыть папку mods сборки").clicked() {
+                    let mdir = inst.dir().join("mods");
+                    let _ = std::fs::create_dir_all(&mdir);
+                    let _ = open::that(mdir);
+                }
+            }
+        });
+        ui.add_space(12.0);
+        let q_enc: String = self.port_query.trim().bytes().map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' => (b as char).to_string(),
+            b' ' => "+".to_owned(),
+            _ => format!("%{:02X}", b),
+        }).collect();
+        let sites = [
+            ("ru-minecraft.ru", "ru-minecraft.ru (Каталог Fabric)", "Русскоязычный архив модов. Часто выкладывает сборки с задержкой.",
+             if q_enc.is_empty() { "https://ru-minecraft.ru".to_owned() } else { format!("https://ru-minecraft.ru{}", q_enc) }),
+            ("minecraft-inside.ru", "minecraft-inside.ru (Каталог модов)", "Крупный каталог с фильтрами по версиям и загрузчикам (Fabric / Forge / NeoForge).",
+             if q_enc.is_empty() { "https://minecraft-inside.ru".to_owned() } else { format!("https://minecraft-inside.ru{}", q_enc) }),
+            ("metamods.net", "metamods.net (Агрегатор портов — повышенный риск)", "Неофициальные порты модов между загрузчиками. Тщательно проверяйте файлы перед запуском.",
+             if q_enc.is_empty() { "https://metamods.net".to_owned() } else { format!("https://metamods.net{}", q_enc) }),
+        ];
+        for (domain, title, desc, url) in sites {
+            let icon_url = format!("https://google.com{}&sz=64", domain);
+            egui::Frame::group(ui.style()).corner_radius(egui::CornerRadius::same(10)).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let mut drew_icon = false;
+                    if let Some(src) = self.icons.get_or_fetch(ui.ctx(), &icon_url, &self.proxy_url) {
+                        ui.add(egui::Image::new(src).fit_to_exact_size(egui::vec2(36.0, 36.0)).corner_radius(8.0));
+                        drew_icon = true;
+                    }
+                    if !drew_icon {
+                        let (ph_rect, _) = ui.allocate_exact_size(egui::vec2(36.0, 36.0), egui::Sense::hover());
+                        ui.painter().rect_filled(ph_rect, 8.0, egui::Color32::from_rgb(38, 44, 56));
+                        let ch = domain.chars().next().unwrap_or('S').to_uppercase().to_string();
+                        ui.painter().text(ph_rect.center(), egui::Align2::CENTER_CENTER, ch, egui::FontId::proportional(16.0), egui::Color32::from_rgb(160, 175, 195));
+                    }
+                    ui.add_space(4.0);
+                    ui.allocate_ui(egui::vec2((ui.available_width() - 246.0).max(320.0), ui.available_height()), |ui| {
+                        ui.strong(title);
+                        ui.label(egui::RichText::new(desc).weak().small());
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Открыть в браузере").clicked() {
+                            let _ = open::that(&url);
+                            self.status = format!("Открыт внешний каталог: {}", title);
+                        }
+                    });
+                });
+            });
+            ui.add_space(6.0);
+        }
+    }
+
+ pub fn render_logs_screen(&mut self, ui: &mut egui::Ui) {
+ let mut run_analysis = false;
+ ui.horizontal(|ui| {
+ if let Some(ref ai) = self.active_instance() { self.vfx.diary.scan_crash_for_quest(ai); } let ac_d = self.vfx.accent(); self.vfx.diary.render_quest_and_diary(ui, ac_d); ui.add_space(6.0); if ui.button("Анализировать последний краш").clicked() { run_analysis = true; }
+ if self.crash_diagnosis.is_some() && ui.button("Скрыть отчёт").clicked() { self.crash_diagnosis = None; }
+ });
+ if run_analysis {
+ let live_lines: Vec<String> = self.logs.lock().unwrap_or_else(|e| e.into_inner()).entries.iter().map(|e| e.text.clone()).collect();
+ let inst_dir = self.active_instance().map(|i| i.dir());
+ self.crash_diagnosis = crate::crash_analyzer::analyze_latest(inst_dir.as_deref(), &live_lines);
+ if self.crash_diagnosis.is_none() { self.status = "Критических ошибок и краш-репортов не найдено.".to_owned(); }
+ }
+ if let Some(diag) = self.crash_diagnosis.clone() {
+ ui.add_space(6.0);
+ egui::Frame::group(ui.style())
+ .fill(egui::Color32::from_rgba_unmultiplied(190, 50, 50, 38))
+ .stroke(egui::Stroke::new(1.5, egui::Color32::from_rgb(240, 90, 90)))
+ .corner_radius(egui::CornerRadius::same(10))
+ .show(ui, |ui| {
+ ui.horizontal(|ui| {
+ ui.colored_label(egui::Color32::from_rgb(255, 115, 115), egui::RichText::new(&diag.title).strong().size(15.0));
+ ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| { ui.label(egui::RichText::new(&diag.source_label).weak().small()); });
+ });
+ ui.label(&diag.explanation);
+ if let Some(ref susp) = diag.suspect {
+ ui.colored_label(egui::Color32::from_rgb(255, 205, 90), format!("Подозреваемый модуль / деталь: {}", susp));
+ }
+ if let (Some(lbl), Some(act)) = (&diag.fix_label, &diag.fix_action) {
+ ui.add_space(4.0);
+ if ui.add(egui::Button::new(egui::RichText::new(lbl).strong().color(egui::Color32::from_rgb(12, 16, 20))).fill(self.vfx.accent())).clicked() {
+ match act {
+ crate::crash_analyzer::FixAction::IncreaseRam => {
+ if let Some(inst) = self.instances.get_mut(self.selected_instance) {
+ let next = (inst.ram_gb.unwrap_or(self.ram_gb) + 2).min(16);
+ inst.ram_gb = Some(next);
+ let _ = inst.save();
+ self.status = format!("ОЗУ сборки «{}» увеличено до {} ГБ.", inst.name, next);
+ }
+ }
+ crate::crash_analyzer::FixAction::SearchMissingMod(m) => { if !m.is_empty() { self.search_query = m.clone(); } self.tab = Tab::Mods; }
+ crate::crash_analyzer::FixAction::OpenInstanceMods => { self.tab = Tab::InstMods; }
+ crate::crash_analyzer::FixAction::ResetJavaAuto => { self.java_path.clear(); self.status = "Путь Java сброшен на Авто.".to_owned(); }
+ crate::crash_analyzer::FixAction::ToggleNvidiaOffload => { self.nvidia_offload = !self.nvidia_offload; }
+ }
+ }
+ }
+ });
+ ui.add_space(6.0);
+ }
+ crate::logs::render_logs_tab(ui, &self.logs, &mut self.status);
+ }
+
+ pub fn render_graph(&mut self, ui: &mut egui::Ui) {
+     ui.horizontal(|ui| {
+         ui.heading("Живой граф зависимостей сборки");
+         if let Some(inst) = self.active_instance() {
+             if self.dep_graph.instance_id != inst.id || ui.button("Обновить").clicked() {
+                 let nodes = crate::conflict_solver::build_mod_graph(&inst.dir());
+                 self.dep_graph.rebuild(&inst.id, &inst.dir(), nodes, ui.max_rect().center());
+             }
+         }
+     });
+     ui.add_space(6.0);
+     let manifest = self.active_instance().map(|i| crate::mod_versions::load_manifest(&i.dir())).unwrap_or_default();
+     let ac_g = self.vfx.accent(); self.dep_graph.render(ui, &manifest, &mut self.icons, ac_g);
+ }
+
+ pub fn render_tools(&mut self, ui: &mut egui::Ui) {
+     ui.heading("Инженерный отсек: Локальный сервер & 3D Schematic");
+     ui.add_space(6.0);
+     let (srv_run, srv_busy, srv_status, srv_logs, mut port, mut online, mut motd) = {
+         let st = self.local_srv.lock().unwrap_or_else(|e| e.into_inner());
+         (st.running, st.busy, st.status.clone(), st.logs.clone(), st.port, st.online_mode, st.motd.clone())
+     };
+     if srv_busy || srv_run { ui.ctx().request_repaint(); }
+
+     egui::Frame::group(ui.style()).corner_radius(egui::CornerRadius::same(10)).show(ui, |ui| {
+         ui.horizontal(|ui| {
+             ui.strong("Встроенный сервер Minecraft");
+             ui.label(egui::RichText::new(format!("• {}", srv_status)).color(if srv_run { self.vfx.accent() } else { egui::Color32::GRAY }));
+         });
+         ui.horizontal(|ui| {
+             ui.label("Порт:");
+             ui.add(egui::DragValue::new(&mut port).range(1024..=65535));
+             crate::ios_toggle(ui, &mut online, "Online-mode (лицензия)");
+             ui.label("MOTD:");
+             ui.add(egui::TextEdit::singleline(&mut motd).desired_width(180.0));
+             if !srv_run {
+                 if ui.add_enabled(!srv_busy, egui::Button::new("▶ Поднять сервер")).clicked() {
+                     let mc = self.active_instance().map(|i| i.mc_version).unwrap_or_else(|| "1.21.4".to_owned());
+                     crate::local_server::spawn_start_server(Arc::clone(&self.local_srv), mc, self.ram_gb, self.proxy_url.clone());
+                 }
+             } else if ui.button("⏹ Остановить").clicked() {
+                 self.local_srv.lock().unwrap_or_else(|e| e.into_inner()).stop();
+             }
+         });
+         {
+             let mut st = self.local_srv.lock().unwrap_or_else(|e| e.into_inner());
+             st.port = port; st.online_mode = online; st.motd = motd;
+         }
+         if !srv_logs.is_empty() {
+             egui::ScrollArea::vertical().max_height(85.0).stick_to_bottom(true).show(ui, |ui| {
+                 for line in srv_logs.iter().rev().take(15).rev() {
+                     ui.label(egui::RichText::new(line).monospace().size(11.0));
+                 }
+             });
+         }
+     });
+
+     ui.add_space(8.0);
+     ui.horizontal(|ui| {
+         ui.strong("3D NBT / Schematic Вьюер:");
+         ui.add(egui::TextEdit::singleline(&mut self.schem_view.path_input).hint_text("/путь/к/постройке.schem или .schematic").desired_width(300.0));
+         if ui.button("Загрузить 3D").clicked() {
+             let p = std::path::Path::new(self.schem_view.path_input.trim());
+             match crate::schematic_viewer::load_schematic_file(p) {
+                 Ok(m) => { self.schem_view.model = Some(m); self.schem_view.error = None; }
+                 Err(e) => { self.schem_view.error = Some(e); }
+             }
+         }
+         if let Some(ref err) = self.schem_view.error {
+             ui.colored_label(egui::Color32::from_rgb(255, 95, 95), err);
+         }
+     });
+     ui.add_space(4.0);
+     crate::schematic_viewer::render_3d_viewport(ui, &mut self.schem_view);
+ }
+
+ pub fn render_launch_screen(&mut self, ui: &mut egui::Ui) {
+        let ac_fr = self.vfx.accent();
+        egui::Panel::right("friends_discord_panel_main")
+            .resizable(false)
+            .default_size(242.0)
+            .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(6, 4)))
+            .show_inside(ui, |ui| {
+                self.vfx.friends.render_discord_sidebar(ui, ac_fr, &mut self.status);
+            });
+     let is_busy = self.progress.lock().unwrap_or_else(|e| e.into_inner()).active;
+     let act = crate::panorama::render_panorama(ui, &mut self.panorama, &self.instances, self.selected_instance, is_busy, &self.icons, &mut self.vfx);
+     match act {
+         crate::panorama::PanoramaAction::Launch => {
+             if let Some(inst) = self.active_instance() {
+                 let _ = crate::backup::create_snapshot(&inst.dir(), "pre_launch");
+                 self.launch_instance(&inst, "Запуск сборки");
+             }
+         }
+         crate::panorama::PanoramaAction::PrevInstance if !self.instances.is_empty() => {
+             self.selected_instance = if self.selected_instance == 0 { self.instances.len() - 1 } else { self.selected_instance - 1 };
+         }
+         crate::panorama::PanoramaAction::NextInstance if !self.instances.is_empty() => {
+             self.selected_instance = (self.selected_instance + 1) % self.instances.len();
+         }
+         crate::panorama::PanoramaAction::OpenEditor => {
+             self.editing_instance = Some(self.selected_instance);
+             self.tab = Tab::Instances;
+         }
+         crate::panorama::PanoramaAction::CreateNew => {
+             self.tab = Tab::Instances;
+         }
+         _ => {}
+     }
+ }
+}
+
+
+============================================================
+=== FILE: src/ui_catalog.rs ===
+============================================================
+use crate::api::{self, ModLoader};
+use crate::catalog_async;
+use crate::{mrpack, MadnessLauncher};
+use eframe::egui;
+use std::sync::Arc;
+
+impl MadnessLauncher {
+ pub fn render_catalog(&mut self, ui: &mut egui::Ui, ptype: &str) {
+ let is_cat_busy = {
+ let mut st = self.catalog_task.lock().unwrap_or_else(|e| e.into_inner());
+ if let Some(msg) = st.status_msg.take() { self.status = msg; }
+ if let Some((pt, list, total)) = st.search_out.take() {
+ self.cat_total.insert(pt.clone(), total);
+ match pt.as_str() {
+ "mod"=> self.mod_results = list,
+ "resourcepack"=> self.rp_results = list,
+ "shader"=> self.shader_results = list,
+ _ => self.pack_results = list,
+ }
+ }
+ if let Some((ck, vlist)) = st.versions_out.take() {
+ self.mod_versions_cache.insert(ck, vlist);
+ }
+ st.busy
+ };
+ if is_cat_busy {
+ ui.ctx().request_repaint();
+ }
+ let active_inst = self.active_instance();
+ let sub_folder = match ptype {
+ "resourcepack"=> "resourcepacks",
+ "shader"=> "shaderpacks",
+ _ => "mods",
+ };
+ let no_loader_filter = ptype == "resourcepack"|| ptype == "shader";
+ let (cat_title, cat_desc) = match ptype {
+     "modpack" => ("🗂 Каталог модпаков Modrinth", "Готовые сборки — устанавливаются как отдельный профиль в 1 клик"),
+     "resourcepack" => ("🎨 Ресурспаки Modrinth", "Текстуры и модели для активной сборки"),
+     "shader" => ("✨ Шейдеры Modrinth", "Освещение и графика (Iris / OptiFine) для активной сборки"),
+     _ => ("🧩 Каталог модов Modrinth", "Поиск совместимых модов с автоустановкой зависимостей"),
+ };
+ let ac_cat = self.vfx.accent();
+ egui::Frame::group(ui.style())
+     .fill(egui::Color32::from_rgb(18, 22, 30))
+     .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(ac_cat.r(), ac_cat.g(), ac_cat.b(), 75)))
+     .corner_radius(egui::CornerRadius::same(10))
+     .show(ui, |ui| {
+         ui.horizontal(|ui| {
+             ui.vertical(|ui| {
+                 ui.heading(cat_title);
+                 ui.label(egui::RichText::new(cat_desc).small().weak());
+             });
+             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                 if let Some(ref ai) = active_inst {
+                     ui.colored_label(ac_cat, egui::RichText::new(format!("🎯 Целевая сборка: {} (MC {} • {})", ai.name, ai.mc_version, ai.loader_name)).strong());
+                 } else if ptype != "modpack" {
+                     ui.colored_label(egui::Color32::from_rgb(255, 200, 70), "⚠️ Сначала выберите сборку во вкладке «Играть»");
+                 }
+             });
+         });
+     });
+ ui.add_space(6.0);
+
+ let (target_gv, target_ld, target_dir, target_label) = if let Some(ref inst) = active_inst {
+ let ld = if no_loader_filter { ModLoader::Vanilla } else { inst.mod_loader() };
+ (Some(inst.mc_version.clone()), ld, inst.dir().join(sub_folder), format!("{} ({})", inst.name, inst.mc_version))
+ } else {
+ let mc = self.current_mc();
+ let ld = if no_loader_filter { ModLoader::Vanilla } else { self.loader };
+ (mc.as_ref().map(|m| m.id.clone()), ld, api::base_dir().join(sub_folder), "Общая папка".to_owned())
+ };
+ let gv_opt = if self.filter_by_selected { target_gv.as_deref() } else { None };
+ let ld_opt = if self.filter_by_selected { target_ld } else { ModLoader::Vanilla };
+
+ let ac = self.vfx.accent();
+ egui::Frame::group(ui.style())
+     .fill(egui::Color32::from_rgb(18, 22, 30))
+     .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(ac.r(), ac.g(), ac.b(), 70)))
+     .corner_radius(egui::CornerRadius::same(10))
+     .show(ui, |ui| {
+         ui.horizontal_wrapped(|ui| {
+             if ptype != "modpack" {
+                 ui.colored_label(ac, egui::RichText::new(format!("◆ Modrinth • {}", target_label)).strong());
+                 ui.separator();
+             }
+             crate::ios_toggle(ui, &mut self.filter_by_selected, format!("Совместимость: {} ({})", target_gv.as_deref().unwrap_or("-"), target_ld.label()))
+                 .on_hover_text("Показывать только моды/паки, совместимые с версией Minecraft и загрузчиком активной сборки.");
+         });
+     });
+ ui.add_space(4.0);
+
+ let mut trigger_search: Option<usize> = None;
+ ui.horizontal(|ui| {
+ let query = match ptype {
+ "mod"=> &mut self.search_query,
+ "resourcepack"=> &mut self.rp_query,
+ "shader"=> &mut self.shader_query,
+ _ => &mut self.pack_query,
+ };
+ let inp = ui.add(egui::TextEdit::singleline(query).desired_width(280.0).hint_text("🔍 Поиск модов, сборок, шейдеров..."));
+ let sort_label = match self.cat_sort.as_str() {
+ "relevance" => "По релевантности",
+ "updated" => "Недавно обновлённые",
+ "newest" => "Новые",
+ _ => "По популярности",
+ };
+ let prev_sort = self.cat_sort.clone();
+ egui::ComboBox::from_id_salt(("sort_combo", ptype)).selected_text(sort_label).width(155.0).show_ui(ui, |ui| {
+ ui.selectable_value(&mut self.cat_sort, "downloads".to_owned(), "По популярности");
+ ui.selectable_value(&mut self.cat_sort, "relevance".to_owned(), "По релевантности");
+ ui.selectable_value(&mut self.cat_sort, "updated".to_owned(), "Недавно обновлённые");
+ ui.selectable_value(&mut self.cat_sort, "newest".to_owned(), "Новые");
+ });
+ if prev_sort != self.cat_sort && !is_cat_busy {
+ trigger_search = Some(0);
+ }
+ if ui.add_enabled(!is_cat_busy, egui::Button::new("Найти")).clicked() || (!is_cat_busy && inp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
+ trigger_search = Some(0);
+ }
+ if is_cat_busy { ui.spinner(); }
+ });
+ ui.separator();
+
+ let mut items = match ptype {
+ "mod"=> self.mod_results.clone(),
+ "resourcepack"=> self.rp_results.clone(),
+ "shader"=> self.shader_results.clone(),
+ _ => self.pack_results.clone(),
+ };
+ let q_now = match ptype { "mod" => &self.search_query, "resourcepack" => &self.rp_query, "shader" => &self.shader_query, _ => &self.pack_query };
+ if !q_now.trim().is_empty() {
+     items.sort_by_key(|it| std::cmp::Reverse(crate::qol::fuzzy_score(q_now, &it.title).unwrap_or(-1000)));
+ }
+ const MODRINTH_WEB_HOST: &str = "modrinth.com";
+ let web_host = MODRINTH_WEB_HOST;
+ let installed_ids: std::collections::HashSet<String> = if ptype == "mod"{
+ if let Some(ref inst) = active_inst {
+ crate::mod_versions::load_manifest(&inst.dir()).into_values().map(|e| e.project_id).collect()
+ } else {
+ std::collections::HashSet::new()
+ }
+ } else {
+ std::collections::HashSet::new()
+ };
+
+ let list_h = (ui.available_height() - 42.0).max(160.0);
+ egui::ScrollArea::vertical().max_height(list_h).show(ui, |ui| {
+ for item in &items {
+ let dom_col = item.icon_url.as_deref().and_then(|u| self.icons.dominant_color(u));
+ let mut card_frame = egui::Frame::group(ui.style()).corner_radius(egui::CornerRadius::same(10));
+ if let Some(c) = dom_col {
+ card_frame = card_frame
+ .stroke(egui::Stroke::new(1.5, c))
+ .fill(egui::Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 14));
+ }
+ card_frame.show(ui, |ui| {
+ ui.set_width((ui.available_width() - 6.0).max(200.0));
+ ui.horizontal(|ui| {
+ let icon_src = item.icon_url.as_deref().and_then(|u| self.icons.get_or_fetch(ui.ctx(), u, &self.proxy_url));
+ let ch = item.title.chars().next().unwrap_or('M').to_uppercase().to_string();
+ crate::vfx::glowing_icon(ui, &mut self.vfx, icon_src, &ch, 48.0, dom_col);
+ let text_max_w = (ui.available_width() - 220.0).max(160.0);
+ ui.allocate_ui_with_layout(egui::vec2(text_max_w, 54.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+ ui.set_max_width(text_max_w);
+ ui.horizontal(|ui| {
+ let title_btn = egui::Button::new(egui::RichText::new(&item.title).size(14.5).strong().color(egui::Color32::from_rgb(100, 220, 255))).frame(false);
+ if ui.add(title_btn).clicked() {
+ let _ = open::that(format!("{}://{}/{}/{}", "https", web_host, item.project_type, item.slug));
+ }
+ let dl_str = if item.downloads >= 1_000_000 { format!("⬇ {:.1}M", item.downloads as f64 / 1_000_000.0) }
+     else if item.downloads >= 1_000 { format!("⬇ {:.1}K", item.downloads as f64 / 1_000.0) }
+     else { format!("⬇ {}", item.downloads) };
+ crate::ui_style::badge(ui, &dl_str, ac);
+ });
+ ui.add(egui::Label::new(egui::RichText::new(&item.description).small().color(egui::Color32::from_rgb(195, 202, 215))).wrap());
+ });
+
+ ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+ let cache_key = format!("cat:{}:{}:{}", item.project_id, gv_opt.unwrap_or("any"), ld_opt.label());
+ let cached_vers = self.mod_versions_cache.get(&cache_key).cloned();
+ let sel_ver_idx = *self.selected_catalog_ver.get(&cache_key).unwrap_or(&0);
+ let chosen_ver = cached_vers.as_ref().and_then(|v| v.get(sel_ver_idx)).cloned();
+
+ if ptype == "modpack"{
+ let is_busy = self.progress.lock().unwrap_or_else(|e| e.into_inner()).active;
+ if ui.add_enabled(!is_busy, egui::Button::new(egui::RichText::new("✨ Установить").strong().color(egui::Color32::from_rgb(12, 16, 20))).fill(ac).corner_radius(egui::CornerRadius::same(7))).clicked() {
+ {
+ let mut p = self.progress.lock().unwrap_or_else(|e| e.into_inner());
+ p.active = true; p.done = 0; p.total = 0;
+ p.message = format!("Подготовка сборки «{}»...", item.title);
+ }
+ mrpack::install_modpack_async(self.api_host.clone(), item.clone(), gv_opt.map(|s| s.to_owned()), ld_opt, chosen_ver.map(|v| v.id), self.proxy_url.clone(), Arc::clone(&self.progress));
+ }
+ } else if {
+ let is_inst = installed_ids.contains(&item.project_id);
+ let btn = if is_inst {
+     egui::Button::new(egui::RichText::new("✓ Установлен").strong().color(ac)).fill(egui::Color32::from_rgba_unmultiplied(ac.r(), ac.g(), ac.b(), 28)).stroke(egui::Stroke::new(1.0, ac)).corner_radius(egui::CornerRadius::same(7))
+ } else {
+     egui::Button::new(egui::RichText::new("⬇ Скачать").strong().color(egui::Color32::from_rgb(12, 16, 20))).fill(ac).corner_radius(egui::CornerRadius::same(7))
+ };
+ ui.add_enabled(!is_cat_busy, btn).clicked()
+ } {
+ catalog_async::spawn_download(Arc::clone(&self.catalog_task), self.api_host.clone(), item.clone(), chosen_ver, gv_opt.map(str::to_owned), ld_opt, self.proxy_url.clone(), target_dir.clone(), ptype == "mod");
+ }
+
+ {
+ if let Some(ref ver_list) = cached_vers {
+ let cur_lbl = ver_list.get(sel_ver_idx).map(|v| v.version_number.as_str()).unwrap_or("Авто");
+ egui::ComboBox::from_id_salt(&cache_key).selected_text(cur_lbl).width(95.0).show_ui(ui, |ui| {
+ for (i, rv) in ver_list.iter().enumerate() {
+ if ui.selectable_label(i == sel_ver_idx, format!("{} ({})", rv.version_number, rv.name)).clicked() {
+ self.selected_catalog_ver.insert(cache_key.clone(), i);
+ }
+ }
+ });
+ } else if ui.add_enabled(!is_cat_busy, egui::Button::new("Версии").small()).on_hover_text("Загрузить список всех доступных версий файла с Modrinth").clicked() {
+ catalog_async::spawn_fetch_versions(Arc::clone(&self.catalog_task), self.api_host.clone(), cache_key, item.project_id.clone(), item.title.clone(), gv_opt.map(str::to_owned), ld_opt, self.proxy_url.clone());
+ }
+ }
+ });
+ });
+ });
+ ui.add_space(6.0);
+ }
+ });
+
+ let cur_page = *self.cat_page.get(ptype).unwrap_or(&0);
+ let total_hits = *self.cat_total.get(ptype).unwrap_or(&items.len());
+ let total_pages = (total_hits.max(1) + 19) / 20;
+ if !items.is_empty() || cur_page > 0 {
+ ui.add_space(6.0);
+ ui.horizontal(|ui| {
+ if ui.add_enabled(!is_cat_busy && cur_page > 0, egui::Button::new("← Назад")).clicked() {
+ trigger_search = Some(cur_page.saturating_sub(1));
+ }
+ ui.label(egui::RichText::new(format!("Страница {} из {}  (всего: {})", cur_page + 1, total_pages.max(cur_page + 1), total_hits)).strong());
+ let has_next = (cur_page + 1) * 20 < total_hits || items.len() == 20;
+ if ui.add_enabled(!is_cat_busy && has_next, egui::Button::new("Вперёд →")).clicked() {
+ trigger_search = Some(cur_page + 1);
+ }
+ });
+ }
+
+ if let Some(next_page) = trigger_search {
+ self.cat_page.insert(ptype.to_owned(), next_page);
+ let q = match ptype {
+ "mod"=> self.search_query.clone(),
+ "resourcepack"=> self.rp_query.clone(),
+ "shader"=> self.shader_query.clone(),
+ _ => self.pack_query.clone(),
+ };
+ self.status = format!("Загрузка страницы {}...", next_page + 1);
+ catalog_async::spawn_search(
+ Arc::clone(&self.catalog_task),
+ self.api_host.clone(),
+ q,
+ ptype.to_owned(),
+ gv_opt.map(str::to_owned),
+ ld_opt,
+ next_page * 20,
+ self.cat_sort.clone(),
+ self.proxy_url.clone(),
+ );
+ }
+ }
+}
+
+
+============================================================
+=== FILE: src/ui_skins.rs ===
+============================================================
+use eframe::egui::{self, Color32, CornerRadius, Stroke, Theme};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum UiSkin { #[default] Modern, Retro, Glassmorphism, Minimalism }
+
+impl UiSkin {
+    pub const ALL: [Self; 4] = [Self::Modern, Self::Retro, Self::Glassmorphism, Self::Minimalism];
+    pub fn label(self) -> &'static str {
+        match self { Self::Modern => "✨ Модерн", Self::Retro => "👾 Ретро (Пиксель)", Self::Glassmorphism => "🪟 Глассморфизм", Self::Minimalism => "◻ Минимализм" }
+    }
+    pub fn apply(self, ctx: &egui::Context, ac: Color32) {
+        let mut style = (*ctx.style_of(Theme::Dark)).clone();
+        match self {
+            Self::Modern => {
+                style.visuals.widgets.inactive.corner_radius = CornerRadius::same(8);
+                style.visuals.widgets.hovered.corner_radius = CornerRadius::same(8);
+                style.visuals.panel_fill = Color32::from_rgb(15, 19, 28);
+            }
+            Self::Retro => {
+                style.visuals.widgets.inactive.corner_radius = CornerRadius::ZERO;
+                style.visuals.widgets.hovered.corner_radius = CornerRadius::ZERO;
+                style.visuals.widgets.active.corner_radius = CornerRadius::ZERO;
+                style.visuals.window_corner_radius = CornerRadius::ZERO;
+                style.visuals.panel_fill = Color32::from_rgb(18, 18, 22);
+                style.visuals.widgets.inactive.bg_stroke = Stroke::new(1.5, ac);
+            }
+            Self::Glassmorphism => {
+                style.visuals.widgets.inactive.corner_radius = CornerRadius::same(14);
+                style.visuals.widgets.hovered.corner_radius = CornerRadius::same(14);
+                style.visuals.panel_fill = Color32::from_rgba_unmultiplied(16, 22, 34, 175);
+                style.visuals.window_fill = Color32::from_rgba_unmultiplied(18, 24, 38, 195);
+            }
+            Self::Minimalism => {
+                style.visuals.widgets.inactive.corner_radius = CornerRadius::same(4);
+                style.visuals.panel_fill = Color32::from_rgb(14, 15, 18);
+                style.visuals.widgets.inactive.bg_stroke = Stroke::NONE;
+            }
+        }
+        ctx.set_style_of(Theme::Dark, style);
+    }
+}
+
+
+============================================================
+=== FILE: src/ui_style.rs ===
+============================================================
+use eframe::egui::{self, Color32, CornerRadius, Stroke};
+
+pub fn card(ui: &mut egui::Ui, ac: Color32, add_contents: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::NONE
+        .fill(Color32::from_rgba_unmultiplied(16, 20, 29, 232))
+        .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(ac.r(), ac.g(), ac.b(), 60)))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(egui::Margin::same(14))
+        .show(ui, add_contents);
+}
+
+pub fn sub_card(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::NONE
+        .fill(Color32::from_rgba_unmultiplied(23, 29, 41, 220))
+        .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 18)))
+        .corner_radius(CornerRadius::same(9))
+        .inner_margin(egui::Margin::symmetric(12, 9))
+        .show(ui, add_contents);
+}
+
+pub fn badge(ui: &mut egui::Ui, text: &str, col: Color32) {
+    egui::Frame::NONE
+        .fill(Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 28))
+        .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 95)))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(egui::Margin::symmetric(7, 2))
+        .show(ui, |ui| {
+            ui.label(egui::RichText::new(text).small().strong().color(col));
+        });
+}
+
+pub fn accent_btn(ui: &mut egui::Ui, text: &str, ac: Color32) -> egui::Response {
+    ui.add(
+        egui::Button::new(egui::RichText::new(text).strong().color(Color32::from_rgb(12, 16, 20)))
+            .fill(ac)
+            .corner_radius(CornerRadius::same(8))
+            .min_size(egui::vec2(0.0, 32.0)),
+    )
+}
+
+
+============================================================
+=== FILE: src/vfx.rs ===
+============================================================
+use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, Sense, Stroke, Vec2};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MadnessThemeId {
+    Emerald, Sapphire, Cyan, Amethyst, Pink, Ruby, Amber,
+    BloodMoon, Matrix, Cyberpunk, TokyoSunset, ArcticIce, ToxicLime, RoyalGold,
+    Synthwave, DeepOcean, MintFrost, NetherLava, EnderVoid,
+    CopperOxide, MidnightRose, PhantomSilver, ElectricLime, CobaltStorm,
+    PeachSunset, SculkPulse, HoneyAmber, NeonGrape, CherryBlossom,
+}
+
+impl MadnessThemeId {
+    pub const ALL: [Self; 29] = [
+        Self::Emerald, Self::Sapphire, Self::Cyan, Self::Amethyst, Self::Pink, Self::Ruby, Self::Amber,
+        Self::BloodMoon, Self::Matrix, Self::Cyberpunk, Self::TokyoSunset, Self::ArcticIce, Self::ToxicLime, Self::RoyalGold,
+        Self::Synthwave, Self::DeepOcean, Self::MintFrost, Self::NetherLava, Self::EnderVoid,
+        Self::CopperOxide, Self::MidnightRose, Self::PhantomSilver, Self::ElectricLime, Self::CobaltStorm,
+        Self::PeachSunset, Self::SculkPulse, Self::HoneyAmber, Self::NeonGrape, Self::CherryBlossom,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Emerald => "Изумруд", Self::Sapphire => "Сапфир", Self::Cyan => "Бирюза",
+            Self::Amethyst => "Аметист", Self::Pink => "Розовый", Self::Ruby => "Рубин",
+            Self::Amber => "Янтарь", Self::BloodMoon => "Кровавая луна", Self::Matrix => "Матрица",
+            Self::Cyberpunk => "Киберпанк", Self::TokyoSunset => "Закат в Токио", Self::ArcticIce => "Арктический лёд",
+            Self::ToxicLime => "Токсичный лайм", Self::RoyalGold => "Королевское золото",
+            Self::Synthwave => "Синтвейв 80-х", Self::DeepOcean => "Марианская впадина", Self::MintFrost => "Мятный иней",
+            Self::NetherLava => "Лава Незера", Self::EnderVoid => "Пустота Энда", Self::CopperOxide => "Окисленная медь",
+            Self::MidnightRose => "Полночная роза", Self::PhantomSilver => "Фантомное серебро",
+            Self::ElectricLime => "Электрик-лайм", Self::CobaltStorm => "Кобальтовый шторм",
+            Self::PeachSunset => "Персиковый закат", Self::SculkPulse => "Скалковый импульс",
+            Self::HoneyAmber => "Мёд и янтарь", Self::NeonGrape => "Неоновый виноград",
+            Self::CherryBlossom => "Цветущая сакура",
+        }
+    }
+
+    pub fn primary_rgb(self) -> (u8, u8, u8) {
+        match self {
+            Self::Emerald => (27, 217, 106), Self::Sapphire => (59, 130, 246), Self::Cyan => (34, 211, 238),
+            Self::Amethyst => (168, 85, 247), Self::Pink => (244, 114, 182), Self::Ruby => (244, 63, 94),
+            Self::Amber => (245, 158, 11), Self::BloodMoon => (185, 28, 28), Self::Matrix => (0, 255, 65),
+            Self::Cyberpunk => (250, 204, 21), Self::TokyoSunset => (255, 94, 126), Self::ArcticIce => (186, 230, 253),
+            Self::ToxicLime => (163, 230, 53), Self::RoyalGold => (251, 191, 36),
+            Self::Synthwave => (255, 56, 184), Self::DeepOcean => (41, 121, 255), Self::MintFrost => (46, 229, 157),
+            Self::NetherLava => (255, 87, 34), Self::EnderVoid => (124, 77, 255), Self::CopperOxide => (56, 178, 156),
+            Self::MidnightRose => (233, 30, 99), Self::PhantomSilver => (176, 190, 197), Self::ElectricLime => (174, 234, 0),
+            Self::CobaltStorm => (0, 176, 255), Self::PeachSunset => (255, 138, 101), Self::SculkPulse => (0, 172, 193),
+            Self::HoneyAmber => (255, 179, 0), Self::NeonGrape => (213, 0, 249), Self::CherryBlossom => (255, 175, 204),
+        }
+    }
+
+    pub fn secondary_rgb(self) -> (u8, u8, u8) {
+        match self {
+            Self::Emerald => (55, 140, 255), Self::Sapphire => (99, 102, 241), Self::Cyan => (16, 185, 129),
+            Self::Amethyst => (236, 72, 153), Self::Pink => (168, 85, 247), Self::Ruby => (249, 115, 22),
+            Self::Amber => (234, 179, 8), Self::BloodMoon => (69, 10, 10), Self::Matrix => (0, 115, 30),
+            Self::Cyberpunk => (6, 182, 212), Self::TokyoSunset => (99, 102, 241), Self::ArcticIce => (56, 189, 248),
+            Self::ToxicLime => (16, 185, 129), Self::RoyalGold => (147, 51, 234),
+            Self::Synthwave => (0, 229, 255), Self::DeepOcean => (0, 212, 255), Self::MintFrost => (14, 165, 233),
+            Self::NetherLava => (255, 193, 7), Self::EnderVoid => (224, 64, 251), Self::CopperOxide => (217, 119, 6),
+            Self::MidnightRose => (136, 14, 79), Self::PhantomSilver => (84, 110, 122), Self::ElectricLime => (0, 230, 118),
+            Self::CobaltStorm => (41, 98, 255), Self::PeachSunset => (240, 98, 146), Self::SculkPulse => (13, 71, 161),
+            Self::HoneyAmber => (230, 81, 0), Self::NeonGrape => (101, 31, 255), Self::CherryBlossom => (205, 180, 219),
+        }
+    }
+}
+
+fn paint_gradient_orb(painter: &egui::Painter, center: Pos2, radius: f32, r: u8, g: u8, b: u8, center_alpha: u8) {
+    let mut mesh = egui::Mesh::default();
+    let segs = 36u32;
+    mesh.colored_vertex(center, Color32::from_rgba_unmultiplied(r, g, b, center_alpha));
+    for i in 0..=segs {
+        let a = (i as f32 / segs as f32) * std::f32::consts::TAU;
+        mesh.colored_vertex(center + Vec2::new(a.cos() * radius, a.sin() * radius), Color32::TRANSPARENT);
+        if i > 0 { mesh.add_triangle(0, i, i + 1); }
+    }
+    painter.add(egui::Shape::mesh(mesh));
+}
+
+pub struct Particle { pub pos: Pos2, pub vel: Vec2, pub color: Color32, pub size: f32, pub life: f32, pub max_life: f32 }
+
+pub struct VfxEngine {
+    pub particles: Vec<Particle>,
+    pub mouse_offset: Vec2,
+    pub flash_alpha: f32,
+    pub shake_intensity: f32,
+    pub tab_fade: f32,
+    pub theme_id: MadnessThemeId,
+    pub cur_p: (f32, f32, f32),
+    pub cur_s: (f32, f32, f32),
+    pub show_orbs: bool,
+    pub show_grid: bool,
+    pub show_particles: bool,
+    pub orb_speed: f32,
+    pub snow: crate::snow::SnowEngine,
+    pub weather: crate::weather::WeatherEngine,
+    pub pet: crate::creeper_pet::MascotPet,
+    pub diary: crate::creeper_diary::CreeperDiary,
+    pub season: crate::seasonal::SeasonEvent,
+    pub coop: crate::lan_coop::LanCoopState,
+    pub friends: crate::friends_panel::FriendsState,
+    pub dna_hardcore: bool,
+    pub konami: crate::pet_and_extras::KonamiDetector,
+    pub wallpaper: crate::pet_and_extras::ParallaxWallpaper,
+    pub wallpaper_path: String,
+    pub ui_skin: crate::ui_skins::UiSkin,
+    pub show_hw_hud: bool,
+    pub hw_hud_top: bool,
+    pub custom_cursor: bool,
+    pub weather_sync: bool,
+    pub auto_backup_on_launch: bool,
+    pub sfx_enabled: bool,
+    pub settings_subtab: usize,
+    pub icicles: crate::icicles::IcicleEngine,
+    pub player_expanded: bool,
+    pub vinyl: crate::vinyl_player::VinylPlayerState,
+    pub cursor_style: crate::cursor_fx::CursorStyle,
+    pub cursor_trail: Vec<Pos2>,
+}
+
+impl Default for VfxEngine {
+    fn default() -> Self {
+        let p = MadnessThemeId::Emerald.primary_rgb();
+        let s = MadnessThemeId::Emerald.secondary_rgb();
+        Self {
+            particles: Vec::new(), mouse_offset: Vec2::ZERO, flash_alpha: 0.0, shake_intensity: 0.0, tab_fade: 1.0,
+            theme_id: MadnessThemeId::Emerald, cur_p: (p.0 as f32, p.1 as f32, p.2 as f32), cur_s: (s.0 as f32, s.1 as f32, s.2 as f32),
+            show_orbs: true, show_grid: true, show_particles: true, orb_speed: 1.0,
+            snow: crate::snow::SnowEngine::default(),
+            weather: crate::weather::WeatherEngine::default(),
+            pet: crate::creeper_pet::MascotPet::default(),
+            diary: crate::creeper_diary::CreeperDiary::default(),
+            season: crate::seasonal::SeasonEvent::default(),
+            coop: crate::lan_coop::LanCoopState::default(),
+            friends: crate::friends_panel::FriendsState::default(),
+            dna_hardcore: false,
+            konami: crate::pet_and_extras::KonamiDetector::default(),
+            wallpaper: crate::pet_and_extras::ParallaxWallpaper::default(),
+            wallpaper_path: String::new(),
+            ui_skin: crate::ui_skins::UiSkin::default(),
+            show_hw_hud: true,
+            hw_hud_top: false,
+            custom_cursor: true,
+            weather_sync: true,
+            auto_backup_on_launch: true,
+            sfx_enabled: true,
+            settings_subtab: 0,
+            icicles: crate::icicles::IcicleEngine::default(),
+            player_expanded: false,
+            vinyl: crate::vinyl_player::VinylPlayerState::default(),
+            cursor_style: crate::cursor_fx::CursorStyle::default(),
+            cursor_trail: Vec::new(),
+        }
+    }
+}
+
+impl VfxEngine {
+    pub fn accent(&self) -> Color32 { Color32::from_rgb(self.cur_p.0.round() as u8, self.cur_p.1.round() as u8, self.cur_p.2.round() as u8) }
+    pub fn secondary(&self) -> Color32 { Color32::from_rgb(self.cur_s.0.round() as u8, self.cur_s.1.round() as u8, self.cur_s.2.round() as u8) }
+    pub fn trigger_flash(&mut self, intensity: f32) { self.flash_alpha = intensity.clamp(0.0, 1.0); self.shake_intensity = 5.0 * intensity; }
+    pub fn spawn_burst(&mut self, center: Pos2, base_color: Color32, count: usize) {
+        for i in 0..count {
+            let angle = (i as f32 / count as f32) * std::f32::consts::TAU + (i as f32 * 0.37);
+            let speed = 70.0 + ((i * 29) % 115) as f32;
+            self.particles.push(Particle { pos: center, vel: Vec2::new(angle.cos() * speed, angle.sin() * speed), color: base_color, size: 2.5 + (i % 3) as f32, life: 0.45 + (i % 4) as f32 * 0.08, max_life: 0.75 });
+        }
+    }
+
+    pub fn update_and_paint_background(&mut self, ctx: &egui::Context, is_busy: bool) {
+        let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.05);
+        let time = ctx.input(|i| i.time) as f32;
+        let screen_rect = ctx.input(|i| i.viewport_rect());
+
+        let lerp_t = (dt * 9.0).min(1.0);
+        let (tp, ts) = (self.theme_id.primary_rgb(), self.theme_id.secondary_rgb());
+        let dp = (tp.0 as f32 - self.cur_p.0, tp.1 as f32 - self.cur_p.1, tp.2 as f32 - self.cur_p.2);
+        let ds = (ts.0 as f32 - self.cur_s.0, ts.1 as f32 - self.cur_s.1, ts.2 as f32 - self.cur_s.2);
+        let theme_anim = dp.0.abs() > 0.35 || dp.1.abs() > 0.35 || dp.2.abs() > 0.35 || ds.0.abs() > 0.35 || ds.1.abs() > 0.35 || ds.2.abs() > 0.35;
+        self.cur_p = (self.cur_p.0 + dp.0 * lerp_t, self.cur_p.1 + dp.1 * lerp_t, self.cur_p.2 + dp.2 * lerp_t);
+        self.cur_s = (self.cur_s.0 + ds.0 * lerp_t, self.cur_s.1 + ds.1 * lerp_t, self.cur_s.2 + ds.2 * lerp_t);
+
+        if let Some(pointer) = ctx.input(|i| i.pointer.hover_pos()) {
+            let norm = (pointer - screen_rect.center()) / (screen_rect.size() * 0.5).max(Vec2::splat(1.0));
+            let target = Vec2::new(-norm.x * 8.0, -norm.y * 8.0);
+            self.mouse_offset += (target - self.mouse_offset) * (dt * 6.0).min(1.0);
+        }
+
+        self.flash_alpha = (self.flash_alpha - dt * 1.8).max(0.0);
+        self.shake_intensity = (self.shake_intensity - dt * 22.0).max(0.0);
+        self.tab_fade = (self.tab_fade + dt * 5.5).min(1.0);
+        self.particles.retain_mut(|p| { p.life -= dt; p.pos += p.vel * dt; p.vel *= 0.92; p.life > 0.0 });
+
+        let bg = ctx.layer_painter(egui::LayerId::background());
+        let period = if self.weather_sync { DayPeriod::current() } else { DayPeriod::Day };
+        bg.rect_filled(screen_rect, 0.0, period.bg_color());
+        self.wallpaper.load_if_needed(ctx, &self.wallpaper_path);
+        self.wallpaper.paint(ctx, self.mouse_offset);
+        let (ac, sc) = (self.accent(), self.secondary());
+
+        if self.show_orbs {
+            let t = time * (if is_busy { 2.6 } else { 0.75 }) * self.orb_speed;
+            let boost = (if is_busy { 1.4 } else { 1.0 }) * period.orb_alpha_mul();
+            let orbs = [
+                (0.20 + 0.07 * (t * 0.55).sin(), 0.25 + 0.06 * (t * 0.45).cos(), 270.0, ac, 44, 1.0),
+                (0.80 + 0.08 * (t * 0.40).cos(), 0.74 + 0.07 * (t * 0.65).sin(), 300.0, sc, 40, 1.4),
+                (0.54 + 0.06 * (t * 0.60).sin(), 0.18 + 0.05 * (t * 0.50).cos(), 220.0, ac, 32, 1.2),
+                (0.16 + 0.05 * (t * 0.48).cos(), 0.80 + 0.06 * (t * 0.58).sin(), 240.0, sc, 30, 0.9),
+            ];
+            for (fx, fy, rad, col, alpha, par_mul) in orbs {
+                let c = Pos2::new(screen_rect.width() * fx + self.mouse_offset.x * par_mul, screen_rect.height() * fy + self.mouse_offset.y * par_mul);
+                paint_gradient_orb(&bg, c, rad, col.r(), col.g(), col.b(), ((alpha as f32 * boost).min(85.0)) as u8);
+            }
+        }
+        if self.show_particles {
+            let p_col = Color32::from_rgba_unmultiplied(ac.r(), ac.g(), ac.b(), 42);
+            for i in 0..22 {
+                let fi = i as f32;
+                let px = ((fi * 173.3 + time * (8.0 + (i % 5) as f32 * 3.0)) % screen_rect.width().max(1.0)) + self.mouse_offset.x * 1.6;
+                let py = ((fi * 97.7 + (time * 0.4 + fi).sin() * 24.0) % screen_rect.height().max(1.0)) + self.mouse_offset.y * 1.6;
+                bg.circle_filled(Pos2::new(px, py), 1.4 + (i % 2) as f32 * 0.7, p_col);
+            }
+        }
+        if self.show_grid {
+            let step = 42.0;
+            let (ox, oy) = (self.mouse_offset.x.rem_euclid(step), self.mouse_offset.y.rem_euclid(step));
+            let grid_col = Color32::from_rgba_unmultiplied(255, 255, 255, period.grid_alpha());
+            let (max_x, max_y) = (screen_rect.width().min(8192.0), screen_rect.height().min(8192.0));
+            let mut x = ox; while x < max_x { bg.line_segment([Pos2::new(x, 0.0), Pos2::new(x, max_y)], Stroke::new(1.0, grid_col)); x += step; }
+            let mut y = oy; while y < max_y { bg.line_segment([Pos2::new(0.0, y), Pos2::new(max_x, y)], Stroke::new(1.0, grid_col)); y += step; }
+        }
+        if is_busy || theme_anim || self.show_orbs || self.show_particles || self.flash_alpha > 0.0 || self.tab_fade < 1.0 || !self.particles.is_empty() {
+            ctx.request_repaint();
+        }
+    }
+
+    pub fn paint_foreground_fx(&mut self, ctx: &egui::Context) {
+        let ac = self.accent();
+        self.snow.update_and_paint(ctx, ctx.input(|i| i.viewport_rect()), ac);
+        let fg = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("madness_vfx_fg")));
+        for p in &self.particles {
+            let alpha = ((p.life / p.max_life).clamp(0.0, 1.0) * 255.0) as u8;
+            fg.circle_filled(p.pos, p.size * (p.life / p.max_life).max(0.3), Color32::from_rgba_unmultiplied(p.color.r(), p.color.g(), p.color.b(), alpha));
+        }
+        if self.flash_alpha > 0.001 {
+            let ac = self.accent();
+            fg.rect_filled(ctx.input(|i| i.viewport_rect()), 0.0, Color32::from_rgba_unmultiplied(ac.r(), ac.g(), ac.b(), (self.flash_alpha * 85.0) as u8));
+        }
+    }
+}
+
+pub fn sync_theme_visuals(ctx: &egui::Context, vfx: &VfxEngine) {
+    let accent = vfx.accent();
+    let mut style = (*ctx.style_of(egui::Theme::Dark)).clone();
+    style.visuals.dark_mode = true;
+    style.visuals.panel_fill = Color32::from_rgba_unmultiplied(14, 17, 24, 228);
+    style.visuals.window_fill = Color32::from_rgb(20, 24, 33);
+    style.visuals.widgets.inactive.corner_radius = CornerRadius::same(9);
+    style.visuals.widgets.hovered.corner_radius = CornerRadius::same(9);
+    style.visuals.widgets.active.corner_radius = CornerRadius::same(9);
+    style.visuals.widgets.inactive.bg_fill = Color32::from_rgb(26, 31, 42);
+    style.visuals.widgets.hovered.bg_fill = Color32::from_rgb(36, 44, 58);
+    style.visuals.widgets.hovered.bg_stroke = Stroke::new(1.1, accent);
+    style.visuals.selection.bg_fill = accent;
+    style.visuals.selection.stroke.color = Color32::from_rgb(12, 18, 16);
+    ctx.set_style_of(egui::Theme::Dark, style);
+}
+
+pub fn glowing_icon(ui: &mut egui::Ui, vfx: &mut VfxEngine, src: Option<egui::ImageSource<'static>>, fallback: &str, size: f32, dom_color: Option<Color32>) -> egui::Response {
+    let glow = dom_color.unwrap_or_else(|| vfx.accent());
+    let (base_rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
+    let hover_t = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.14);
+    let rect = Rect::from_center_size(base_rect.center(), base_rect.size() * (1.0 + 0.10 * hover_t));
+    let painter = ui.painter();
+    painter.rect_filled(rect.expand(4.0 + 3.0 * hover_t), 11.0, Color32::from_rgba_unmultiplied(glow.r(), glow.g(), glow.b(), (22.0 + 38.0 * hover_t) as u8));
+    if let Some(img_src) = src { egui::Image::new(img_src).corner_radius(8.0).paint_at(ui, rect); }
+    else { painter.rect_filled(rect, 8.0, Color32::from_rgb(34, 40, 52)); painter.text(rect.center(), egui::Align2::CENTER_CENTER, fallback, egui::FontId::proportional(size * 0.44), glow); }
+    painter.rect_stroke(rect, 8.0, Stroke::new(1.2 + hover_t * 0.8, Color32::from_rgba_unmultiplied(glow.r(), glow.g(), glow.b(), 180)), egui::StrokeKind::Inside);
+    if resp.clicked() { vfx.spawn_burst(rect.center(), glow, 18); }
+    resp
+}
+
+pub fn liquid_progress_bar(ui: &mut egui::Ui, progress: f32, done: usize, total: usize, label: &str) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 24.0), Sense::hover());
+    let painter = ui.painter();
+    let ratio = progress.clamp(0.0, 1.0);
+    painter.rect_filled(rect, 12.0, Color32::from_rgb(20, 24, 32));
+    if ratio > 0.005 {
+        painter.rect_filled(Rect::from_min_size(rect.min, Vec2::new(rect.width() * ratio, rect.height())), 12.0, Color32::from_rgb(22, 185, 92));
+    }
+    painter.text(rect.center(), egui::Align2::CENTER_CENTER, format!("{} • {}/{} ({:.0}%)", label, done, total, ratio * 100.0), egui::FontId::monospace(12.0), Color32::WHITE);
+}
+
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DayPeriod {
+    Morning, // 06:00 - 11:59
+    Day,     // 12:00 - 17:59
+    Evening, // 18:00 - 22:59
+    Night,   // 23:00 - 05:59
+}
+
+impl DayPeriod {
+    pub fn current() -> Self {
+        // Определяем локальный час через системное время + смещение часового пояса
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let tz_offset_secs = 6 * 3600; // Омск / UTC+6 (или системный)
+        let hour = (((secs + tz_offset_secs).rem_euclid(86400)) / 3600) as u32;
+        match hour {
+            6..=11 => Self::Morning,
+            12..=17 => Self::Day,
+            18..=22 => Self::Evening,
+            _ => Self::Night,
+        }
+    }
+
+    pub fn bg_color(self) -> Color32 {
+        match self {
+            Self::Morning => Color32::from_rgb(20, 25, 36),
+            Self::Day => Color32::from_rgb(13, 16, 23),
+            Self::Evening => Color32::from_rgb(14, 15, 26),
+            Self::Night => Color32::from_rgb(7, 9, 15),
+        }
+    }
+
+    pub fn orb_alpha_mul(self) -> f32 {
+        match self {
+            Self::Morning => 1.22,
+            Self::Day => 1.0,
+            Self::Evening => 0.85,
+            Self::Night => 1.15,
+        }
+    }
+
+    pub fn grid_alpha(self) -> u8 {
+        match self {
+            Self::Morning => 4,
+            Self::Day => 6,
+            Self::Evening => 5,
+            Self::Night => 7,
+        }
+    }
+}
+
+pub fn paint_custom_cursor(ctx: &egui::Context, accent: Color32) {
+    let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) else { return; };
+    let is_down = ctx.input(|i| i.pointer.primary_down() || i.pointer.secondary_down());
+    let cur_icon = ctx.output(|o| o.cursor_icon);
+    let is_hand = matches!(cur_icon, egui::CursorIcon::PointingHand | egui::CursorIcon::Grab | egui::CursorIcon::Grabbing);
+    ctx.set_cursor_icon(egui::CursorIcon::None);
+
+    let fg = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("madness_neon_cursor")));
+    if is_hand {
+        // Неоновая «рука» / кольцо захвата при наведении на кнопку или перетаскивании графа
+        let r = if is_down { 8.5 } else { 10.5 };
+        fg.circle_filled(pos, r + 4.0, Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 45));
+        fg.circle_stroke(pos, r, Stroke::new(1.8, accent));
+        fg.circle_filled(pos, 2.8, Color32::WHITE);
+    } else {
+        // Неоновая векторная стрелка цвета темы
+        let pts = vec![
+            pos,
+            pos + Vec2::new(0.0, 16.0),
+            pos + Vec2::new(4.2, 12.2),
+            pos + Vec2::new(7.4, 18.5),
+            pos + Vec2::new(9.8, 17.3),
+            pos + Vec2::new(6.6, 11.0),
+            pos + Vec2::new(12.0, 11.0),
+        ];
+        fg.add(egui::Shape::convex_polygon(pts.clone(), Color32::from_rgb(12, 16, 22), Stroke::new(1.5, accent)));
+        fg.circle_filled(pos + Vec2::new(2.5, 4.5), 1.6, accent);
+    }
+}
+
+
+============================================================
+=== FILE: src/vinyl_player.rs ===
+============================================================
+use crate::audio::{AudioEngine, SfxEvent};
+use eframe::egui::{self, Color32, Pos2, Rect, Sense, Stroke, Vec2};
+
+pub struct VinylPlayerState {
+    pub angle: f32,
+    pub scratch_vel: f32,
+    pub is_scratching: bool,
+    pub arm_pos: f32,
+}
+
+impl Default for VinylPlayerState {
+    fn default() -> Self { Self { angle: 0.0, scratch_vel: 0.0, is_scratching: false, arm_pos: 0.0 } }
+}
+
+fn track_seed(title: &str) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in title.bytes() { h ^= b as u64; h = h.wrapping_mul(0x100000001b3); }
+    h
+}
+
+impl VinylPlayerState {
+    pub fn render(&mut self, ui: &mut egui::Ui, audio: &AudioEngine, ac: Color32) {
+        let dt = ui.ctx().input(|i| i.stable_dt).clamp(0.001, 0.05);
+        let (playing, muted, mut vm, mut vb, mut vs, tracks, idx) = {
+            let s = audio.state.lock().unwrap_or_else(|e| e.into_inner());
+            (s.is_playing, s.muted, s.volume, s.bass_boost, s.sfx_volume, s.playlist.clone(), s.current_idx)
+        };
+        let title = tracks.get(idx).map(|t| t.title.clone()).unwrap_or_else(|| "Нет треков".into());
+        let seed = track_seed(&title);
+
+        // Процедурные параметры пластинки под конкретный трек
+        let hue_shift = ((seed & 0xFF) as f32 / 255.0) * 0.45;
+        let label_col = Color32::from_rgb(
+            ((ac.r() as f32 * (1.0 - hue_shift) + ((seed >> 8) & 0xFF) as f32 * hue_shift).clamp(40.0, 255.0)) as u8,
+            ((ac.g() as f32 * (1.0 - hue_shift) + ((seed >> 16) & 0xFF) as f32 * hue_shift).clamp(40.0, 255.0)) as u8,
+            ((ac.b() as f32 * (1.0 - hue_shift) + ((seed >> 24) & 0xFF) as f32 * hue_shift).clamp(40.0, 255.0)) as u8,
+        );
+        let vinyl_tint = if (seed >> 32) & 3 == 0 {
+            Color32::from_rgb(16 + (label_col.r() / 16), 18 + (label_col.g() / 16), 24 + (label_col.b() / 16))
+        } else {
+            Color32::from_rgb(15, 17, 23)
+        };
+
+        let target_arm = if playing { 1.0 } else { 0.0 };
+        self.arm_pos += (target_arm - self.arm_pos) * (dt * 8.5).min(1.0);
+        if self.is_scratching {
+            self.angle += self.scratch_vel;
+            self.scratch_vel *= 0.85;
+            ui.ctx().request_repaint();
+        } else if playing {
+            self.angle = (self.angle + dt * 2.4) % std::f32::consts::TAU;
+            ui.ctx().request_repaint();
+        }
+
+        let (rect, resp) = ui.allocate_exact_size(egui::vec2(236.0, 148.0), Sense::click_and_drag());
+        let p = ui.painter_at(rect);
+        let center = Pos2::new(rect.left() + 86.0, rect.center().y + 2.0);
+        let r = 64.0;
+
+        if resp.dragged() {
+            let dx = resp.drag_delta().x + resp.drag_delta().y * 0.5;
+            self.is_scratching = true;
+            self.scratch_vel = dx * 0.045;
+            if playing { audio.set_speed((1.0 + dx * 0.06).clamp(0.25, 2.2)); }
+        } else if self.is_scratching {
+            self.is_scratching = false;
+            if playing { audio.set_speed(1.0); }
+        }
+
+        // Тень, основа пластинки и внешний кант
+        p.circle_filled(center + Vec2::new(2.0, 4.0), r + 2.0, Color32::from_black_alpha(125));
+        p.circle_filled(center, r, vinyl_tint);
+        p.circle_stroke(center, r, Stroke::new(1.5, Color32::from_rgb(48, 56, 72)));
+
+        // Процедурные дорожки и глянцевые разделители треков
+        let groove_count = 6 + ((seed >> 40) % 4) as usize;
+        for g in 0..groove_count {
+            let t_g = (g as f32 + 0.5) / groove_count as f32;
+            let gr = 26.0 + t_g * 35.0;
+            let is_gap = ((seed >> (g * 3)) & 3) == 0;
+            let alpha = if is_gap { 42 } else { 16 };
+            let width = if is_gap { 1.4 } else { 0.7 };
+            p.circle_stroke(center, gr, Stroke::new(width, Color32::from_rgba_unmultiplied(255, 255, 255, alpha)));
+        }
+
+        // Вращающийся двойной блик
+        let phase = ((seed >> 48) & 0xFF) as f32 * 0.02;
+        let (s1, c1) = (self.angle + phase).sin_cos();
+        let (s2, c2) = (self.angle + phase + 0.45).sin_cos();
+        p.line_segment([center + Vec2::new(c1 * 25.0, s1 * 25.0), center + Vec2::new(c1 * 61.0, s1 * 61.0)], Stroke::new(3.2, Color32::from_rgba_unmultiplied(255, 255, 255, 26)));
+        p.line_segment([center - Vec2::new(c2 * 25.0, s2 * 25.0), center - Vec2::new(c2 * 61.0, s2 * 61.0)], Stroke::new(2.2, Color32::from_rgba_unmultiplied(label_col.r(), label_col.g(), label_col.b(), 40)));
+
+        // Уникальное центральное яблоко (этикетка трека)
+        p.circle_filled(center, 22.0, label_col);
+        p.circle_stroke(center, 18.0, Stroke::new(1.0, Color32::from_rgba_unmultiplied(12, 16, 20, 90)));
+        let ch = title.chars().next().unwrap_or('M').to_uppercase().to_string();
+        let rot_pos = center + Vec2::new(c1 * 4.0, s1 * 4.0);
+        p.text(rot_pos, egui::Align2::CENTER_CENTER, ch, egui::FontId::proportional(15.0), Color32::from_rgb(12, 16, 20));
+        p.circle_filled(center, 3.8, Color32::from_rgb(15, 17, 23));
+
+        // Тонарм (палочка) — точка крепления у края диска, игла точно ложится на дорожку!
+        let pivot = Pos2::new(rect.right() - 48.0, rect.top() + 18.0);
+        let arm_rect = Rect::from_min_max(Pos2::new(rect.right() - 82.0, rect.top()), rect.max);
+        let arm_resp = ui.interact(arm_rect, ui.scope_id().with("vinyl_arm"), Sense::click());
+        if arm_resp.clicked() { audio.toggle_play_pause(); audio.play(SfxEvent::Click); }
+
+        let rest_pos = Pos2::new(center.x + r + 10.0, center.y + 34.0);
+        let play_pos = Pos2::new(center.x + r - 14.0, center.y + 18.0);
+        let tip = rest_pos.lerp(play_pos, self.arm_pos);
+        let elbow = pivot.lerp(tip, 0.72) + Vec2::new(5.0, 2.0);
+
+        p.circle_filled(pivot, 9.0, Color32::from_rgb(36, 43, 56));
+        p.circle_stroke(pivot, 9.0, Stroke::new(1.5, label_col));
+        p.line_segment([pivot, elbow], Stroke::new(3.0, Color32::from_rgb(205, 215, 230)));
+        p.line_segment([elbow, tip], Stroke::new(2.4, Color32::from_rgb(230, 238, 250)));
+        p.circle_filled(tip, 3.8, if playing { label_col } else { Color32::GRAY });
+        arm_resp.on_hover_text("Тонарм: нажмите для Play / Pause");
+        resp.on_hover_text("Винил: потяните мышкой для скрэтча!");
+
+        ui.add_space(4.0);
+        ui.vertical_centered(|ui| {
+            ui.label(egui::RichText::new(&title).size(13.5).strong().color(Color32::WHITE));
+        });
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.add_space(28.0);
+            if ui.add(egui::Button::new(egui::RichText::new("⏮").size(16.0)).frame(false)).clicked() { audio.prev_track(); }
+            ui.add_space(10.0);
+            let (play_r, play_resp) = ui.allocate_exact_size(egui::vec2(42.0, 42.0), Sense::click());
+            if play_resp.clicked() { audio.toggle_play_pause(); audio.play(SfxEvent::Click); }
+            let btn_col = if play_resp.hovered() { Color32::from_rgb(255, 225, 65) } else { label_col };
+            ui.painter().circle_filled(play_r.center(), 21.0, btn_col);
+            ui.painter().text(play_r.center(), egui::Align2::CENTER_CENTER, if playing { "⏸" } else { "▶" }, egui::FontId::proportional(17.0), Color32::from_rgb(12, 16, 20));
+            ui.add_space(10.0);
+            if ui.add(egui::Button::new(egui::RichText::new("⏭").size(16.0)).frame(false)).clicked() { audio.next_track(); }
+            ui.add_space(8.0);
+            if ui.add(egui::Button::new(egui::RichText::new(if muted { "🔇" } else { "🔊" }).size(14.0)).frame(false)).clicked() { audio.toggle_mute(); }
+        });
+        ui.separator();
+        if ui.add(egui::Slider::new(&mut vm, 0.0..=1.0).text("🎵 Master")).changed() { audio.set_volume(vm); }
+        if ui.add(egui::Slider::new(&mut vb, 0.0..=1.0).text("🔊 Bass")).changed() { audio.set_bass(vb); }
+        if ui.add(egui::Slider::new(&mut vs, 0.0..=1.0).text("🖱 SFX")).changed() { if let Ok(mut s) = audio.state.lock() { s.sfx_volume = vs; } }
+    }
+}
+
