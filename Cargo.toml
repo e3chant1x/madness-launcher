@@ -18,10 +18,11 @@ sha2 = "0.11.3"
 toml = "0.8"
 flate2 = "1.0"
 zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
-
 sysinfo = "0.33"
-rodio = { version = "0.20", default-features = false, features = ["wav", "vorbis"] }
 
 [profile.release]
 opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
 strip = true

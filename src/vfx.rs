@@ -114,7 +114,7 @@ impl Default for VfxEngine {
             custom_multi_colors: [Color32::from_rgb(18, 16, 42), Color32::from_rgb(32, 34, 78), Color32::from_rgb(54, 72, 134), Color32::from_rgb(86, 168, 224), Color32::from_rgb(162, 236, 255)],
             multi_palette_idx: None,
             settings_dirty: false, cur_p: (p.0 as f32, p.1 as f32, p.2 as f32), cur_s: (s.0 as f32, s.1 as f32, s.2 as f32),
-            show_orbs: true, show_grid: true, show_particles: true, orb_speed: 1.0,
+            show_orbs: true, show_grid: true, show_particles: false, orb_speed: 1.0,
             snow: crate::snow::SnowEngine::default(),
             weather: crate::weather::WeatherEngine::default(),
             pet: crate::creeper_pet::MascotPet::default(),
@@ -242,7 +242,7 @@ impl VfxEngine {
             let mut y = oy; while y < max_y { bg.line_segment([Pos2::new(0.0, y), Pos2::new(max_x, y)], Stroke::new(1.0, grid_col)); y += step; }
         }
         if is_busy || theme_anim || self.show_orbs || self.show_particles || self.flash_alpha > 0.0 || self.tab_fade < 1.0 || !self.particles.is_empty() {
-            ctx.request_repaint();
+            if is_busy { ctx.request_repaint(); }
         }
     }
 
