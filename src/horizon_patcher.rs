@@ -142,6 +142,44 @@ pub fn ensure_horizon_binary(progress: &Arc<Mutex<LaunchProgress>>, logs: &Arc<M
     }
 }
 
+fn auto_download_26_4_1(base: &Path, progress: &Arc<Mutex<LaunchProgress>>, logs: &Arc<Mutex<LogStore>>) -> Result<(), String> {
+    let vdir = base.join("versions").join("26.4.1");
+    let vjson = vdir.join("26.4.1.json");
+    let vjar = vdir.join("26.4.1.jar");
+    if vjson.exists() && vjar.exists() {
+        return Ok(());
+    }
+    fs::create_dir_all(&vdir).map_err(|e| e.to_string())?;
+    if let Ok(mut p) = progress.lock() {
+        p.message = "Скачивание базового клиента Minecraft 26.4.1 для Horizon...".into();
+    }
+    if let Ok(mut lg) = logs.lock() {
+        lg.push_line("[Horizon-Prepare] Загрузка манифеста Mojang для 26.4.1...".into(), false);
+    }
+    let http = crate::api::client("")?;
+    let manifest: serde_json::Value = http
+        .get("https://mojang.com")
+        .send().map_err(|e| e.to_string())?
+        .json().map_err(|e| e.to_string())?;
+    let ver_url = manifest["versions"].as_array()
+        .and_then(|arr| arr.iter().find(|v| v["id"].as_str() == Some("26.4.1")))
+        .and_then(|v| v["url"].as_str())
+        .ok_or_else(|| "Версия 26.4.1 не найдена в манифесте Mojang".to_string())?;
+
+    let ver_meta_bytes = http.get(ver_url).send().map_err(|e| e.to_string())?.bytes().map_err(|e| e.to_string())?;
+    fs::write(&vjson, &ver_meta_bytes).map_err(|e| e.to_string())?;
+    let ver_meta: serde_json::Value = serde_json::from_slice(&ver_meta_bytes).map_err(|e| e.to_string())?;
+    let jar_url = ver_meta["downloads"]["client"]["url"].as_str()
+        .ok_or_else(|| "URL client.jar для 26.4.1 не найден".to_string())?;
+
+    if let Ok(mut lg) = logs.lock() {
+        lg.push_line("[Horizon-Prepare] Скачивание 26.4.1.jar...".into(), false);
+    }
+    let jar_bytes = http.get(jar_url).send().map_err(|e| e.to_string())?.bytes().map_err(|e| e.to_string())?;
+    fs::write(&vjar, &jar_bytes).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 /// Подготавливает игровые ассеты из локального кэша madness-launcher через horizon-prepare
 pub fn ensure_horizon_resources(progress: &Arc<Mutex<LaunchProgress>>, logs: &Arc<Mutex<LogStore>>) -> Result<PathBuf, String> {
     let base = crate::api::base_dir();
@@ -149,8 +187,9 @@ pub fn ensure_horizon_resources(progress: &Arc<Mutex<LaunchProgress>>, logs: &Ar
     if out_dir.exists() && fs::read_dir(&out_dir).map(|mut d| d.next().is_some()).unwrap_or(false) {
         return Ok(out_dir);
     }
+    auto_download_26_4_1(&base, progress, logs)?;
     if let Ok(mut p) = progress.lock() {
-        p.message = "Экспорт текстур и моделей Minecraft в формат Horizon...".into();
+        p.message = "Экспорт текстур и моделей Minecraft 26.4.1 в формат Horizon...".into();
     }
     if let Ok(mut lg) = logs.lock() {
         lg.push_line("=== Запуск horizon-prepare (экспорт ресурсов в Vulkan/Horizon) ===".into(), false);
@@ -163,18 +202,18 @@ pub fn ensure_horizon_resources(progress: &Arc<Mutex<LaunchProgress>>, logs: &Ar
         c.current_dir(horizon_repo_dir()).args(["run", "-p", "horizon-prepare", "--"]);
         c
     };
-    let status = cmd
+    let output = cmd
         .arg("--prepare")
         .arg("--minecraft-dir").arg(&base)
         .arg("--root").arg(horizon_repo_dir())
         .arg("--output").arg(&out_dir)
         .arg("--java-home").arg("/usr/lib/jvm/java-27-openjdk")
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .status()
+        .output()
         .map_err(|e| format!("Ошибка запуска horizon-prepare: {e}"))?;
-    if !status.success() {
-        return Err("horizon-prepare завершился с ошибкой (убедись, что в лаунчере скачана хотя бы одна версия Minecraft)".into());
+    if !output.status.success() {
+        let err_tail = String::from_utf8_lossy(&output.stderr);
+        let msg = err_tail.lines().rev().take(6).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join(" | ");
+        return Err(format!("horizon-prepare ошибка: {}", msg));
     }
     Ok(out_dir)
 }
