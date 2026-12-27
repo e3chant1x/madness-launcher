@@ -31,7 +31,7 @@ api = "0.2"
 side = "both"
 builtin = true
 default_enabled = true
-capabilities = []
+capabilities = ["registries"]
 "#;
 
 pub fn horizon_repo_dir() -> PathBuf {
