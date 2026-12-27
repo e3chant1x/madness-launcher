@@ -106,13 +106,13 @@ pub fn stage_java_mods_for_horizon(inst_dir: &Path, logs: &Arc<Mutex<LogStore>>)
     staged
 }
 
-/// Находит или компилирует нативный `horizon-client` из shared-target
+/// Находит или компилирует нативный `horizon-game` из shared-target
 pub fn ensure_horizon_binary(progress: &Arc<Mutex<LaunchProgress>>, logs: &Arc<Mutex<LogStore>>) -> Result<PathBuf, String> {
-    let shared_rel = PathBuf::from("/home/madness/.cargo/shared-target/release/horizon-client");
+    let shared_rel = PathBuf::from("/home/madness/.cargo/shared-target/release/horizon-game");
     if shared_rel.exists() {
         return Ok(shared_rel);
     }
-    let shared_dbg = PathBuf::from("/home/madness/.cargo/shared-target/debug/horizon-client");
+    let shared_dbg = PathBuf::from("/home/madness/.cargo/shared-target/debug/horizon-game");
     if shared_dbg.exists() {
         return Ok(shared_dbg);
     }
@@ -121,23 +121,23 @@ pub fn ensure_horizon_binary(progress: &Arc<Mutex<LaunchProgress>>, logs: &Arc<M
         p.message = "Первая компиляция Horizon (Rust + Vulkan + JVM Port)...".into();
     }
     if let Ok(mut lg) = logs.lock() {
-        lg.push_line("=== Сборка horizon-client (cargo build -p horizon-client) ===".into(), false);
+        lg.push_line("=== Сборка horizon-game (cargo build -p horizon-game) ===".into(), false);
     }
 
     let status = Command::new("cargo")
         .current_dir(horizon_repo_dir())
-        .args(["build", "-p", "horizon-client"])
+        .args(["build", "-p", "horizon-game"])
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
         .status()
         .map_err(|e| format!("Ошибка запуска cargo: {e}"))?;
 
     if !status.success() {
-        return Err("Сборка horizon-client завершилась с ошибкой".into());
+        return Err("Сборка horizon-game завершилась с ошибкой".into());
     }
     if shared_dbg.exists() {
         Ok(shared_dbg)
     } else {
-        Err("Бинарник horizon-client не найден после сборки".into())
+        Err("Бинарник horizon-game не найден после сборки".into())
     }
 }
