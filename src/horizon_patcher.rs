@@ -31,6 +31,7 @@ api = "0.2"
 side = "both"
 builtin = true
 default_enabled = true
+capabilities = []
 "#;
 
 pub fn horizon_repo_dir() -> PathBuf {
