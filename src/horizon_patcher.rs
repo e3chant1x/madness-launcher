@@ -158,7 +158,7 @@ fn auto_download_26_4_1(base: &Path, progress: &Arc<Mutex<LaunchProgress>>, logs
     }
     let http = crate::api::client("")?;
     let manifest: serde_json::Value = http
-        .get("https://mojang.com")
+        .get(&format!("https://{}/mc/game/version_manifest_v2.json", crate::api::MOJANG_META_HOST))
         .send().map_err(|e| e.to_string())?
         .json().map_err(|e| e.to_string())?;
     let ver_url = manifest["versions"].as_array()

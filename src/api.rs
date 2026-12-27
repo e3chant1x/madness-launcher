@@ -1,4 +1,4 @@
-const MOJANG_META_HOST: &str = "piston-meta.mojang.com";
+pub const MOJANG_META_HOST: &str = "piston-meta.mojang.com";
 const FABRIC_META_HOST: &str = "meta.fabricmc.net";
 
 use serde::Deserialize;
