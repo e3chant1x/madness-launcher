@@ -108,11 +108,11 @@ pub fn stage_java_mods_for_horizon(inst_dir: &Path, logs: &Arc<Mutex<LogStore>>)
 
 /// Находит или компилирует нативный `horizon-game` из shared-target
 pub fn ensure_horizon_binary(progress: &Arc<Mutex<LaunchProgress>>, logs: &Arc<Mutex<LogStore>>) -> Result<PathBuf, String> {
-    let shared_rel = PathBuf::from("/home/madness/.cargo/shared-target/release/horizon-game");
+    let shared_rel = PathBuf::from("/home/madness/.cargo/shared-target/release/horizon-client");
     if shared_rel.exists() {
         return Ok(shared_rel);
     }
-    let shared_dbg = PathBuf::from("/home/madness/.cargo/shared-target/debug/horizon-game");
+    let shared_dbg = PathBuf::from("/home/madness/.cargo/shared-target/debug/horizon-client");
     if shared_dbg.exists() {
         return Ok(shared_dbg);
     }
