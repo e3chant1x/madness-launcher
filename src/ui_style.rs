@@ -1,21 +1,201 @@
-use eframe::egui::{self, Color32, CornerRadius, Stroke};
+use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
+
+pub const CARD_RADIUS: u8 = 12;
+pub const SUB_CARD_RADIUS: u8 = 9;
+pub const BTN_RADIUS: u8 = 8;
+
+pub const CARD_PADDING: i8 = 16;
+pub const SUB_CARD_PADDING: Vec2 = egui::vec2(12.0, 10.0);
+
+pub const SECTION_GAP: f32 = 14.0;
+pub const ITEM_GAP: f32 = 8.0;
+pub const ROW_HEIGHT: f32 = 30.0;
+pub const CONTROL_WIDTH: f32 = 185.0;
+
+pub fn themed_glass_fill(ac: Color32, alpha: u8, boost: f32) -> Color32 {
+    Color32::from_rgba_unmultiplied(
+        (14.0 + ac.r() as f32 * boost).min(255.0) as u8,
+        (17.0 + ac.g() as f32 * boost).min(255.0) as u8,
+        (25.0 + ac.b() as f32 * boost).min(255.0) as u8,
+        alpha,
+    )
+}
 
 pub fn card(ui: &mut egui::Ui, ac: Color32, add_contents: impl FnOnce(&mut egui::Ui)) {
+    let skin = crate::ui_skins::UiSkin::from_ctx(ui.ctx());
+    let (fill, stroke) = skin.card_fill_and_stroke(ac, false);
+    let cr = CornerRadius::same(skin.card_radius());
     egui::Frame::NONE
-        .fill(Color32::from_rgba_unmultiplied(16, 20, 29, 232))
-        .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(ac.r(), ac.g(), ac.b(), 60)))
-        .corner_radius(CornerRadius::same(12))
-        .inner_margin(egui::Margin::same(14))
-        .show(ui, add_contents);
+        .fill(fill)
+        .stroke(stroke)
+        .corner_radius(cr)
+        .inner_margin(egui::Margin::same(CARD_PADDING))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let r = ui.max_rect().expand(CARD_PADDING as f32);
+            skin.decorate_card(ui, r, ac);
+            add_contents(ui);
+        });
 }
 
 pub fn sub_card(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
+    let ac = ui.visuals().selection.bg_fill;
+    sub_card_themed(ui, ac, add_contents);
+}
+
+pub fn sub_card_themed(ui: &mut egui::Ui, ac: Color32, add_contents: impl FnOnce(&mut egui::Ui)) {
+    let skin = crate::ui_skins::UiSkin::from_ctx(ui.ctx());
+    let (fill, stroke) = skin.card_fill_and_stroke(ac, true);
+    let cr = CornerRadius::same(skin.btn_radius());
     egui::Frame::NONE
-        .fill(Color32::from_rgba_unmultiplied(23, 29, 41, 220))
-        .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 18)))
-        .corner_radius(CornerRadius::same(9))
-        .inner_margin(egui::Margin::symmetric(12, 9))
-        .show(ui, add_contents);
+        .fill(fill)
+        .stroke(stroke)
+        .corner_radius(cr)
+        .inner_margin(egui::Margin::symmetric(SUB_CARD_PADDING.x as i8, SUB_CARD_PADDING.y as i8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add_contents(ui);
+        });
+}
+
+pub fn card_header(ui: &mut egui::Ui, title: &str) {
+    ui.label(egui::RichText::new(title).size(15.5).strong());
+    ui.add_space(6.0);
+}
+
+pub fn toggle_row(ui: &mut egui::Ui, val: &mut bool, label: &str, hint: Option<&str>) {
+    ui.allocate_ui_with_layout(
+        egui::vec2(ui.available_width(), ROW_HEIGHT),
+        egui::Layout::left_to_right(egui::Align::Center),
+
+        |ui| {
+            ui.vertical(|ui| {
+                ui.label(egui::RichText::new(label).size(13.5));
+                if let Some(h) = hint { ui.label(egui::RichText::new(h).small().weak()); }
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                crate::ios_toggle(ui, val, "");
+            });
+        },
+    );
+}
+
+pub fn control_row(ui: &mut egui::Ui, label: &str, hint: Option<&str>, add_control: impl FnOnce(&mut egui::Ui, f32)) {
+    ui.allocate_ui_with_layout(
+        egui::vec2(ui.available_width(), ROW_HEIGHT),
+        egui::Layout::left_to_right(egui::Align::Center),
+
+        |ui| {
+            ui.vertical(|ui| {
+                ui.label(egui::RichText::new(label).size(13.5));
+                if let Some(h) = hint { ui.label(egui::RichText::new(h).small().weak()); }
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                add_control(ui, CONTROL_WIDTH);
+            });
+        },
+    );
+}
+/// Кастомный акцентный слайдер в стиле карточек палитр (без серых элементов egui)
+pub fn accent_slider_f32(ui: &mut egui::Ui, val: &mut f32, range: std::ops::RangeInclusive<f32>, width: f32, ac: Color32, fmt: &str) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 26.0), Sense::click_and_drag());
+    let min = *range.start();
+    let max = *range.end();
+    let mut changed = false;
+
+    if resp.is_pointer_button_down_on() {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            let track_left = rect.left() + 6.0;
+            let track_right = rect.right() - 56.0;
+            let t = ((pos.x - track_left) / (track_right - track_left).max(1.0)).clamp(0.0, 1.0);
+            *val = min + t * (max - min);
+            changed = true;
+        }
+    }
+
+    let p = ui.painter();
+    let (r, g, b) = (ac.r(), ac.g(), ac.b());
+    p.rect_filled(rect, CornerRadius::same(6), Color32::from_rgba_unmultiplied(r, g, b, if resp.hovered() { 32 } else { 18 }));
+    p.rect_stroke(rect, CornerRadius::same(6), Stroke::new(1.0, Color32::from_rgba_unmultiplied(r, g, b, 130)), StrokeKind::Inside);
+
+    // Моноширинный бейдж значения справа
+    let val_r = Rect::from_min_max(Pos2::new(rect.right() - 50.0, rect.top() + 3.0), Pos2::new(rect.right() - 3.0, rect.bottom() - 3.0));
+    p.rect_filled(val_r, CornerRadius::same(4), Color32::from_rgb(14, 18, 26));
+    p.rect_stroke(val_r, CornerRadius::same(4), Stroke::new(1.0, Color32::from_rgba_unmultiplied(r, g, b, 160)), StrokeKind::Inside);
+    let txt = fmt.replace("{}", &format!("{:.1}", val));
+    p.text(val_r.center(), egui::Align2::CENTER_CENTER, txt, egui::FontId::monospace(10.0), Color32::WHITE);
+
+    // Полоса прогресса
+    let track = Rect::from_min_max(Pos2::new(rect.left() + 7.0, rect.top() + 9.0), Pos2::new(val_r.left() - 6.0, rect.bottom() - 9.0));
+    p.rect_filled(track, CornerRadius::same(3), Color32::from_rgb(14, 18, 26));
+    let frac = ((*val - min) / (max - min).max(0.0001)).clamp(0.0, 1.0);
+    let fill = Rect::from_min_max(track.min, Pos2::new(track.left() + track.width() * frac, track.bottom()));
+    p.rect_filled(fill, CornerRadius::same(3), ac);
+    changed
+}
+
+pub fn accent_slider_u32(ui: &mut egui::Ui, val: &mut u32, range: std::ops::RangeInclusive<u32>, width: f32, ac: Color32, suffix: &str) -> bool {
+    
+    let min = *range.start() as f32;
+    let max = *range.end() as f32;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 26.0), Sense::click_and_drag());
+    let mut changed = false;
+    if resp.is_pointer_button_down_on() {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            let track_left = rect.left() + 6.0;
+            let track_right = rect.right() - 56.0;
+            let t = ((pos.x - track_left) / (track_right - track_left).max(1.0)).clamp(0.0, 1.0);
+            let nv = (min + t * (max - min)).round() as u32;
+            if nv != *val { *val = nv; changed = true; }
+        }
+    }
+    let p = ui.painter();
+    let (r, g, b) = (ac.r(), ac.g(), ac.b());
+    p.rect_filled(rect, CornerRadius::same(6), Color32::from_rgba_unmultiplied(r, g, b, if resp.hovered() { 32 } else { 18 }));
+    p.rect_stroke(rect, CornerRadius::same(6), Stroke::new(1.0, Color32::from_rgba_unmultiplied(r, g, b, 130)), StrokeKind::Inside);
+    let val_r = Rect::from_min_max(Pos2::new(rect.right() - 50.0, rect.top() + 3.0), Pos2::new(rect.right() - 3.0, rect.bottom() - 3.0));
+    p.rect_filled(val_r, CornerRadius::same(4), Color32::from_rgb(14, 18, 26));
+    p.rect_stroke(val_r, CornerRadius::same(4), Stroke::new(1.0, Color32::from_rgba_unmultiplied(r, g, b, 160)), StrokeKind::Inside);
+    p.text(val_r.center(), egui::Align2::CENTER_CENTER, format!("{}{}", *val, suffix), egui::FontId::monospace(10.0), Color32::WHITE);
+    let track = Rect::from_min_max(Pos2::new(rect.left() + 7.0, rect.top() + 9.0), Pos2::new(val_r.left() - 6.0, rect.bottom() - 9.0));
+    p.rect_filled(track, CornerRadius::same(3), Color32::from_rgb(14, 18, 26));
+    let frac = ((*val as f32 - min) / (max - min).max(1.0)).clamp(0.0, 1.0);
+    let fill = Rect::from_min_max(track.min, Pos2::new(track.left() + track.width() * frac, track.bottom()));
+    p.rect_filled(fill, CornerRadius::same(3), ac);
+    changed
+}
+
+/// Кастомный счетчик (− [ 12 ] +) взамен серых DragValue
+
+pub fn accent_slider_usize(ui: &mut egui::Ui, val: &mut usize, range: std::ops::RangeInclusive<usize>, width: f32, ac: Color32, suffix: &str) -> bool {
+    let mut v = *val as u32;
+    let changed = accent_slider_u32(ui, &mut v, (*range.start() as u32)..=(*range.end() as u32), width, ac, suffix);
+    if changed { *val = v as usize; }
+    changed
+}
+
+pub fn accent_stepper(ui: &mut egui::Ui, val: &mut u32, range: std::ops::RangeInclusive<u32>, label: &str, ac: Color32) {
+    let (r, g, b) = (ac.r(), ac.g(), ac.b());
+    egui::Frame::NONE
+        .fill(Color32::from_rgba_unmultiplied(r, g, b, 18))
+        .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(r, g, b, 120)))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(egui::Margin::symmetric(6, 2))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                ui.label(egui::RichText::new(label).small().weak());
+                if ui.small_button("−").clicked() && *val > *range.start() { *val -= 1; }
+                ui.label(egui::RichText::new(format!("{:02}", *val)).monospace().strong().color(Color32::WHITE));
+                if ui.small_button("+").clicked() && *val < *range.end() { *val += 1; }
+            });
+        });
+}
+
+pub fn subtab_btn(ui: &mut egui::Ui, title: &str, selected: bool, ac: Color32) -> egui::Response {
+    let text_col = if selected { Color32::from_rgb(12, 16, 20) } else { Color32::WHITE };
+    let fill_col = if selected { ac } else { Color32::from_rgb(26, 32, 44) };
+    ui.add(egui::Button::new(egui::RichText::new(title).strong().color(text_col)).fill(fill_col).corner_radius(CornerRadius::same(BTN_RADIUS)).min_size(egui::vec2(0.0, 30.0)))
 }
 
 pub fn badge(ui: &mut egui::Ui, text: &str, col: Color32) {
@@ -24,16 +204,45 @@ pub fn badge(ui: &mut egui::Ui, text: &str, col: Color32) {
         .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 95)))
         .corner_radius(CornerRadius::same(6))
         .inner_margin(egui::Margin::symmetric(7, 2))
-        .show(ui, |ui| {
-            ui.label(egui::RichText::new(text).small().strong().color(col));
-        });
+        .show(ui, |ui| { ui.label(egui::RichText::new(text).small().strong().color(col)); });
 }
 
 pub fn accent_btn(ui: &mut egui::Ui, text: &str, ac: Color32) -> egui::Response {
+    ui.add(egui::Button::new(egui::RichText::new(text).strong().color(Color32::from_rgb(12, 16, 20))).fill(ac).corner_radius(CornerRadius::same(BTN_RADIUS)).min_size(egui::vec2(0.0, 32.0)))
+}
+
+/// Стильная тёмная кнопка с акцентной подсветкой при наведении (замена серым egui::Button)
+pub fn glass_btn(ui: &mut egui::Ui, text: &str, ac: Color32, min_w: f32) -> egui::Response {
+    let _hovered_stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(ac.r(), ac.g(), ac.b(), 140));
     ui.add(
-        egui::Button::new(egui::RichText::new(text).strong().color(Color32::from_rgb(12, 16, 20)))
-            .fill(ac)
-            .corner_radius(CornerRadius::same(8))
-            .min_size(egui::vec2(0.0, 32.0)),
-    )
+        egui::Button::new(egui::RichText::new(text).size(12.5).color(Color32::from_rgb(225, 232, 242)))
+            .fill(themed_glass_fill(ac, 150, 0.12))
+            .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 24)))
+            .corner_radius(CornerRadius::same(crate::ui_skins::UiSkin::from_ctx(ui.ctx()).btn_radius()))
+            .min_size(egui::vec2(min_w, 27.0)),
+    ).on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Векторная кнопка удаления (корзина/крест на painter, без кривых эмодзи)
+pub fn danger_icon_btn(ui: &mut egui::Ui, size: f32) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
+    let hov = resp.hovered();
+    let p = ui.painter();
+    let bg = if hov { Color32::from_rgba_unmultiplied(235, 68, 68, 45) } else { Color32::from_rgb(28, 32, 44) };
+    let fg = if hov { Color32::from_rgb(255, 110, 110) } else { Color32::from_rgb(155, 165, 180) };
+    p.rect_filled(rect, CornerRadius::same(7), bg);
+    p.rect_stroke(rect, CornerRadius::same(7), Stroke::new(1.0, if hov { fg } else { Color32::from_rgba_unmultiplied(255, 255, 255, 22) }), StrokeKind::Inside);
+
+    // Рисуем аккуратную векторную корзину
+    let c = rect.center();
+    let st = Stroke::new(1.4, fg);
+    // Крышка
+    p.line_segment([Pos2::new(c.x - 5.5, c.y - 4.0), Pos2::new(c.x + 5.5, c.y - 4.0)], st);
+    p.line_segment([Pos2::new(c.x - 2.0, c.y - 6.0), Pos2::new(c.x + 2.0, c.y - 6.0)], st);
+    // Ведро
+    let body = Rect::from_min_max(Pos2::new(c.x - 4.0, c.y - 2.0), Pos2::new(c.x + 4.0, c.y + 5.5));
+    p.rect_stroke(body, CornerRadius::same(1), st, StrokeKind::Inside);
+    p.line_segment([Pos2::new(c.x - 1.5, c.y - 0.5), Pos2::new(c.x - 1.5, c.y + 3.8)], Stroke::new(1.1, fg));
+    p.line_segment([Pos2::new(c.x + 1.5, c.y - 0.5), Pos2::new(c.x + 1.5, c.y + 3.8)], Stroke::new(1.1, fg));
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }

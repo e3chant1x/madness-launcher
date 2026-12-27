@@ -24,6 +24,9 @@ pub fn spawn_dna_random_pack(api_host: String, proxy: String, hardcore_beta: boo
             fabric_version: Some(loader_ver),
             ram_gb: Some(4),
             jvm_args: String::new(),
+            gc_mode: Default::default(),
+            use_patched_core: false,
+            enable_profiler: false,
         };
         if let Err(e) = inst.save() {
             if let Ok(mut p) = prog.lock() { p.active = false; p.message = format!("Ошибка ДНК: {}", e); }

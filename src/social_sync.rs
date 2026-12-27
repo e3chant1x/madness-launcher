@@ -44,7 +44,7 @@ pub fn spawn_import_from_snapshot(snap: SharedPackSnapshot, api_host: String, pr
 }
 
 fn import_snapshot_blocking(snap: &SharedPackSnapshot, api_host: &str, proxy_url: &str, prog: &Arc<Mutex<LaunchProgress>>) -> Result<String, String> {
-    let inst = Instance { id: slugify(&snap.name), name: snap.name.clone(), mc_version: snap.mc.clone(), loader_name: snap.loader.clone(), fabric_version: snap.fabric.clone(), ram_gb: None, jvm_args: String::new() };
+    let inst = Instance { id: slugify(&snap.name), name: snap.name.clone(), mc_version: snap.mc.clone(), loader_name: snap.loader.clone(), fabric_version: snap.fabric.clone(), ram_gb: None, jvm_args: String::new(), gc_mode: Default::default(), use_patched_core: false, enable_profiler: false };
     inst.save()?;
     let (inst_dir, mods_dir) = (inst.dir(), inst.dir().join("mods"));
     for (rel_cfg, content) in &snap.configs {

@@ -11,13 +11,20 @@ impl MadnessLauncher {
  }
 
     pub fn launch_instance(&mut self, inst: &Instance, prefix: &str) {
+        self.launch_instance_to_server(inst, prefix, None);
+    }
+
+    pub fn launch_instance_to_server(&mut self, inst: &Instance, prefix: &str, server: Option<String>) {
         let ram = inst.ram_gb.unwrap_or(self.ram_gb);
         {
             let mut p = self.progress.lock().unwrap_or_else(|e| e.into_inner());
             p.active = true; p.done = 0; p.total = 0;
-            p.message = format!("{} «{}»...", prefix, inst.name);
+            p.message = match &server {
+                Some(srv) => format!("{} «{}» -> {}...", prefix, inst.name, srv),
+                None => format!("{} «{}»...", prefix, inst.name),
+            };
         }
-        runner::launch_game_async(inst.mc_version.clone(), inst.mod_loader(), inst.fabric_version.clone(), self.account.clone(), ram, inst.jvm_args.clone(), self.proxy_url.clone(), self.java_path.clone(), inst.dir(), Arc::clone(&self.progress), Arc::clone(&self.logs));
+        runner::launch_game_async(inst.mc_version.clone(), inst.mod_loader(), inst.fabric_version.clone(), self.account.clone(), ram, inst.jvm_args.clone(), self.proxy_url.clone(), self.java_path.clone(), inst.dir(), server, Arc::clone(&self.progress), Arc::clone(&self.logs));
     }
 
  pub fn render_play(&mut self, ui: &mut egui::Ui) {
@@ -134,44 +141,63 @@ impl MadnessLauncher {
  return;
  }
  crate::instances_grid::render_instances_grid(self, ui);
- ui.add_space(10.0);
- let ac_c = self.vfx.accent();
- crate::ui_style::card(ui, ac_c, |ui| {
+ ui.add_space(crate::ui_style::SECTION_GAP);
+ let ac = self.vfx.accent();
+ crate::ui_style::card(ui, ac, |ui| {
  ui.horizontal(|ui| {
- ui.heading(egui::RichText::new("✨ Создать новую сборку").color(ac_c));
+ crate::ui_style::card_header(ui, "✨ Создать новую сборку");
  ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
- if crate::ios_toggle(ui, &mut self.only_releases, "Только релизы").changed() { self.selected_idx = 0; self.refresh_fabric(); }
+ if crate::ios_toggle(ui, &mut self.only_releases, "Только релизы").changed() {
+ self.selected_idx = 0;
+ self.refresh_fabric();
+ }
  });
  });
- ui.add_space(8.0);
- ui.horizontal(|ui| {
- ui.label("Название:");
- ui.add(egui::TextEdit::singleline(&mut self.new_inst_name).hint_text("Моя сборка...").desired_width(220.0));
- });
- ui.add_space(4.0);
+ ui.add_space(crate::ui_style::ITEM_GAP);
+
  let filtered: Vec<McVersionEntry> = self.mc_versions.iter().filter(|v| !self.only_releases || v.ver_type == "release").cloned().collect();
  let mc_label = filtered.get(self.selected_idx).map(|v| v.id.clone()).unwrap_or_default();
+
+ ui.columns(2, |cols| {
+ crate::ui_style::control_row(&mut cols[0], "Название сборки", None, |ui, w| {
+ ui.add_sized([w + 30.0, 28.0], egui::TextEdit::singleline(&mut self.new_inst_name).hint_text("Моя сборка..."));
+ });
+ cols[0].add_space(crate::ui_style::ITEM_GAP);
+ crate::ui_style::control_row(&mut cols[0], "Версия Minecraft", None, |ui, w| {
  let prev = self.selected_idx;
- egui::ComboBox::from_label("Версия MC").selected_text(&mc_label).show_ui(ui, |ui| {
+ egui::ComboBox::from_id_salt("new_inst_mc_combo").width(w + 30.0).selected_text(&mc_label).show_ui(ui, |ui| {
  for (i, v) in filtered.iter().enumerate() { ui.selectable_value(&mut self.selected_idx, i, &v.id); }
  });
  if prev != self.selected_idx { self.refresh_fabric(); }
- ui.horizontal(|ui| {
- ui.label("Загрузчик:");
- for ld in [ModLoader::Vanilla, ModLoader::Fabric, ModLoader::NeoForge] {
- if ui.selectable_value(&mut self.loader, ld, ld.label()).clicked() { self.refresh_fabric(); }
+ });
+
+ crate::ui_style::control_row(&mut cols[1], "Загрузчик", None, |ui, _| {
+ for ld in [ModLoader::Horizon, ModLoader::NeoForge, ModLoader::Fabric, ModLoader::Vanilla] {
+ if crate::ui_style::subtab_btn(ui, ld.label(), self.loader == ld, ac).clicked() {
+ self.loader = ld;
+ self.refresh_fabric();
  }
+ }
+ });
+ cols[1].add_space(crate::ui_style::ITEM_GAP);
  if self.loader == ModLoader::Fabric {
+ crate::ui_style::control_row(&mut cols[1], "Версия Fabric", None, |ui, w| {
  let fl_label = self.fabric_loaders.get(self.fabric_idx).map(|f| f.loader.version.clone()).unwrap_or_else(|| "Нет".to_owned());
- egui::ComboBox::from_id_salt("fl_combo").selected_text(fl_label).show_ui(ui, |ui| {
+ egui::ComboBox::from_id_salt("fl_combo").width(w + 30.0).selected_text(fl_label).show_ui(ui, |ui| {
  for (i, f) in self.fabric_loaders.iter().enumerate() { ui.selectable_value(&mut self.fabric_idx, i, &f.loader.version); }
  });
+ });
+ } else {
+ cols[1].allocate_exact_size(egui::vec2(cols[1].available_width(), crate::ui_style::ROW_HEIGHT), egui::Sense::hover());
  }
  });
- if ui.button("Создать и скачать ядро сборки").clicked() {
+
+ ui.add_space(crate::ui_style::SECTION_GAP);
+ ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+ if crate::ui_style::accent_btn(ui, "🚀 Создать и скачать ядро сборки", ac).clicked() {
  if let Some(mc) = self.current_mc() {
  let fver = if self.loader == ModLoader::Fabric { self.fabric_loaders.get(self.fabric_idx).map(|f| f.loader.version.clone()) } else { None };
- let inst = Instance { id: slugify(&self.new_inst_name), name: self.new_inst_name.trim().to_owned(), mc_version: mc.id.clone(), loader_name: self.loader.label().to_owned(), fabric_version: fver.clone(), ram_gb: None, jvm_args: String::new() };
+ let inst = Instance { id: slugify(&self.new_inst_name), name: self.new_inst_name.trim().to_owned(), mc_version: mc.id.clone(), loader_name: self.loader.label().to_owned(), fabric_version: fver.clone(), ram_gb: None, jvm_args: String::new(), gc_mode: Default::default(), use_patched_core: false, enable_profiler: false };
  if inst.save().is_ok() {
  self.instances = instances::list_instances();
  self.tab = Tab::Play;
@@ -200,304 +226,254 @@ impl MadnessLauncher {
  }
  }
  });
+ });
  }
 
  pub fn render_instance_editor(&mut self, ui: &mut egui::Ui, idx: usize) {
  let mut inst = self.instances[idx].clone();
+ let ac = self.vfx.accent();
  ui.horizontal(|ui| {
- if ui.button("← Назад к сборкам").clicked() {
+ if crate::ui_style::subtab_btn(ui, "← Назад к сборкам", false, ac).clicked() {
  self.editing_instance = None;
  return;
  }
+ ui.add_space(6.0);
  ui.heading(format!("Настройка сборки: {}", inst.name));
  });
- ui.add_space(8.0);
+ ui.add_space(crate::ui_style::SECTION_GAP);
 
- egui::Frame::group(ui.style()).corner_radius(egui::CornerRadius::same(10)).show(ui, |ui| {
- ui.horizontal(|ui| {
- ui.label("Название:");
- ui.add(egui::TextEdit::singleline(&mut inst.name).desired_width(240.0));
- if ui.button("Открыть папку").clicked() {
- let _ = open::that(inst.dir());
- }
+ crate::ui_style::card(ui, ac, |ui| {
+ crate::ui_style::card_header(ui, "📦 Основные параметры и экспорт");
+ crate::ui_style::control_row(ui, "Название сборки", None, |ui, w| {
+ if ui.add(egui::Button::new("📂 Папка").min_size(egui::vec2(86.0, 28.0))).clicked() { let _ = open::that(inst.dir()); }
+ ui.add_sized([w + 40.0, 28.0], egui::TextEdit::singleline(&mut inst.name));
  });
- ui.add_space(6.0);
- ui.horizontal(|ui| {
- ui.label("Иконка сборки (путь PNG/JPG/WEBP):");
- ui.add(egui::TextEdit::singleline(&mut self.inst_icon_input).hint_text("/home/.../icon.png").desired_width(220.0));
- if ui.button("Установить").clicked() {
-     let src_p = std::path::Path::new(self.inst_icon_input.trim());
-     if src_p.is_file() {
-         let _ = std::fs::create_dir_all(inst.dir());
-         if std::fs::copy(src_p, inst.icon_path()).is_ok() {
-             self.icons.invalidate_local(ui.ctx(), &inst.icon_path());
-             self.status = "Иконка сборки обновлена.".to_owned();
-         }
-     } else {
-         self.status = "Ошибка: файл картинки не найден по указанному пути.".to_owned();
-     }
+ ui.add_space(crate::ui_style::ITEM_GAP);
+
+ crate::ui_style::control_row(ui, "Иконка сборки (PNG/JPG/WEBP)", None, |ui, w| {
+ if inst.icon_path().is_file() && ui.add(egui::Button::new("Сбросить").min_size(egui::vec2(76.0, 28.0))).clicked() {
+ let _ = std::fs::remove_file(inst.icon_path());
+ self.icons.invalidate_local(ui.ctx(), &inst.icon_path());
+ self.status = "Иконка сборки сброшена.".to_owned();
  }
- if inst.icon_path().is_file() && ui.button("Сбросить").clicked() {
-     let _ = std::fs::remove_file(inst.icon_path());
-     self.icons.invalidate_local(ui.ctx(), &inst.icon_path());
-     self.status = "Иконка сборки сброшена.".to_owned();
+ if ui.add(egui::Button::new("Применить").min_size(egui::vec2(86.0, 28.0))).clicked() {
+ let src_p = std::path::Path::new(self.inst_icon_input.trim());
+ if src_p.is_file() {
+ let _ = std::fs::create_dir_all(inst.dir());
+ if std::fs::copy(src_p, inst.icon_path()).is_ok() {
+ self.icons.invalidate_local(ui.ctx(), &inst.icon_path());
+ self.status = "Иконка сборки обновлена.".to_owned();
  }
+ } else { self.status = "Ошибка: файл картинки не найден.".to_owned(); }
+ }
+ ui.add_sized([w + 40.0, 28.0], egui::TextEdit::singleline(&mut self.inst_icon_input).hint_text("/home/.../icon.png"));
  });
- ui.add_space(6.0);
- ui.horizontal(|ui| {
- if ui.button("Моды сборки").clicked() {
- self.tab = Tab::InstMods;
- }
- if ui.button("Добавить моды из Modrinth").clicked() {
- self.tab = Tab::Mods;
- }
- ui.add(egui::TextEdit::singleline(&mut self.mrpack_ver_input).hint_text("1.0.0").desired_width(64.0));
- if ui.button("Экспортировать .mrpack").clicked() {
+ ui.add_space(crate::ui_style::ITEM_GAP);
+
+ crate::ui_style::control_row(ui, "Контент и экспорт .mrpack", None, |ui, _| {
+ if ui.add(egui::Button::new("📤 Экспорт .mrpack").min_size(egui::vec2(140.0, 28.0))).clicked() {
  match crate::mrpack_export::export_instance_mrpack(&inst, &self.mrpack_ver_input) {
- Ok(p) => {
- if let Some(parent) = p.parent() { let _ = open::that(parent); }
- self.status = format!("Сборка экспортирована: {}", p.display());
- }
+ Ok(p) => { if let Some(parent) = p.parent() { let _ = open::that(parent); } self.status = format!("Экспортировано: {}", p.display()); }
  Err(e) => self.status = format!("Ошибка экспорта: {}", e),
  }
  }
+ ui.add_sized([70.0, 28.0], egui::TextEdit::singleline(&mut self.mrpack_ver_input).hint_text("1.0.0"));
+ if ui.add(egui::Button::new("➕ Modrinth").min_size(egui::vec2(105.0, 28.0))).clicked() { self.tab = Tab::Mods; }
+ if ui.add(egui::Button::new("🧩 Моды").min_size(egui::vec2(85.0, 28.0))).clicked() { self.tab = Tab::InstMods; }
  });
- ui.add_space(8.0);
+ ui.add_space(crate::ui_style::ITEM_GAP);
 
  let mut use_custom_ram = inst.ram_gb.is_some();
- if crate::ios_toggle(ui, &mut use_custom_ram, "Индивидуальная память ОЗУ для этой сборки").changed() {
-     inst.ram_gb = if use_custom_ram { Some(self.ram_gb) } else { None };
-     self.instances[idx] = inst.clone();
-     let _ = inst.save();
+ crate::ui_style::toggle_row(ui, &mut use_custom_ram, "Индивидуальная память ОЗУ для этой сборки", None);
+ if use_custom_ram != inst.ram_gb.is_some() {
+ inst.ram_gb = if use_custom_ram { Some(self.ram_gb) } else { None };
+ self.instances[idx] = inst.clone();
+ let _ = inst.save();
  }
  if let Some(ref mut r) = inst.ram_gb {
-     if ui.add(egui::Slider::new(r, 2..=12).text("ОЗУ сборки (ГБ)")).changed() {
-         self.instances[idx].ram_gb = Some(*r);
-         let _ = self.instances[idx].save();
-     }
+ ui.add_space(crate::ui_style::ITEM_GAP);
+ crate::ui_style::control_row(ui, "ОЗУ сборки (ГБ)", None, |ui, w| {
+ if crate::ui_style::accent_slider_u32(ui, r, 2..=16, w + 40.0, ac, " ГБ") {
+ self.instances[idx].ram_gb = Some(*r);
+ let _ = self.instances[idx].save();
  }
-
- ui.add_space(6.0);
- ui.horizontal(|ui| {
- ui.label("Флаги JVM:");
- ui.add(egui::TextEdit::singleline(&mut inst.jvm_args).hint_text("-XX:+UseG1GC").desired_width(340.0));
+ });
+ }
+ ui.add_space(crate::ui_style::ITEM_GAP);
+ crate::ui_style::control_row(ui, "Флаги JVM", None, |ui, w| {
+ ui.add_sized([w + 140.0, 28.0], egui::TextEdit::singleline(&mut inst.jvm_args).hint_text("-XX:+UseG1GC"));
  });
  });
 
- ui.add_space(8.0);
- let ac_j = self.vfx.accent();
+ ui.add_space(crate::ui_style::SECTION_GAP);
  ui.columns(2, |cols| {
- {
- let ui = &mut cols[0];
- egui::Frame::group(ui.style()).corner_radius(egui::CornerRadius::same(10)).show(ui, |ui| {
- ui.strong("Версия ядра и загрузчика");
+ crate::ui_style::card(&mut cols[0], ac, |ui| {
+ crate::ui_style::card_header(ui, "⚙ Версия ядра и загрузчика");
  let filtered: Vec<McVersionEntry> = self.mc_versions.iter().filter(|v| !self.only_releases || v.ver_type == "release").cloned().collect();
  let mc_label = filtered.get(self.selected_idx).map(|v| v.id.clone()).unwrap_or_else(|| inst.mc_version.clone());
+ crate::ui_style::control_row(ui, "Версия MC", None, |ui, w| {
  let prev = self.selected_idx;
- egui::ComboBox::from_label("Версия MC").selected_text(&mc_label).show_ui(ui, |ui| {
- for (i, v) in filtered.iter().enumerate() {
- ui.selectable_value(&mut self.selected_idx, i, &v.id);
- }
+ egui::ComboBox::from_id_salt("edit_mc_combo").width(w).selected_text(&mc_label).show_ui(ui, |ui| {
+ for (i, v) in filtered.iter().enumerate() { ui.selectable_value(&mut self.selected_idx, i, &v.id); }
  });
- if prev != self.selected_idx {
- self.refresh_fabric();
- }
-
- ui.horizontal(|ui| {
- ui.label("Загрузчик:");
- for ld in [ModLoader::Vanilla, ModLoader::Fabric, ModLoader::NeoForge] {
- if ui.selectable_value(&mut self.loader, ld, ld.label()).clicked() {
- self.refresh_fabric();
- }
+ if prev != self.selected_idx { self.refresh_fabric(); }
+ });
+ ui.add_space(crate::ui_style::ITEM_GAP);
+ crate::ui_style::control_row(ui, "Загрузчик", None, |ui, _| {
+ for ld in [ModLoader::Horizon, ModLoader::NeoForge, ModLoader::Fabric, ModLoader::Vanilla] {
+ if crate::ui_style::subtab_btn(ui, ld.label(), self.loader == ld, ac).clicked() { self.loader = ld; self.refresh_fabric(); }
  }
  });
  if self.loader == ModLoader::Fabric {
+ ui.add_space(crate::ui_style::ITEM_GAP);
+ crate::ui_style::control_row(ui, "Версия Fabric", None, |ui, w| {
  let fl_label = self.fabric_loaders.get(self.fabric_idx).map(|f| f.loader.version.clone()).unwrap_or_else(|| "Нет".to_owned());
- egui::ComboBox::from_id_salt("edit_fl_combo").selected_text(fl_label).show_ui(ui, |ui| {
- for (i, f) in self.fabric_loaders.iter().enumerate() {
- ui.selectable_value(&mut self.fabric_idx, i, &f.loader.version);
- }
+ egui::ComboBox::from_id_salt("edit_fl_combo").width(w).selected_text(fl_label).show_ui(ui, |ui| {
+ for (i, f) in self.fabric_loaders.iter().enumerate() { ui.selectable_value(&mut self.fabric_idx, i, &f.loader.version); }
+ });
  });
  }
- });
-
- let has_mods = std::fs::read_dir(inst.dir().join("mods"))
- .map(|rd| rd.flatten().any(|e| e.file_name().to_string_lossy().ends_with(".jar")))
- .unwrap_or(false);
+ let has_mods = std::fs::read_dir(inst.dir().join("mods")).map(|rd| rd.flatten().any(|e| e.file_name().to_string_lossy().ends_with(".jar"))).unwrap_or(false);
  let ver_changed = self.current_mc().map(|m| m.id != inst.mc_version).unwrap_or(false);
  if has_mods && ver_changed {
- ui.add_space(6.0);
- ui.colored_label(
- egui::Color32::from_rgb(255, 200, 70),
- "Моды могут не работать, обновите их вручную во вкладке « Моды сборки».",
- );
+ ui.add_space(crate::ui_style::ITEM_GAP);
+ ui.colored_label(egui::Color32::from_rgb(255, 200, 70), "Моды могут не работать, обновите их вручную во вкладке «Моды сборки».");
  }
-
- ui.add_space(10.0);
- if ui.add(egui::Button::new(egui::RichText::new("Сохранить настройки сборки").strong()).fill(self.vfx.accent())).clicked() {
+ ui.add_space(crate::ui_style::SECTION_GAP);
+ if crate::ui_style::accent_btn(ui, "💾 Сохранить настройки сборки", ac).clicked() {
  if let Some(mc) = self.current_mc() {
  inst.mc_version = mc.id.clone();
  inst.loader_name = self.loader.label().to_owned();
- inst.fabric_version = if self.loader == ModLoader::Fabric {
- self.fabric_loaders.get(self.fabric_idx).map(|f| f.loader.version.clone())
- } else {
- None
- };
+ inst.fabric_version = if self.loader == ModLoader::Fabric { self.fabric_loaders.get(self.fabric_idx).map(|f| f.loader.version.clone()) } else { None };
  let prog_e = Arc::clone(&self.progress);
  let px_e = self.proxy_url.clone();
  let mc_e = inst.mc_version.clone();
  let fl_e = inst.fabric_version.clone();
- {
- let mut p = prog_e.lock().unwrap_or_else(|e| e.into_inner());
- p.active = true; p.done = 0; p.total = 0;
- p.message = format!("Обновление ядра MC {}...", mc_e);
- }
+ { let mut p = prog_e.lock().unwrap_or_else(|e| e.into_inner()); p.active = true; p.done = 0; p.total = 0; p.message = format!("Обновление ядра MC {}...", mc_e); }
  std::thread::spawn(move || {
  let res = download_client_by_id(&mc_e, &px_e).and_then(|mut msg| {
- if let Some(ref fl) = fl_e {
- let fm = install_fabric_profile(&mc_e, fl, &px_e)?;
- msg = format!("{} + {}", msg, fm);
- }
+ if let Some(ref fl) = fl_e { let fm = install_fabric_profile(&mc_e, fl, &px_e)?; msg = format!("{} + {}", msg, fm); }
  Ok(format!("Ядро обновлено: {}", msg))
  });
- if let Ok(mut p) = prog_e.lock() {
- p.active = false;
- p.message = match res { Ok(m) => m, Err(e) => format!("Ошибка ядра: {}", e) };
- }
+ if let Ok(mut p) = prog_e.lock() { p.active = false; p.message = match res { Ok(m) => m, Err(e) => format!("Ошибка ядра: {}", e) }; }
  });
  }
- if let Err(e) = inst.save() {
- self.status = format!("Ошибка сохранения: {}", e);
- } else {
- self.instances[idx] = inst;
- self.status = "Настройки сборки сохранены!".to_owned();
- self.editing_instance = None;
- }
- }
- }
- {
- crate::java_panel::render_java_sidebar(&mut cols[1], &mut self.java_path, &self.java_installer, &self.proxy_url, &mut self.status, ac_j);
+ if let Err(e) = inst.save() { self.status = format!("Ошибка сохранения: {}", e); }
+ else { self.instances[idx] = inst; self.status = "Настройки сборки сохранены!".to_owned(); self.editing_instance = None; }
  }
  });
+ crate::java_panel::render_java_sidebar(&mut cols[1], &mut self.java_path, &self.java_installer, &self.proxy_url, &mut self.status, ac);
+ });
  }
-
  pub fn render_inst_mods(&mut self, ui: &mut egui::Ui) {
  let Some(inst) = self.active_instance() else {
- ui.label("Сначала выбери сборку во вкладке « Играть»!");
+ ui.label("Сначала выбери сборку во вкладке «Играть»!");
  return;
  };
  let ac = self.vfx.accent();
- egui::Frame::group(ui.style())
-     .fill(egui::Color32::from_rgb(18, 22, 30))
-     .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(ac.r(), ac.g(), ac.b(), 75)))
-     .corner_radius(egui::CornerRadius::same(10))
-     .show(ui, |ui| {
-         ui.horizontal(|ui| {
-             ui.heading(format!("Моды сборки: {}", inst.name));
-             ui.colored_label(ac, egui::RichText::new(format!("MC {} • {}", inst.mc_version, inst.loader_name)).strong());
-             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                 if ui.small_button("📂 Папка mods").clicked() {
-                     let d = inst.dir().join("mods");
-                     let _ = std::fs::create_dir_all(&d);
-                     let _ = open::that(d);
-                 }
-             });
-         });
-     });
- ui.add_space(4.0);
- let manifest = crate::mod_versions::load_manifest(&inst.dir());
 
+ let manifest = crate::mod_versions::load_manifest(&inst.dir());
  let mut files: Vec<_> = std::fs::read_dir(inst.dir().join("mods"))
- .into_iter()
- .flatten()
- .flatten()
+ .into_iter().flatten().flatten()
  .filter(|e| {
  let n = e.file_name().to_string_lossy().into_owned();
  n.ends_with(".jar") || n.ends_with(".jar.disabled")
  })
  .collect();
  files.sort_by_key(|e| e.file_name());
+
  let mut state_sig = format!("{}:{}:", inst.id, files.len());
- for f in &files {
-     state_sig.push_str(&f.file_name().to_string_lossy());
-     state_sig.push(';');
- }
+ for f in &files { state_sig.push_str(&f.file_name().to_string_lossy()); state_sig.push(';'); }
  if self.inst_conflicts_key != state_sig {
-     self.inst_conflicts = crate::conflict_solver::analyze_instance_mods(&inst.dir(), &inst.mc_version);
-     self.inst_conflicts_key = state_sig;
+ self.inst_conflicts = crate::conflict_solver::analyze_instance_mods(&inst.dir(), &inst.mc_version);
+ self.inst_conflicts_key = state_sig;
  }
 
  let (upd_busy, upd_list) = {
-     let mut ust = self.mod_updater.lock().unwrap_or_else(|e| e.into_inner());
-     if let Some(msg) = ust.status.take() {
-         self.status = msg;
-         self.inst_conflicts_key.clear();
-     }
-     (ust.busy, ust.updates.clone())
+ let mut ust = self.mod_updater.lock().unwrap_or_else(|e| e.into_inner());
+ if let Some(msg) = ust.status.take() { self.status = msg; self.inst_conflicts_key.clear(); }
+ (ust.busy, ust.updates.clone())
  };
  if upd_busy { ui.ctx().request_repaint(); }
 
+ crate::ui_style::card(ui, ac, |ui| {
  ui.horizontal(|ui| {
-     ui.label(format!("Всего файлов: {} (Modrinth: {})", files.len(), manifest.len()));
-     if ui.small_button("Пересчитать граф").clicked() {
-         self.inst_conflicts_key.clear();
-     }
-     if ui.add_enabled(!upd_busy, egui::Button::new("Проверить обновления").small()).clicked() {
-         crate::mod_updater::spawn_check_updates(Arc::clone(&self.mod_updater), self.api_host.clone(), inst.clone(), self.proxy_url.clone());
-     }
-     if !upd_list.is_empty() && ui.add_enabled(!upd_busy, egui::Button::new(egui::RichText::new(format!("Обновить все ({})", upd_list.len())).strong().color(egui::Color32::from_rgb(12, 16, 20))).fill(self.vfx.accent()).small()).clicked() {
-         crate::mod_updater::spawn_apply_all_updates(Arc::clone(&self.mod_updater), inst.clone(), upd_list.clone(), self.proxy_url.clone());
-     }
-     if upd_busy { ui.spinner(); }
+ ui.heading(format!("🧩 Моды сборки: {}", inst.name));
+ crate::ui_style::badge(ui, &format!("MC {} • {}", inst.mc_version, inst.loader_name), ac);
+ crate::ui_style::badge(ui, &format!("Файлов: {} (Modrinth: {})", files.len(), manifest.len()), egui::Color32::from_rgb(160, 185, 210));
+ ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+ if crate::ui_style::glass_btn(ui, "📂 Папка mods", ac, 118.0).clicked() {
+ let d = inst.dir().join("mods");
+ let _ = std::fs::create_dir_all(&d);
+ let _ = open::that(d);
+ }
+ if crate::ui_style::glass_btn(ui, "🔄 Граф", ac, 82.0).clicked() {
+ self.inst_conflicts_key.clear();
+ }
+ if ui.add_enabled_ui(!upd_busy, |ui| crate::ui_style::glass_btn(ui, "🔍 Обновления", ac, 118.0)).inner.clicked() {
+ crate::mod_updater::spawn_check_updates(Arc::clone(&self.mod_updater), self.api_host.clone(), inst.clone(), self.proxy_url.clone());
+ }
+ if !upd_list.is_empty() && ui.add_enabled_ui(!upd_busy, |ui| crate::ui_style::accent_btn(ui, &format!("⬆ Обновить ({})", upd_list.len()), ac)).inner.clicked() {
+ crate::mod_updater::spawn_apply_all_updates(Arc::clone(&self.mod_updater), inst.clone(), upd_list.clone(), self.proxy_url.clone());
+ }
+ if upd_busy { ui.spinner(); }
  });
+ });
+ ui.add_space(6.0);
  if !upd_list.is_empty() {
-     let preview: Vec<String> = upd_list.iter().take(6).map(|u| format!("{} ({} -> {})", u.title, u.current_ver, u.new_version.version_number)).collect();
-     ui.colored_label(egui::Color32::from_rgb(130, 255, 180), format!("Доступны обновления: {}", preview.join(", ")));
+ let preview: Vec<String> = upd_list.iter().take(6).map(|u| format!("{} ({} -> {})", u.title, u.current_ver, u.new_version.version_number)).collect();
+ ui.colored_label(egui::Color32::from_rgb(130, 255, 180), format!("Доступны обновления: {}", preview.join(", ")));
  }
-
  if self.inst_conflicts.is_empty() {
-     ui.colored_label(self.vfx.accent(), "Граф зависимостей чист: конфликтов версий и циклов не обнаружено.");
- } else {
-     for c in self.inst_conflicts.clone() {
-         egui::Frame::group(ui.style())
-             .fill(egui::Color32::from_rgba_unmultiplied(190, 45, 45, 38))
-             .stroke(egui::Stroke::new(1.5, egui::Color32::from_rgb(240, 85, 85)))
-             .corner_radius(egui::CornerRadius::same(9))
-             .show(ui, |ui| {
-                 ui.colored_label(egui::Color32::from_rgb(255, 115, 115), egui::RichText::new(&c.summary).strong());
-                 ui.label(egui::RichText::new(&c.detail).small());
-                 ui.add_space(4.0);
-                 ui.horizontal(|ui| {
-                     if ui.small_button(format!("Отключить «{}»", c.culprit_name)).clicked() {
-                         let src_p = inst.dir().join("mods").join(&c.culprit_filename);
-                         let dst_p = inst.dir().join("mods").join(format!("{}.disabled", c.culprit_filename));
-                         if std::fs::rename(&src_p, &dst_p).is_ok() {
-                             self.inst_conflicts_key.clear();
-                             self.status = format!("Мод «{}» отключён (.disabled).", c.culprit_name);
-                         }
-                     }
-                     if ui.small_button(format!("Удалить «{}»", c.culprit_name)).clicked() {
-                         let src_p = inst.dir().join("mods").join(&c.culprit_filename);
-                         if std::fs::remove_file(&src_p).is_ok() {
-                             let _ = crate::cas::gc_unreferenced_blobs();
-                             let mut m = crate::mod_versions::load_manifest(&inst.dir());
-                             m.remove(&c.culprit_filename);
-                             let _ = crate::mod_versions::save_manifest(&inst.dir(), &m);
-                             self.inst_conflicts_key.clear();
-                             self.status = format!("Мод «{}» удалён.", c.culprit_name);
-                         }
-                     }
-                     if ui.small_button(format!("Подобрать «{}» в Modrinth", c.target_mod_id)).clicked() {
-                         self.search_query = c.target_mod_id.clone();
-                         self.tab = Tab::Mods;
-                         self.status = format!("Открыт поиск «{}» для разрешения конфликта.", c.target_mod_id);
-                     }
-                 });
-             });
-         ui.add_space(4.0);
-     }
+ ui.colored_label(ac, "✓ Граф зависимостей чист: конфликтов версий и циклов не обнаружено.");
  }
- ui.separator();
+ });
+ ui.add_space(10.0);
+
+ // Компактные карточки конфликтов зависимостей
+ if !self.inst_conflicts.is_empty() {
+ for c in self.inst_conflicts.clone() {
+ egui::Frame::NONE
+ .fill(egui::Color32::from_rgba_unmultiplied(180, 42, 42, 26))
+ .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(240, 85, 85, 130)))
+ .corner_radius(egui::CornerRadius::same(8))
+ .inner_margin(egui::Margin::symmetric(12, 7))
+ .show(ui, |ui| {
+ ui.set_width(ui.available_width());
+ ui.horizontal(|ui| {
+ ui.vertical(|ui| {
+ ui.colored_label(egui::Color32::from_rgb(255, 120, 120), egui::RichText::new(&c.summary).small().strong());
+ ui.label(egui::RichText::new(&c.detail).small().weak());
+ });
+ ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+ if crate::ui_style::glass_btn(ui, "Удалить", egui::Color32::from_rgb(240, 85, 85), 74.0).clicked() {
+ let src_p = inst.dir().join("mods").join(&c.culprit_filename);
+ if std::fs::remove_file(&src_p).is_ok() {
+ let _ = crate::cas::gc_unreferenced_blobs();
+ let mut m = crate::mod_versions::load_manifest(&inst.dir());
+ m.remove(&c.culprit_filename);
+ let _ = crate::mod_versions::save_manifest(&inst.dir(), &m);
+ self.inst_conflicts_key.clear();
+ self.status = format!("Мод «{}» удалён.", c.culprit_name);
+ }
+ }
+ if crate::ui_style::glass_btn(ui, "Откл.", ac, 64.0).clicked() {
+ let src_p = inst.dir().join("mods").join(&c.culprit_filename);
+ let dst_p = inst.dir().join("mods").join(format!("{}.disabled", c.culprit_filename));
+ if std::fs::rename(&src_p, &dst_p).is_ok() { self.inst_conflicts_key.clear(); self.status = format!("Мод «{}» отключён.", c.culprit_name); }
+ }
+ if crate::ui_style::glass_btn(ui, &format!("Найти {}", c.target_mod_id), ac, 95.0).clicked() {
+ self.search_query = c.target_mod_id.clone();
+ self.tab = Tab::Mods;
+ self.status = format!("Открыт поиск «{}».", c.target_mod_id);
+ }
+ });
+ });
+ });
+ ui.add_space(5.0);
+ }
+ ui.add_space(6.0);
+ }
 
  egui::ScrollArea::vertical().show(ui, |ui| {
  for entry in files {
@@ -506,74 +482,45 @@ impl MadnessLauncher {
  let enabled = name.ends_with(".jar");
  let clean_name = name.trim_end_matches(".disabled").to_owned();
 
- crate::ui_style::card(ui, ac, |ui| {
+ crate::ui_style::sub_card_themed(ui, ac, |ui| {
  ui.horizontal(|ui| {
- let display = if let Some(meta) = manifest.get(&clean_name) {
- format!("{} [v: {}]", clean_name, meta.version_number)
+ if let Some(meta) = manifest.get(&clean_name) {
+ ui.label(if enabled { egui::RichText::new(&clean_name).strong() } else { egui::RichText::new(format!("{} (откл.)", clean_name)).weak() });
+ crate::ui_style::badge(ui, &meta.version_number, if enabled { ac } else { egui::Color32::GRAY });
  } else {
- clean_name.clone()
- };
- ui.label(if enabled {
- egui::RichText::new(&display)
- } else {
- egui::RichText::new(format!("{} (откл.)", display)).weak()
- });
+ ui.label(if enabled { egui::RichText::new(&clean_name) } else { egui::RichText::new(format!("{} (откл.)", clean_name)).weak() });
+ }
 
  ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
- if ui.small_button("").on_hover_text("Удалить файл").clicked() {
+ if crate::ui_style::danger_icon_btn(ui, 27.0).on_hover_text("Удалить мод").clicked() {
  let _ = std::fs::remove_file(&path);
  let mut mf = crate::mod_versions::load_manifest(&inst.dir());
- if mf.remove(&clean_name).is_some() {
- let _ = crate::mod_versions::save_manifest(&inst.dir(), &mf);
+ if mf.remove(&clean_name).is_some() { let _ = crate::mod_versions::save_manifest(&inst.dir(), &mf); }
  }
- }
- if ui.small_button(if enabled { "Выкл"} else { "Вкл"}).clicked() {
- let np = if enabled {
- path.with_extension("jar.disabled")
- } else {
- path.with_file_name(&clean_name)
- };
+ let toggle_lbl = if enabled { "Вкл" } else { "Выкл" };
+ let toggle_col = if enabled { ac } else { egui::Color32::from_rgb(28, 34, 46) };
+ let txt_col = if enabled { egui::Color32::from_rgb(12, 16, 20) } else { egui::Color32::from_rgb(190, 200, 215) };
+ if ui.add(egui::Button::new(egui::RichText::new(toggle_lbl).strong().color(txt_col)).fill(toggle_col).corner_radius(egui::CornerRadius::same(7)).min_size(egui::vec2(64.0, 27.0))).clicked() {
+ let np = if enabled { path.with_extension("jar.disabled") } else { path.with_file_name(&clean_name) };
  let _ = std::fs::rename(&path, np);
  }
 
  if let Some(meta) = manifest.get(&clean_name).cloned() {
  let cache_key = format!("{}:{}:{}", meta.project_id, inst.mc_version, inst.loader_name);
  if let Some(ver_list) = self.mod_versions_cache.get(&cache_key).cloned() {
- let combo_id = format!("ver_{}", clean_name);
- egui::ComboBox::from_id_salt(combo_id)
- .selected_text(format!("{}", meta.version_number))
- .width(130.0)
- .show_ui(ui, |ui| {
+ egui::ComboBox::from_id_salt(format!("ver_{}", clean_name)).selected_text(&meta.version_number).width(130.0).show_ui(ui, |ui| {
  for rv in &ver_list {
  let is_cur = rv.id == meta.version_id;
- let lbl = format!("{} ({})", rv.version_number, rv.name);
- if ui.selectable_label(is_cur, lbl).clicked() && !is_cur {
- self.status = match crate::mod_versions::switch_mod_version(
- &inst,
- &clean_name,
- &meta.project_id,
- &meta.title,
- rv,
- &self.proxy_url,
- ) {
- Ok(msg) => msg,
- Err(e) => format!("{}", e),
+ if ui.selectable_label(is_cur, format!("{} ({})", rv.version_number, rv.name)).clicked() && !is_cur {
+ self.status = match crate::mod_versions::switch_mod_version(&inst, &clean_name, &meta.project_id, &meta.title, rv, &self.proxy_url) {
+ Ok(msg) => msg, Err(e) => format!("{}", e),
  };
  }
  }
  });
- } else if ui.small_button("Версии").on_hover_text("Загрузить список версий с Modrinth").clicked() {
- match crate::mod_versions::fetch_compatible_versions(
- &self.api_host,
- &meta.project_id,
- &inst.mc_version,
- inst.mod_loader(),
- &self.proxy_url,
- ) {
- Ok(list) => {
- self.status = format!("Загружено версий для «{}»: {}", meta.title, list.len());
- self.mod_versions_cache.insert(cache_key, list);
- }
+ } else if crate::ui_style::glass_btn(ui, "Версии", ac, 86.0).on_hover_text("Загрузить версии с Modrinth").clicked() {
+ match crate::mod_versions::fetch_compatible_versions(&self.api_host, &meta.project_id, &inst.mc_version, inst.mod_loader(), &self.proxy_url) {
+ Ok(list) => { self.status = format!("Загружено версий: {}", list.len()); self.mod_versions_cache.insert(cache_key, list); }
  Err(e) => self.status = format!("{}", e),
  }
  }
@@ -585,7 +532,6 @@ impl MadnessLauncher {
  }
  });
  }
-
  pub fn render_settings(&mut self, ui: &mut egui::Ui) {
      crate::settings_ui::render_settings_panel(self, ui);
  }
@@ -797,12 +743,18 @@ impl MadnessLauncher {
                 self.vfx.friends.render_discord_sidebar(ui, ac_fr, &mut self.status);
             });
      let is_busy = self.progress.lock().unwrap_or_else(|e| e.into_inner()).active;
-     let act = crate::panorama::render_panorama(ui, &mut self.panorama, &self.instances, self.selected_instance, is_busy, &self.icons, &mut self.vfx);
+     let act = crate::panorama::render_panorama(ui, &mut self.panorama, &self.instances, self.selected_instance, is_busy, &self.icons, &mut self.vfx, &self.proxy_url);
      match act {
          crate::panorama::PanoramaAction::Launch => {
              if let Some(inst) = self.active_instance() {
                  let _ = crate::backup::create_snapshot(&inst.dir(), "pre_launch");
                  self.launch_instance(&inst, "Запуск сборки");
+             }
+         }
+         crate::panorama::PanoramaAction::LaunchServer(srv) => {
+             if let Some(inst) = self.active_instance() {
+                 let _ = crate::backup::create_snapshot(&inst.dir(), "pre_launch");
+                 self.launch_instance_to_server(&inst, "Подключение", Some(srv));
              }
          }
          crate::panorama::PanoramaAction::PrevInstance if !self.instances.is_empty() => {
@@ -817,6 +769,20 @@ impl MadnessLauncher {
          }
          crate::panorama::PanoramaAction::CreateNew => {
              self.tab = Tab::Instances;
+         }
+         crate::panorama::PanoramaAction::ToggleCorePatch => {
+             if let Some(inst) = self.instances.get_mut(self.selected_instance) {
+                 inst.use_patched_core = !inst.use_patched_core;
+                 let _ = inst.save();
+                 self.status = if inst.use_patched_core { "⚡ Патч ядра ВКЛЮЧЕН".to_owned() } else { "📦 Патч ядра ВЫКЛЮЧЕН (Vanilla)".to_owned() };
+             }
+         }
+         crate::panorama::PanoramaAction::ToggleProfiler => {
+             if let Some(inst) = self.instances.get_mut(self.selected_instance) {
+                 inst.enable_profiler = !inst.enable_profiler;
+                 let _ = inst.save();
+                 self.status = if inst.enable_profiler { "🔬 JFR + GC профилирование ВКЛЮЧЕНО".to_owned() } else { "🔬 JFR профилирование ВЫКЛЮЧЕНО".to_owned() };
+             }
          }
          _ => {}
      }

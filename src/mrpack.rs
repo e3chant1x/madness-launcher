@@ -151,6 +151,9 @@ fn run_install(
         fabric_version: fab_req.clone(),
         ram_gb: None,
         jvm_args: String::new(),
+        gc_mode: Default::default(),
+        use_patched_core: false,
+        enable_profiler: false,
     };
     inst.save()?;
     let inst_dir = inst.dir();

@@ -94,7 +94,7 @@ pub fn render_mono_block(ui: &mut egui::Ui, vfx: &mut crate::vfx::VfxEngine) {
         }
         // 3-й столбец: Пользовательская монохромная тема с цветовым кругом-превью
         let is_custom = vfx.theme_mode == 2;
-        egui::Frame::NONE.fill(Color32::from_rgba_unmultiplied(18, 22, 32, 235))
+        egui::Frame::NONE.fill(crate::ui_style::themed_glass_fill(vfx.accent(), 132, 0.09))
             .stroke(Stroke::new(if is_custom { 2.0 } else { 1.0 }, if is_custom { vfx.custom_mono_color } else { Color32::from_rgb(55, 65, 85) }))
             .corner_radius(CornerRadius::same(10)).inner_margin(10).show(&mut cols[2], |ui| {
                 ui.vertical_centered(|ui| {
@@ -163,7 +163,7 @@ pub fn render_multi_block(ui: &mut egui::Ui, vfx: &mut crate::vfx::VfxEngine) {
         // 3-й столбец: Пользовательская 5-цветная палитра с превью биома и 5 пикерами
         let is_custom = vfx.theme_mode == 3;
         let pal = vfx.custom_multi_colors;
-        egui::Frame::NONE.fill(Color32::from_rgba_unmultiplied(18, 22, 32, 235))
+        egui::Frame::NONE.fill(crate::ui_style::themed_glass_fill(pal[4], 132, 0.09))
             .stroke(Stroke::new(if is_custom { 2.0 } else { 1.0 }, if is_custom { pal[4] } else { Color32::from_rgb(55, 65, 85) }))
             .corner_radius(CornerRadius::same(10)).inner_margin(10).show(&mut cols[2], |ui| {
                 ui.vertical_centered(|ui| {

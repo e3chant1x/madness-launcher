@@ -59,14 +59,9 @@ pub fn render_instances_grid(app: &mut MadnessLauncher, ui: &mut egui::Ui) {
                     let rect = egui::Rect::from_center_size(slot_rect.center(), slot_rect.size() * scale);
 
                     let bg = if hov_t > 0.01 || is_sel {
-                        Color32::from_rgba_unmultiplied(
-                            (18.0 + ac.r() as f32 * 0.08 * hov_t) as u8,
-                            (23.0 + ac.g() as f32 * 0.08 * hov_t) as u8,
-                            (33.0 + ac.b() as f32 * 0.08 * hov_t) as u8,
-                            245,
-                        )
+                        crate::ui_style::themed_glass_fill(ac, 162, 0.11 + 0.06 * hov_t)
                     } else {
-                        Color32::from_rgb(17, 21, 30)
+                        crate::ui_style::themed_glass_fill(ac, 124, 0.09)
                     };
                     let stroke_col = if hov_t > 0.05 || is_sel {
                         ac

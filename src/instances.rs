@@ -14,6 +14,12 @@ pub struct Instance {
     pub ram_gb: Option<u32>,
     #[serde(default)]
     pub jvm_args: String,
+    #[serde(default)]
+    pub gc_mode: crate::profiler::GcMode,
+    #[serde(default)]
+    pub use_patched_core: bool,
+    #[serde(default)]
+    pub enable_profiler: bool,
 }
 
 impl Instance {
@@ -30,6 +36,7 @@ impl Instance {
             "Fabric" => ModLoader::Fabric,
             "Forge" => ModLoader::Forge,
             "NeoForge" => ModLoader::NeoForge,
+            "Horizon" | "Horizon (Rust + JVM Port)" => ModLoader::Horizon,
             _ => ModLoader::Vanilla,
         }
     }

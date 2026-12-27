@@ -7,6 +7,9 @@ mod java_panel;
 mod side_player;
 mod vinyl_player;
 mod bytecode_patcher;
+mod core_patcher;
+mod horizon_patcher;
+mod profiler;
 mod local_server;
 mod schematic_viewer;
 mod discord_rpc;
@@ -161,6 +164,8 @@ pub struct MadnessLauncher {
     pub dep_graph: graph_ui::DependencyGraphState,
     pub local_srv: Arc<Mutex<local_server::LocalServerState>>,
     pub schem_view: schematic_viewer::SchematicViewerState,
+    pub saved_selected_instance_id: String,
+    pub last_auto_save: Option<std::time::Instant>,
 }
 
 fn apply_madness_theme(ctx: &egui::Context) {
@@ -236,13 +241,34 @@ impl Default for MadnessLauncher {
                 let mut v = vfx::VfxEngine::default();
                 let all = vfx::MadnessThemeId::ALL;
                 v.theme_id = all[cfg.theme_idx % all.len()];
+                v.theme_mode = cfg.theme_mode;
+                v.mono_theme_idx = cfg.mono_theme_idx;
+                let [r, g, b, a] = cfg.custom_mono_color;
+                v.custom_mono_color = egui::Color32::from_rgba_unmultiplied(r, g, b, a);
+                for i in 0..5 {
+                    let [cr, cg, cb, ca] = cfg.custom_multi_colors[i];
+                    v.custom_multi_colors[i] = egui::Color32::from_rgba_unmultiplied(cr, cg, cb, ca);
+                }
+                v.multi_palette_idx = cfg.multi_palette_idx;
+                v.weather.target = weather::WeatherType::from_idx(cfg.weather_idx);
+                let skins = ui_skins::UiSkin::ALL;
+                v.ui_skin = skins[cfg.ui_skin_idx % skins.len()];
+                let seasons = seasonal::SeasonEvent::ALL;
+                v.season = seasons[cfg.season_idx % seasons.len()];
+                v.wallpaper_path = cfg.wallpaper_path.clone();
                 v.show_orbs = cfg.show_orbs;
                 v.show_grid = cfg.show_grid;
                 v.show_particles = cfg.show_particles;
                 v.orb_speed = cfg.orb_speed.clamp(0.2, 2.5);
+                v.snow.active = cfg.snow_active;
+                v.snow.intensity = cfg.snow_intensity.clamp(10, 300);
                 v
             },
-            audio: audio::AudioEngine::default(),
+            audio: {
+                let au = audio::AudioEngine::default();
+                if let Ok(mut st) = au.state.lock() { st.volume = cfg.music_vol.clamp(0.0, 1.0); }
+                au
+            },
             discord: discord_rpc::DiscordRpc::default(),
             github_token: cfg.github_token,
             share_code_input: String::new(),
@@ -250,6 +276,8 @@ impl Default for MadnessLauncher {
             dep_graph: graph_ui::DependencyGraphState::default(),
             local_srv: Arc::new(Mutex::new(local_server::LocalServerState::new())),
             schem_view: schematic_viewer::SchematicViewerState::default(),
+            saved_selected_instance_id: cfg.selected_instance_id,
+            last_auto_save: None,
             boot_state: Arc::new(Mutex::new(AsyncBootState::default())),
             cas_saved_label: {
                 let (cnt, b) = cas::cas_dedup_stats();
@@ -301,7 +329,14 @@ impl MadnessLauncher {
     }
     fn poll_boot_state(&mut self, ctx: &egui::Context) {
         let mut boot = self.boot_state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(insts) = boot.instances.take() { self.instances = insts; }
+        if let Some(insts) = boot.instances.take() {
+            if !self.saved_selected_instance_id.is_empty() {
+                if let Some(pos) = insts.iter().position(|x| x.id == self.saved_selected_instance_id) {
+                    self.selected_instance = pos;
+                }
+            }
+            self.instances = insts;
+        }
         if let Some(vers) = boot.versions.take() { self.selected_idx = 0; self.mc_versions = vers; }
         if let Some(fab) = boot.fabric.take() { self.fabric_loaders = fab; self.fabric_idx = 0; }
         if let Some(msg) = boot.status.take() { self.status = msg; }
@@ -326,6 +361,21 @@ impl eframe::App for MadnessLauncher {
         }
         if self.vfx.sfx_enabled && ui.input(|i| i.pointer.any_click()) { self.audio.play(audio::SfxEvent::Click); }
         self.poll_boot_state(ui.ctx());
+        if let Some(cur_id) = self.active_instance().map(|i| i.id) {
+            if !cur_id.is_empty() && cur_id != self.saved_selected_instance_id {
+                self.saved_selected_instance_id = cur_id;
+                self.vfx.settings_dirty = true;
+            }
+        }
+        if self.vfx.settings_dirty {
+            let ready = self.last_auto_save.map(|t| t.elapsed() > std::time::Duration::from_millis(800)).unwrap_or(true);
+            if ready && !ui.input(|i| i.pointer.any_down()) {
+                if self.save_all_settings().is_ok() {
+                    self.vfx.settings_dirty = false;
+                }
+                self.last_auto_save = Some(std::time::Instant::now());
+            }
+        }
         if self.scheduler.enabled {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
             if self.scheduler.poll_should_launch() {
@@ -346,7 +396,9 @@ impl eframe::App for MadnessLauncher {
             self.auth_flow.lock().unwrap_or_else(|e| e.into_inner()).result_account = None;
         }
 
+        let active_skin = self.vfx.ui_skin;
         egui::Panel::top("top").show(ui, |ui| {
+            active_skin.decorate_card(ui, ui.max_rect(), theme_accent);
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 if ui.add(egui::Button::new(egui::RichText::new("☰").size(16.0))).clicked() {
@@ -371,6 +423,7 @@ impl eframe::App for MadnessLauncher {
             let compact_nav = ui.ctx().viewport_rect().width() < 900.0;
             let side_w = if compact_nav { 58.0 } else { 184.0 };
             egui::Panel::left("burger_menu").resizable(false).exact_size(side_w).show(ui, |ui| {
+                active_skin.decorate_card(ui, ui.max_rect(), theme_accent);
                 egui::Panel::bottom("burger_profile_footer")
                     .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(4, 6)))
                     .show(ui, |ui| {
@@ -382,7 +435,7 @@ impl eframe::App for MadnessLauncher {
                                 egui::RichText::new(play_lbl).size(14.0).strong().color(egui::Color32::from_rgb(12, 16, 20))
                             )
                             .min_size(egui::vec2(bw, 36.0))
-                            .corner_radius(egui::CornerRadius::same(9))
+                            .corner_radius(egui::CornerRadius::same(active_skin.btn_radius()))
                             .fill(theme_accent);
                             if ui.add_enabled(!is_busy_play, side_play)
                                 .on_hover_text(format!("Запустить «{}» ({})", act_inst.name, act_inst.mc_version))
@@ -426,7 +479,7 @@ impl eframe::App for MadnessLauncher {
                         egui::ScrollArea::vertical().id_salt("side_nav_scroll").auto_shrink([false, false]).show(ui, |ui| {
                             let game_items = [(Tab::QuickLaunch, "▶", "Играть"), (Tab::Instances, "📦", "Сборки")];
                             let content_items = [(Tab::Mods, "🧩", "Моды"), (Tab::Modpacks, "🗂", "Модпаки"), (Tab::ResourcePacks, "🎨", "Ресурспаки"), (Tab::Shaders, "✨", "Шейдеры"), (Tab::InstMods, "🔧", "Моды сборки")];
-                            let mut sys_items = vec![(Tab::Graph, "🕸", "Граф")];
+                            let mut sys_items = vec![(Tab::Graph, "🕸", "Граф"), (Tab::Tools, "🔬", "Core Lab")];
                             if self.allow_unofficial_ports { sys_items.push((Tab::UnofficialPorts, "🔌", "Порты (Риск)")); }
                             sys_items.push((Tab::Logs, "📜", "Логи"));
                             sys_items.push((Tab::Settings, "⚙", "Настройки"));
@@ -572,6 +625,13 @@ fn main() -> eframe::Result<()> {
 impl MadnessLauncher {
     pub fn save_all_settings(&self) -> Result<(), String> {
         let mvol = self.audio.state.lock().map(|s| s.volume).unwrap_or(0.45);
+        let cm = self.vfx.custom_mono_color;
+        let mut c_multi = [[0u8; 4]; 5];
+        for i in 0..5 {
+            let c = self.vfx.custom_multi_colors[i];
+            c_multi[i] = [c.r(), c.g(), c.b(), c.a()];
+        }
+        let sel_id = self.active_instance().map(|i| i.id).unwrap_or_else(|| self.saved_selected_instance_id.clone());
         let cfg = config::LauncherConfig {
             allow_unofficial_ports: self.allow_unofficial_ports,
             ram_gb: self.ram_gb,
@@ -583,8 +643,13 @@ impl MadnessLauncher {
             default_offline_nick: self.offline_input.clone(),
             api_host: self.api_host.clone(),
             github_token: self.github_token.clone(),
-            multi_palette_idx: self.vfx.multi_palette_idx,
+            selected_instance_id: sel_id,
             theme_idx: vfx::MadnessThemeId::ALL.iter().position(|&x| x == self.vfx.theme_id).unwrap_or(0),
+            theme_mode: self.vfx.theme_mode,
+            mono_theme_idx: self.vfx.mono_theme_idx,
+            custom_mono_color: [cm.r(), cm.g(), cm.b(), cm.a()],
+            custom_multi_colors: c_multi,
+            multi_palette_idx: self.vfx.multi_palette_idx,
             weather_idx: self.vfx.weather.target.to_idx(),
             ui_skin_idx: ui_skins::UiSkin::ALL.iter().position(|&x| x == self.vfx.ui_skin).unwrap_or(0),
             season_idx: seasonal::SeasonEvent::ALL.iter().position(|&x| x == self.vfx.season).unwrap_or(0),
@@ -594,6 +659,8 @@ impl MadnessLauncher {
             show_grid: self.vfx.show_grid,
             show_particles: self.vfx.show_particles,
             orb_speed: self.vfx.orb_speed,
+            snow_active: self.vfx.snow.active,
+            snow_intensity: self.vfx.snow.intensity,
         };
         cfg.save()
     }

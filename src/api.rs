@@ -12,6 +12,7 @@ pub enum ModLoader {
     Fabric,
     Forge,
     NeoForge,
+    Horizon,
 }
 
 impl ModLoader {
@@ -21,6 +22,7 @@ impl ModLoader {
             ModLoader::Fabric => "Fabric",
             ModLoader::Forge => "Forge",
             ModLoader::NeoForge => "NeoForge",
+            ModLoader::Horizon => "Horizon (Rust + JVM Port)",
         }
     }
 
@@ -30,6 +32,7 @@ impl ModLoader {
             ModLoader::Fabric => Some("fabric"),
             ModLoader::Forge => Some("forge"),
             ModLoader::NeoForge => Some("neoforge"),
+            ModLoader::Horizon => Some("fabric"),
         }
     }
 }

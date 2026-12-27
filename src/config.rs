@@ -19,7 +19,12 @@ pub struct LauncherConfig {
     pub default_offline_nick: String,
     pub api_host: String,
     pub github_token: String,
+    pub selected_instance_id: String,
     pub theme_idx: usize,
+    pub theme_mode: u8,
+    pub mono_theme_idx: usize,
+    pub custom_mono_color: [u8; 4],
+    pub custom_multi_colors: [[u8; 4]; 5],
     pub multi_palette_idx: Option<usize>,
     pub weather_idx: usize,
     pub ui_skin_idx: usize,
@@ -30,6 +35,8 @@ pub struct LauncherConfig {
     pub show_grid: bool,
     pub show_particles: bool,
     pub orb_speed: f32,
+    pub snow_active: bool,
+    pub snow_intensity: usize,
 }
 
 impl Default for LauncherConfig {
@@ -48,7 +55,12 @@ impl Default for LauncherConfig {
             default_offline_nick: DEFAULT_OFFLINE_NICK.to_owned(),
             api_host: ["api", "modrinth", "com"].join("."),
             github_token: String::new(),
+            selected_instance_id: String::new(),
             theme_idx: 0,
+            theme_mode: 0,
+            mono_theme_idx: 0,
+            custom_mono_color: Default::default(),
+            custom_multi_colors: Default::default(),
             multi_palette_idx: None,
             weather_idx: 1,
             ui_skin_idx: 0,
@@ -59,6 +71,8 @@ impl Default for LauncherConfig {
             show_grid: true,
             show_particles: true,
             orb_speed: 1.0,
+            snow_active: true,
+            snow_intensity: 90,
         }
     }
 }
@@ -88,7 +102,9 @@ impl LauncherConfig {
             fs::create_dir_all(parent).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
         }
         let json = serde_json::to_string_pretty(self).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
-        fs::write(&path, &json).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+        let tmp_path = path.with_extension("json.tmp");
+        fs::write(&tmp_path, &json).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+        fs::rename(&tmp_path, &path).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

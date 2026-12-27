@@ -232,6 +232,7 @@ impl VfxEngine {
                 bg.circle_filled(Pos2::new(px, py), 1.4 + (i % 2) as f32 * 0.7, p_col);
             }
         }
+        self.ui_skin.paint_atmosphere(&bg, screen_rect, time, ac);
         if self.show_grid {
             let step = 42.0;
             let (ox, oy) = (self.mouse_offset.x.rem_euclid(step), self.mouse_offset.y.rem_euclid(step));
@@ -270,10 +271,13 @@ pub fn sync_theme_visuals(ctx: &egui::Context, vfx: &VfxEngine) {
             st.visuals.widgets.hovered.bg_fill = mp_colors[3];
             st.visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, mp_colors[3]);
             ctx.set_style_of(egui::Theme::Dark, st);
+            vfx.ui_skin.store_in_ctx(ctx);
             return;
         }
     }
     let accent = vfx.accent();
+    vfx.ui_skin.apply(ctx, accent);
+    if true { return; }
     let mut style = (*ctx.style_of(egui::Theme::Dark)).clone();
     style.visuals.dark_mode = true;
     style.visuals.panel_fill = Color32::from_rgba_unmultiplied(14, 17, 24, 228);

@@ -80,7 +80,7 @@ impl FriendsState {
             }
         }
         let online_cnt = self.list.iter().filter(|f| f.online).count();
-        egui::Frame::NONE.fill(Color32::from_rgba_unmultiplied(15, 19, 28, 232)).stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(ac.r(), ac.g(), ac.b(), 55))).corner_radius(CornerRadius::same(12)).inner_margin(egui::Margin::same(10)).show(ui, |ui| {
+        egui::Frame::NONE.fill(crate::ui_style::themed_glass_fill(ac, 128, 0.09)).stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(ac.r(), ac.g(), ac.b(), 55))).corner_radius(CornerRadius::same(12)).inner_margin(egui::Margin::same(10)).show(ui, |ui| {
             ui.set_min_width(224.0); ui.set_max_width(224.0);
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(format!("👥 КЕНТЫ — {}", online_cnt)).small().strong().color(ac));
@@ -107,7 +107,7 @@ impl FriendsState {
                 egui::ScrollArea::vertical().max_height(310.0).show(ui, |ui| {
                     let mut del_idx = None;
                     for (i, f) in self.list.iter().enumerate() {
-                        egui::Frame::NONE.fill(Color32::from_rgba_unmultiplied(22, 27, 38, 210)).corner_radius(CornerRadius::same(8)).inner_margin(egui::Margin::symmetric(8, 6)).show(ui, |ui| {
+                        egui::Frame::NONE.fill(crate::ui_style::themed_glass_fill(ac, 96, 0.11)).corner_radius(CornerRadius::same(8)).inner_margin(egui::Margin::symmetric(8, 6)).show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 let (av_r, _) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
                                 ui.painter().rect_filled(av_r, 7.0, if f.online { ac } else { Color32::from_rgb(42, 49, 64) });

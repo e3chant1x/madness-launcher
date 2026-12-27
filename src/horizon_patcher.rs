@@ -1,0 +1,143 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use crate::logs::LogStore;
+use crate::runner::LaunchProgress;
+
+const JVM_CARGO_TOML: &str = r#"[package]
+name = "horizon-mod-jvm"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Java .jar mod runtime and Fabric/NeoForge FFI port bridge for Horizon"
+
+[dependencies]
+mod_api = { package = "horizon-mod-api", path = "../horizon-mod-api" }
+horizon-port-pack = { path = "../horizon-port-pack" }
+libloading = "0.8"
+
+[lints]
+workspace = true
+"#;
+
+const JVM_MOD_TOML: &str = r#"id = "horizon_jvm"
+name = "Horizon Java Mod Port"
+version = "0.1.0"
+description = "Runs Fabric and NeoForge .jar mods via embedded OpenJDK and FFI port."
+authors = ["Madness"]
+api = "0.2"
+side = "both"
+builtin = true
+default_enabled = true
+"#;
+
+pub fn horizon_repo_dir() -> PathBuf {
+    PathBuf::from("/home/madness/Projects/horizon")
+}
+
+/// Проверяет и при первом запуске накатывает патч `horizon-mod-jvm` в исходники Horizon
+pub fn ensure_horizon_jvm_patch(logs: &Arc<Mutex<LogStore>>) -> Result<(), String> {
+    let repo = horizon_repo_dir();
+    if !repo.join("Cargo.toml").exists() {
+        return Err(format!("Репозиторий Horizon не найден по пути {}", repo.display()));
+    }
+    let jvm_crate = repo.join("crates/horizon-mod-jvm");
+    if !jvm_crate.join("src/lib.rs").exists() {
+        if let Ok(mut lg) = logs.lock() {
+            lg.push_line("=== [HORIZON-PATCH] Первый запуск: разворачиваем horizon-mod-jvm порт... ===".into(), false);
+        }
+        fs::create_dir_all(jvm_crate.join("src")).map_err(|e| e.to_string())?;
+        fs::write(jvm_crate.join("Cargo.toml"), JVM_CARGO_TOML).map_err(|e| e.to_string())?;
+        fs::write(jvm_crate.join("horizon-mod.toml"), JVM_MOD_TOML).map_err(|e| e.to_string())?;
+    }
+
+    // Гарантируем регистрацию крейта в Cargo.toml и horizon-mod-host
+    let root_toml = repo.join("Cargo.toml");
+    if let Ok(rt) = fs::read_to_string(&root_toml) {
+        if !rt.contains("\"crates/horizon-mod-jvm\"") {
+            let patched = rt.replace("\"crates/horizon-mod-host\",", "\"crates/horizon-mod-host\",\n    \"crates/horizon-mod-jvm\",");
+            let _ = fs::write(&root_toml, patched);
+        }
+    }
+    let host_toml = repo.join("crates/horizon-mod-host/Cargo.toml");
+    if let Ok(ht) = fs::read_to_string(&host_toml) {
+        if !ht.contains("horizon-mod-jvm") {
+            let patched = ht.replace("[dependencies]\n", "[dependencies]\nhorizon-mod-jvm = { path = \"../horizon-mod-jvm\" }\n");
+            let _ = fs::write(&host_toml, patched);
+        }
+    }
+    Ok(())
+}
+
+/// Подготавливает папку `mods/java` для инстанса Horizon, отсеивая несовместимые OpenGL-рендер моды
+pub fn stage_java_mods_for_horizon(inst_dir: &Path, logs: &Arc<Mutex<LogStore>>) -> usize {
+    let mods_root = inst_dir.join("mods");
+    let java_mods = mods_root.join("java");
+    let _ = fs::create_dir_all(&java_mods);
+
+    let incompatible = ["sodium", "iris", "indium", "immediatelyfast", "nvidium", "vulkanmod"];
+    let mut staged = 0usize;
+
+    if let Ok(entries) = fs::read_dir(&mods_root) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() { continue; }
+            let Some(fname) = path.file_name().and_then(|n| n.to_str()) else { continue };
+            if !fname.ends_with(".jar") { continue; }
+            let low = fname.to_ascii_lowercase();
+            if incompatible.iter().any(|bad| low.contains(bad)) {
+                if let Ok(mut lg) = logs.lock() {
+                    lg.push_line(format!("[Horizon-Port] Пропущен рендер-мод (заменён нативным Vulkan): {}", fname), false);
+                }
+                continue;
+            }
+            let dest = java_mods.join(fname);
+            if !dest.exists() {
+                if fs::copy(&path, &dest).is_ok() {
+                    staged += 1;
+                }
+            } else {
+                staged += 1;
+            }
+        }
+    }
+    staged
+}
+
+/// Находит или компилирует нативный `horizon-client` из shared-target
+pub fn ensure_horizon_binary(progress: &Arc<Mutex<LaunchProgress>>, logs: &Arc<Mutex<LogStore>>) -> Result<PathBuf, String> {
+    let shared_rel = PathBuf::from("/home/madness/.cargo/shared-target/release/horizon-client");
+    if shared_rel.exists() {
+        return Ok(shared_rel);
+    }
+    let shared_dbg = PathBuf::from("/home/madness/.cargo/shared-target/debug/horizon-client");
+    if shared_dbg.exists() {
+        return Ok(shared_dbg);
+    }
+
+    if let Ok(mut p) = progress.lock() {
+        p.message = "Первая компиляция Horizon (Rust + Vulkan + JVM Port)...".into();
+    }
+    if let Ok(mut lg) = logs.lock() {
+        lg.push_line("=== Сборка horizon-client (cargo build -p horizon-client) ===".into(), false);
+    }
+
+    let status = Command::new("cargo")
+        .current_dir(horizon_repo_dir())
+        .args(["build", "-p", "horizon-client"])
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .status()
+        .map_err(|e| format!("Ошибка запуска cargo: {e}"))?;
+
+    if !status.success() {
+        return Err("Сборка horizon-client завершилась с ошибкой".into());
+    }
+    if shared_dbg.exists() {
+        Ok(shared_dbg)
+    } else {
+        Err("Бинарник horizon-client не найден после сборки".into())
+    }
+}

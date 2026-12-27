@@ -8,12 +8,12 @@ pub struct MascotPet {
     pub pos: Pos2, pub vel: Vec2, pub dir: f32, pub walk_phase: f32,
     pub mood: CreeperMood, pub mood_timer: f32, pub idle_timer: f32,
     pub dragging: bool, pub hiss_timer: f32, pub fuse_flash: f32, pub ai_timer: f32, pub ai_state: u8, pub hurt_timer: f32, pub dust: Vec<(Pos2, Vec2, f32, f32)>,
-    pub initialized: bool, pub last_status: String,
+    pub initialized: bool, pub last_status: String, pub skin_kind: u8,
 }
 
 impl Default for MascotPet {
     fn default() -> Self {
-        Self { pos: Pos2::new(300.0, 500.0), vel: Vec2::ZERO, dir: 1.0, walk_phase: 0.0, mood: CreeperMood::Normal, mood_timer: 0.0, idle_timer: 0.0, dragging: false, hiss_timer: 0.0, fuse_flash: 0.0, ai_timer: 1.5, ai_state: 1, hurt_timer: 0.0, dust: Vec::new(), initialized: false, last_status: String::new() }
+        Self { pos: Pos2::new(300.0, 500.0), vel: Vec2::ZERO, dir: 1.0, walk_phase: 0.0, mood: CreeperMood::Normal, mood_timer: 0.0, idle_timer: 0.0, dragging: false, hiss_timer: 0.0, fuse_flash: 0.0, ai_timer: 1.5, ai_state: 1, hurt_timer: 0.0, dust: Vec::new(), initialized: false, last_status: String::new(), skin_kind: 0 }
     }
 }
 
@@ -119,7 +119,12 @@ impl MascotPet {
             ctx.request_repaint();
         } else {
             if self.dragging { self.dragging = false; self.fuse_flash = 0.0; self.mood = CreeperMood::Normal; }
-            if resp.clicked() { self.idle_timer = 0.0; self.mood = if self.mood == CreeperMood::Sleepy { CreeperMood::Surprised } else { CreeperMood::Happy }; self.mood_timer = 5.0; self.vel.y = -310.0; audio.play(SfxEvent::CreeperHiss); }
+            if resp.double_clicked() {
+                self.skin_kind = (self.skin_kind + 1) % 3;
+                self.vel.y = -340.0;
+                diary.log(["Крипер", "Снеговик с тыквой", "Скрипящий"][self.skin_kind as usize]);
+                audio.play(SfxEvent::Notify);
+            } else if resp.clicked() { self.idle_timer = 0.0; self.mood = if self.mood == CreeperMood::Sleepy { CreeperMood::Surprised } else { CreeperMood::Happy }; self.mood_timer = 5.0; self.vel.y = -310.0; audio.play(SfxEvent::CreeperHiss); }
             let prev_y = self.pos.y; self.vel.y += 820.0 * dt; self.pos += self.vel * dt;
             if self.pos.x < 215.0 { self.pos.x = 215.0; self.dir = 1.0; }
             if self.pos.x > scr.max.x - 85.0 { self.pos.x = scr.max.x - 85.0; self.dir = -1.0; }
@@ -250,6 +255,37 @@ impl MascotPet {
             } else { false }
         });
 
+        let drop = match self.mood { CreeperMood::Sad => -4.0, CreeperMood::Sleepy => -6.0, _ => 0.0 };
+        let hy = 31.0 + drop;
+        if self.skin_kind == 1 {
+            let (s_top, s_left, s_right) = (mix(248, 252, 255), mix(222, 232, 245), mix(186, 200, 220));
+            let (p_top, p_left, p_right) = (mix(238, 138, 36), mix(208, 108, 24), mix(164, 82, 18));
+            let stick = Color32::from_rgb(98, 64, 34);
+            draw_iso_box(&fg, o, -13.0, -2.0, -13.0, 26.0, 20.0, 26.0, d, pitch, s_top, s_left, s_right, false);
+            draw_iso_box(&fg, o, -10.5, 17.0, -10.5, 21.0, 17.0, 21.0, d, pitch, s_top, s_left, s_right, false);
+            draw_iso_box(&fg, o, -22.0, 26.0 + sw * 0.4, -2.0, 12.0, 3.0, 3.0, d, pitch, stick, stick, stick, false);
+            draw_iso_box(&fg, o, 10.0, 26.0 - sw * 0.4, -2.0, 12.0, 3.0, 3.0, d, pitch, stick, stick, stick, false);
+            let tilt = Pos2::new(o.x + 3.0 * d, o.y - 2.0);
+            draw_iso_box(&fg, tilt, -16.0, hy + 1.0, -16.0, 32.0, 32.0, 32.0, d, pitch + 0.08, p_top, p_left, p_right, false);
+            draw_iso_box(&fg, tilt, -3.0, hy + 33.0, -3.0, 6.0, 6.0, 6.0, d, pitch + 0.08, Color32::from_rgb(76, 118, 42), Color32::from_rgb(62, 98, 34), Color32::from_rgb(48, 78, 26), false);
+            let fpt = |u: f32, v: f32| iso_pt(tilt, -16.0 + u * 32.0, hy + 1.0 + (1.0 - v) * 32.0, 16.0, d, pitch + 0.08);
+            let fquad = |u0: f32, v0: f32, u1: f32, v1: f32, col: Color32| { fg.add(egui::Shape::convex_polygon(vec![fpt(u0, v0), fpt(u1, v0), fpt(u1, v1), fpt(u0, v1)], col, Stroke::NONE)); };
+            let carve = Color32::from_rgb(42, 22, 10);
+            fquad(0.18, 0.30, 0.38, 0.48, carve); fquad(0.62, 0.30, 0.82, 0.48, carve);
+            fquad(0.22, 0.64, 0.78, 0.78, carve); fquad(0.34, 0.64, 0.44, 0.70, p_left); fquad(0.58, 0.64, 0.68, 0.70, p_left);
+        } else if self.skin_kind == 2 {
+            let (b_top, b_left, b_right) = (mix(88, 86, 92), mix(62, 60, 66), mix(42, 40, 46));
+            draw_iso_box(&fg, o, -11.0, -4.0 + (-sw).max(0.0), -5.0, 8.0, 22.0, 8.0, d, pitch, b_top, b_left, b_right, false);
+            draw_iso_box(&fg, o, 3.0, -4.0 + sw.max(0.0), -5.0, 8.0, 22.0, 8.0, d, pitch, b_top, b_left, b_right, false);
+            draw_iso_box(&fg, o, -10.0, 16.0, -7.0, 20.0, 24.0, 14.0, d, pitch, b_top, b_left, b_right, false);
+            draw_iso_box(&fg, o, -17.0, 10.0 + sw * 0.5, -4.0, 6.0, 28.0, 6.0, d, pitch, b_top, b_left, b_right, false);
+            draw_iso_box(&fg, o, 11.0, 12.0 - sw * 0.5, -4.0, 6.0, 26.0, 6.0, d, pitch, b_top, b_left, b_right, false);
+            draw_iso_box(&fg, o, -13.0, hy + 6.0, -11.0, 26.0, 32.0, 22.0, d, pitch, b_top, b_left, b_right, false);
+            let fpt = |u: f32, v: f32| iso_pt(o, -13.0 + u * 26.0, hy + 6.0 + (1.0 - v) * 32.0, 11.0, d, pitch);
+            let fquad = |u0: f32, v0: f32, u1: f32, v1: f32, col: Color32| { fg.add(egui::Shape::convex_polygon(vec![fpt(u0, v0), fpt(u1, v0), fpt(u1, v1), fpt(u0, v1)], col, Stroke::NONE)); };
+            let glow_eye = Color32::from_rgb(255, 145, 25);
+            fquad(0.18, 0.34, 0.42, 0.46, glow_eye); fquad(0.58, 0.22, 0.82, 0.34, glow_eye); fquad(0.56, 0.52, 0.80, 0.64, glow_eye);
+        } else {
         // 4 расставленные изометрические чиби-лапки с чёрными когтями (задние -> передние)
         draw_iso_box(&fg, o, -18.0, -4.0 + (-sw).max(0.0), -18.0, 14.0, 15.0, 14.0, d, pitch, c_top, c_left, c_right, true);
         draw_iso_box(&fg, o, 6.0, -4.0 + sw.max(0.0), -18.0, 14.0, 15.0, 14.0, d, pitch, c_top, c_left, c_right, true);
@@ -259,9 +295,7 @@ impl MascotPet {
         // Узкое туловище между лапами
         draw_iso_box(&fg, o, -9.0, 8.0, -9.0, 18.0, 26.0, 18.0, d, pitch, c_top, c_left, c_right, false);
 
-        // Огромная кубическая чиби-голова 36x36x36
-        let drop = match self.mood { CreeperMood::Sad => -4.0, CreeperMood::Sleepy => -6.0, _ => 0.0 };
-        let hy = 31.0 + drop;
+
         draw_iso_box(&fg, o, -18.0, hy, -18.0, 36.0, 36.0, 36.0, d, pitch, c_top, c_left, c_right, false);
 
         // Пиксельная мозаика и классическое изометрическое лицо на левой грани (z = 18.0)
@@ -320,6 +354,7 @@ impl MascotPet {
         draw_face_quad(0.36, 0.50, 0.64, 0.72, black);
         draw_face_quad(0.25, 0.62, 0.38, 0.88, black);
         draw_face_quad(0.62, 0.62, 0.75, 0.88, black);
+        }
         if season == crate::seasonal::SeasonEvent::NewYear {
             let hat_base = iso_pt(o, 0.0, hy + 37.0, 0.0, d, pitch);
             let hat_tip = hat_base + Vec2::new(-14.0 * d, -22.0);

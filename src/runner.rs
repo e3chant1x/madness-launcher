@@ -402,6 +402,7 @@ pub fn launch_game_async(
     proxy_url: String,
     java_custom: String,
     game_dir: PathBuf,
+    auto_server: Option<String>,
     prog: Arc<Mutex<LaunchProgress>>,
     logs: crate::logs::SharedLogs,
 ) {
@@ -413,7 +414,7 @@ pub fn launch_game_async(
                 lg.push_line("Сессия Microsoft автоматически обновлена через refresh_token.".to_owned(), false);
             }
         }
-        let res = run_pipeline(&mc_ver, loader, fabric_ver.as_deref(), &acc, ram_gb, &jvm_args, &proxy_url, &java_custom, &game_dir, &prog, &logs);
+        let res = run_pipeline(&mc_ver, loader, fabric_ver.as_deref(), &acc, ram_gb, &jvm_args, &proxy_url, &java_custom, &game_dir, auto_server.as_deref(), &prog, &logs);
         if let Ok(mut p) = prog.lock() {
             p.active = false;
             p.message = match res {
@@ -473,6 +474,7 @@ fn run_pipeline(
     proxy_url: &str,
     java_custom: &str,
     game_dir: &Path,
+    auto_server: Option<&str>,
     prog: &Arc<Mutex<LaunchProgress>>,
     logs: &crate::logs::SharedLogs,
 ) -> Result<String, String> {
@@ -502,6 +504,41 @@ fn run_pipeline(
     let mut loader_jvm_args: Vec<String> = Vec::new();
     let mut loader_game_args: Vec<String> = Vec::new();
 
+    if loader == ModLoader::Horizon {
+        if let Ok(mut lg) = logs.lock() {
+            lg.clear();
+            lg.push_line("=== Запуск нативного движка HORIZON (Rust + Vulkan + JVM Port) ===".into(), false);
+        }
+        crate::horizon_patcher::ensure_horizon_jvm_patch(logs)?;
+        let staged_cnt = crate::horizon_patcher::stage_java_mods_for_horizon(game_dir, logs);
+        if let Ok(mut lg) = logs.lock() {
+            lg.push_line(format!("[Horizon-Port] Подготовлено Java .jar модов: {}", staged_cnt), false);
+        }
+        let bin = crate::horizon_patcher::ensure_horizon_binary(prog, logs)?;
+        if let Ok(mut p) = prog.lock() { p.active = false; }
+        let mut hcmd = Command::new(&bin);
+        hcmd.current_dir(game_dir);
+        let mut child = hcmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()
+            .map_err(|e| format!("Ошибка запуска Horizon ({}): {}", bin.display(), e))?;
+        if let Some(out) = child.stdout.take() {
+            let lg_out = Arc::clone(logs);
+            thread::spawn(move || {
+                for line in BufReader::new(out).lines().map_while(Result::ok) {
+                    if let Ok(mut lg) = lg_out.lock() { lg.push_line(line, false); }
+                }
+            });
+        }
+        if let Some(err) = child.stderr.take() {
+            let lg_err = Arc::clone(logs);
+            thread::spawn(move || {
+                for line in BufReader::new(err).lines().map_while(Result::ok) {
+                    if let Ok(mut lg) = lg_err.lock() { lg.push_line(line, true); }
+                }
+            });
+        }
+        return Ok(format!("🚀 Horizon (Rust + JVM Port) запущен для {}! Модов в порту: {}", &account.username, staged_cnt));
+    }
+
     if loader == ModLoader::NeoForge {
         if let Ok(mut p) = prog.lock() {
             p.message = format!("Установка и подготовка NeoForge для MC {}...", mc_ver);
@@ -530,7 +567,19 @@ fn run_pipeline(
     }
 
     collect_libs(&vanilla.libraries, &http, &libs_dir, &mut cp, &mut seen)?;
-    cp.push(vanilla_jar);
+    let inst_meta: Option<crate::instances::Instance> = fs::read_to_string(game_dir.join("instance.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok());
+    let use_patch = inst_meta.as_ref().map(|i| i.use_patched_core).unwrap_or(false);
+    let gc_mode = inst_meta.as_ref().map(|i| i.gc_mode).unwrap_or_default();
+    let prof_on = inst_meta.as_ref().map(|i| i.enable_profiler).unwrap_or(false);
+    let (active_jar, applied_classes) = crate::core_patcher::resolve_core_jar(&vanilla_jar, game_dir, use_patch)?;
+    if applied_classes > 0 {
+        if let Ok(mut lg) = logs.lock() {
+            lg.push_line(format!("[CORE PATCH] Применено классов ядра: {} -> {}", applied_classes, active_jar.display()), false);
+        }
+    }
+    cp.push(active_jar);
 
     let asset_id = if let Some(ai) = &vanilla.asset_index {
         let idx_path = assets_dir.join("indexes").join(format!("{}.json", ai.id));
@@ -545,49 +594,6 @@ fn run_pipeline(
     let natives_dir = root.join("natives").join(mc_ver);
     fs::create_dir_all(&natives_dir).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
     extract_legacy_natives(&raw_v, &libs_dir, &natives_dir, proxy_url);
-
-    // Автоинжект нативного Rust UI движка в natives_dir и mods/ сборки
-    let lib_name = if cfg!(windows) { "madness_ingame_ui.dll" } else { "libmadness_ingame_ui.so" };
-    let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())).unwrap_or_default();
-    for cand in [
-        exe_dir.join(lib_name),
-        exe_dir.join("assets").join(lib_name),
-        std::path::PathBuf::from("assets").join(lib_name),
-        std::path::PathBuf::from("crates/madness-ingame-ui/target/release").join(lib_name),
-        root.join("assets").join(lib_name),
-    ] {
-        if cand.is_file() {
-            let _ = fs::copy(&cand, natives_dir.join(lib_name));
-            break;
-        }
-    }
-    if loader != ModLoader::Vanilla {
-        let opts_txt = game_dir.join("options.txt");
-        let cur_opts = fs::read_to_string(&opts_txt).unwrap_or_default();
-        if !cur_opts.contains("onboardAccessibility:false") {
-            let mut next_opts = cur_opts.replace("onboardAccessibility:true", "onboardAccessibility:false");
-            if !next_opts.contains("onboardAccessibility:") {
-                if !next_opts.is_empty() && !next_opts.ends_with('\n') { next_opts.push('\n'); }
-                next_opts.push_str("onboardAccessibility:false\n");
-            }
-            let _ = fs::write(&opts_txt, next_opts);
-        }
-        let mods_dst = game_dir.join("mods");
-        let _ = fs::create_dir_all(&mods_dst);
-        let shared_dir = crate::api::base_dir().join("shared");
-        let _ = fs::create_dir_all(&shared_dir);
-        let master_jar = shared_dir.join("madness-ui-bridge.jar");
-        let bridge_bytes: &[u8] = include_bytes!("../assets/madness-ui-bridge.jar");
-        let need_write = fs::metadata(&master_jar).map(|m| m.len() != bridge_bytes.len() as u64).unwrap_or(true);
-        if need_write {
-            let _ = fs::write(&master_jar, bridge_bytes);
-        }
-        let target_jar = mods_dst.join("madness-ui-bridge.jar");
-        let _ = fs::remove_file(&target_jar);
-        if fs::hard_link(&master_jar, &target_jar).is_err() {
-            let _ = fs::copy(&master_jar, &target_jar);
-        }
-    }
 
     let use_nv = crate::config::LauncherConfig::load().nvidia_offload;
     let mut cmd = Command::new(&java_bin);
@@ -616,7 +622,7 @@ fn run_pipeline(
     cmd.arg("-Dterminal.jline=false")
         .arg("-Dterminal.ansi=false")
         .arg(format!("-Dlog4j.configurationFile={}", log_xml.display()))
-        .arg("-XX:+UnlockDiagnosticVMOptions")
+        .arg("--enable-native-access=ALL-UNNAMED").arg("-XX:+UnlockDiagnosticVMOptions")
         .arg("-XX:-BytecodeVerificationLocal")
         .arg("-XX:-BytecodeVerificationRemote")
         .arg("-XX:+ParallelRefProcEnabled");
@@ -628,19 +634,26 @@ fn run_pipeline(
             .arg("-Dminecraft.api.services.host=http://127.0.0.1:0");
     }
 
-    cmd.arg("-XX:+UseG1GC")
-        .arg("-XX:+UnlockExperimentalVMOptions")
-        .arg("-XX:G1NewSizePercent=20")
-        .arg("-XX:G1ReservePercent=20")
-        .arg("-XX:MaxGCPauseMillis=50")
-        .arg("-XX:G1HeapRegionSize=32M");
+    for flag in gc_mode.jvm_flags() {
+        cmd.arg(flag);
+    }
+    let prof_session = if prof_on {
+        let lbl = format!("MC {} {}", mc_ver, if applied_classes > 0 { "PATCH" } else { "VANILLA" });
+        let (sess, pflags) = crate::profiler::prepare_profile_session(game_dir, &lbl, applied_classes > 0, applied_classes, gc_mode);
+        for pf in pflags {
+            cmd.arg(pf);
+        }
+        Some(sess)
+    } else {
+        None
+    };
     for arg in &loader_jvm_args {
         cmd.arg(arg);
     }
     for extra in jvm_args.split_whitespace() {
         cmd.arg(extra);
     }
-    let mut child = cmd
+    cmd
         .arg(format!("-Djava.library.path={}", natives_dir.display()))
         .arg(format!("-Dmadness.pack={}", game_dir.file_name().and_then(|s| s.to_str()).unwrap_or("Madness Pack")))
         .arg("-cp")
@@ -654,7 +667,23 @@ fn run_pipeline(
         .arg("--uuid").arg(&account.uuid)
         .arg("--accessToken").arg(&account.access_token)
         .arg("--userType").arg(if account.is_microsoft { "msa" } else { "legacy" })
-        .args(&loader_game_args)
+        .args(&loader_game_args);
+    if let Some(target) = auto_server.map(str::trim).filter(|v| !v.is_empty()) {
+        if let Some(world_dir) = target.strip_prefix("world:") {
+            cmd.arg("--quickPlaySingleplayer").arg(world_dir);
+        } else {
+            let minor = mc_ver.split('.').nth(1).and_then(|v| v.parse::<u32>().ok()).unwrap_or(20);
+            if minor >= 20 {
+                cmd.arg("--quickPlayMultiplayer").arg(target);
+            } else {
+                let mut parts = target.splitn(2, ':');
+                let host = parts.next().unwrap_or(target);
+                let port = parts.next().unwrap_or("25565");
+                cmd.arg("--server").arg(host).arg("--port").arg(port);
+            }
+        }
+    }
+    let mut child = cmd
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -692,7 +721,11 @@ fn run_pipeline(
             Ok(st) => (format!("=== Процесс игры завершён (код: {}) ===", st), !st.success()),
             Err(e) => (format!("=== Ошибка ожидания процесса игры: {} ===", e), true),
         };
+        let prof_summary = prof_session.as_ref().and_then(|s| crate::profiler::finalize_profile_session(&gdir_wait, s));
         if let Ok(mut lg) = lg_wait.lock() {
+            if let Some(rec) = prof_summary {
+                lg.push_line(format!("=== [PROFILER] GC: {} | Avg: {:.2}ms | P99: {:.2}ms | Max: {:.2}ms ===", rec.gc_count, rec.avg_pause_ms, rec.p99_pause_ms, rec.max_pause_ms), false);
+            }
             lg.push_line(code_msg, crashed);
             if crashed {
                 lg.pending_crash_dir = Some(gdir_wait);

@@ -40,11 +40,7 @@ impl MadnessLauncher {
      _ => ("🧩 Каталог модов Modrinth", "Поиск совместимых модов с автоустановкой зависимостей"),
  };
  let ac_cat = self.vfx.accent();
- egui::Frame::group(ui.style())
-     .fill(egui::Color32::from_rgb(18, 22, 30))
-     .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(ac_cat.r(), ac_cat.g(), ac_cat.b(), 75)))
-     .corner_radius(egui::CornerRadius::same(10))
-     .show(ui, |ui| {
+ crate::ui_style::card(ui, ac_cat, |ui| {
          ui.horizontal(|ui| {
              ui.vertical(|ui| {
                  ui.heading(cat_title);
@@ -73,11 +69,7 @@ impl MadnessLauncher {
  let ld_opt = if self.filter_by_selected { target_ld } else { ModLoader::Vanilla };
 
  let ac = self.vfx.accent();
- egui::Frame::group(ui.style())
-     .fill(egui::Color32::from_rgb(18, 22, 30))
-     .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(ac.r(), ac.g(), ac.b(), 70)))
-     .corner_radius(egui::CornerRadius::same(10))
-     .show(ui, |ui| {
+ crate::ui_style::card(ui, ac, |ui| {
          ui.horizontal_wrapped(|ui| {
              if ptype != "modpack" {
                  ui.colored_label(ac, egui::RichText::new(format!("◆ Modrinth • {}", target_label)).strong());
