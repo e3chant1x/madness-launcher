@@ -515,9 +515,13 @@ fn run_pipeline(
             lg.push_line(format!("[Horizon-Port] Подготовлено Java .jar модов: {}", staged_cnt), false);
         }
         let bin = crate::horizon_patcher::ensure_horizon_binary(prog, logs)?;
+        let res_dir = crate::horizon_patcher::ensure_horizon_resources(prog, logs)?;
         if let Ok(mut p) = prog.lock() { p.active = false; }
         let mut hcmd = Command::new(&bin);
-        hcmd.current_dir(game_dir);
+        hcmd.current_dir(game_dir)
+            .arg("--resources").arg(&res_dir)
+            .arg("--game-dir").arg(game_dir)
+            .arg("--name").arg(&account.username);
         let mut child = hcmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()
             .map_err(|e| format!("Ошибка запуска Horizon ({}): {}", bin.display(), e))?;
         if let Some(out) = child.stdout.take() {
@@ -536,6 +540,14 @@ fn run_pipeline(
                 }
             });
         }
+        let lg_wait = Arc::clone(logs);
+        thread::spawn(move || {
+            let msg = match child.wait() {
+                Ok(st) => format!("=== Horizon завершён (код: {}) ===", st),
+                Err(e) => format!("=== Ошибка ожидания Horizon: {} ===", e),
+            };
+            if let Ok(mut lg) = lg_wait.lock() { lg.push_line(msg, false); }
+        });
         return Ok(format!("🚀 Horizon (Rust + JVM Port) запущен для {}! Модов в порту: {}", &account.username, staged_cnt));
     }
 

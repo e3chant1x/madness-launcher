@@ -141,3 +141,40 @@ pub fn ensure_horizon_binary(progress: &Arc<Mutex<LaunchProgress>>, logs: &Arc<M
         Err("Бинарник horizon-game не найден после сборки".into())
     }
 }
+
+/// Подготавливает игровые ассеты из локального кэша madness-launcher через horizon-prepare
+pub fn ensure_horizon_resources(progress: &Arc<Mutex<LaunchProgress>>, logs: &Arc<Mutex<LogStore>>) -> Result<PathBuf, String> {
+    let base = crate::api::base_dir();
+    let out_dir = base.join("horizon_resources");
+    if out_dir.exists() && fs::read_dir(&out_dir).map(|mut d| d.next().is_some()).unwrap_or(false) {
+        return Ok(out_dir);
+    }
+    if let Ok(mut p) = progress.lock() {
+        p.message = "Экспорт текстур и моделей Minecraft в формат Horizon...".into();
+    }
+    if let Ok(mut lg) = logs.lock() {
+        lg.push_line("=== Запуск horizon-prepare (экспорт ресурсов в Vulkan/Horizon) ===".into(), false);
+    }
+    let prep_bin = PathBuf::from("/home/madness/.cargo/shared-target/debug/horizon-prepare");
+    let mut cmd = if prep_bin.exists() {
+        Command::new(prep_bin)
+    } else {
+        let mut c = Command::new("cargo");
+        c.current_dir(horizon_repo_dir()).args(["run", "-p", "horizon-prepare", "--"]);
+        c
+    };
+    let status = cmd
+        .arg("--prepare")
+        .arg("--minecraft-dir").arg(&base)
+        .arg("--root").arg(horizon_repo_dir())
+        .arg("--output").arg(&out_dir)
+        .arg("--java-home").arg("/usr/lib/jvm/java-27-openjdk")
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .status()
+        .map_err(|e| format!("Ошибка запуска horizon-prepare: {e}"))?;
+    if !status.success() {
+        return Err("horizon-prepare завершился с ошибкой (убедись, что в лаунчере скачана хотя бы одна версия Minecraft)".into());
+    }
+    Ok(out_dir)
+}
