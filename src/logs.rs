@@ -152,9 +152,9 @@ pub fn render_logs_tab(ui: &mut egui::Ui, logs: &SharedLogs, status: &mut String
                 if !filter_text.is_empty() && ui.small_button("✕").clicked() { filter_text.clear(); }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("🗑 Очистить").clicked() { do_clear = true; }
-                    if ui.small_button("📋 Копировать").clicked() { do_copy = true; }
-                    if ui.small_button("📂 Папка").clicked() { let _ = open::that(crate::api::base_dir().join("logs")); }
+                    if ui.small_button("Очистить").clicked() { do_clear = true; }
+                    if ui.small_button("Копировать").clicked() { do_copy = true; }
+                    if ui.small_button("Папка").clicked() { let _ = open::that(crate::api::base_dir().join("logs")); }
                     crate::ios_toggle(ui, &mut auto_scroll, "Автоскролл");
                 });
             });
@@ -188,7 +188,7 @@ pub fn render_logs_tab(ui: &mut egui::Ui, logs: &SharedLogs, status: &mut String
         .show(ui, |ui| {
             if visible.is_empty() {
                 ui.centered_and_justified(|ui| {
-                    ui.label(egui::RichText::new("Записей по текущему фильтру пока нет").weak());
+                    ui.label(egui::RichText::new("Логов пока нет. Запусти игру — они появятся здесь").weak());
                 });
                 return;
             }

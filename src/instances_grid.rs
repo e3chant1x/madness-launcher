@@ -24,14 +24,14 @@ pub fn render_instances_grid(app: &mut MadnessLauncher, ui: &mut egui::Ui) {
     }
 
     ui.horizontal(|ui| {
-        ui.heading("📦 Мои сборки");
+        ui.heading("Мои сборки");
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.button("🔄 Обновить").clicked() { app.instances = instances::list_instances(); }
-            if ui.button("🎲 Мне повезёт (ДНК)").clicked() {
+            if crate::ui_style::pill_btn(ui, "Обновить", ac, true).clicked() { app.instances = instances::list_instances(); }
+            if crate::ui_style::pill_btn(ui, "Мне повезёт", ac, false).clicked() {
                 crate::dna_generator::spawn_dna_random_pack(app.api_host.clone(), app.proxy_url.clone(), app.vfx.dna_hardcore, std::sync::Arc::clone(&app.progress));
             }
-            crate::ios_toggle(ui, &mut app.vfx.dna_hardcore, "💀 Beta");
-            if ui.button("📂 Папка сборок").clicked() { let _ = open::that(crate::api::base_dir().join("instances")); }
+            crate::ios_toggle(ui, &mut app.vfx.dna_hardcore, "Бета");
+            if crate::ui_style::pill_btn(ui, "Папка сборок", ac, false).clicked() { let _ = open::that(crate::api::base_dir().join("instances")); }
         });
     });
     ui.add_space(8.0);
@@ -41,7 +41,15 @@ pub fn render_instances_grid(app: &mut MadnessLauncher, ui: &mut egui::Ui) {
     let gap = 14.0_f32;
     let cols = ((ui.available_width() + gap) / (base_size + gap)).floor().max(2.0) as usize;
 
-    egui::ScrollArea::vertical().max_height(370.0).show(ui, |ui| {
+    if list.is_empty() {
+        crate::ui_style::sub_card_themed(ui, ac, |ui| {
+            ui.centered_and_justified(|ui| {
+                ui.label(egui::RichText::new("Пока нет сборок — создай первую в форме ниже").weak());
+            });
+        });
+        return;
+    }
+    egui::ScrollArea::vertical().max_height(340.0).show(ui, |ui| {
         ui.add_space(6.0);
         for row in list.chunks(cols) {
             ui.horizontal(|ui| {
@@ -52,7 +60,7 @@ pub fn render_instances_grid(app: &mut MadnessLauncher, ui: &mut egui::Ui) {
                     let icon_info = app.icons.local_icon_and_color(ui.ctx(), &inst.icon_path());
 
                     let (slot_rect, resp) = ui.allocate_exact_size(egui::vec2(base_size, base_size), Sense::click());
-                    let hov_t = ui.ctx().animate_bool_with_time(ui.scope_id().with(("inst_hov", idx)), resp.hovered(), 0.14);
+                    let hov_t = crate::ui_style::anim_t(ui.ctx(), ui.scope_id().with(("inst_hov", idx)), resp.hovered());
 
                     // Плавное увеличение до 1.05x при наведении
                     let scale = 1.0 + 0.05 * hov_t;

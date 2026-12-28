@@ -48,11 +48,7 @@ pub fn render_settings_panel(app: &mut MadnessLauncher, ui: &mut egui::Ui) {
                         ui.add_space(ITEM_GAP);
                         ui_style::toggle_row(ui, &mut app.vfx.show_grid, "Карбоновая сетка", None);
                         ui.add_space(ITEM_GAP);
-                        ui_style::toggle_row(ui, &mut app.vfx.show_particles, "Фоновые частицы", None);
-                        ui.add_space(ITEM_GAP);
                         ui_style::toggle_row(ui, &mut app.vfx.sunset.enabled, "🌅 Пиксельный закат", None);
-                        ui.add_space(ITEM_GAP);
-                        ui_style::toggle_row(ui, &mut app.vfx.weather_sync, "Погода по времени суток", None);
                     });
                     ui_style::card(&mut cols[1], ac, |ui| {
                         ui_style::card_header(ui, "✨ Интерактив и звук");
@@ -95,44 +91,33 @@ pub fn render_settings_panel(app: &mut MadnessLauncher, ui: &mut egui::Ui) {
                 });
                 ui.add_space(SECTION_GAP);
                 ui_style::card(ui, ac, |ui| {
-                    ui_style::card_header(ui, "🌦 Частицы и погодные эффекты");
-                    ui.label(egui::RichText::new("Наведите на карточку для предпросмотра физики частиц").small().weak());
-                    ui.add_space(ITEM_GAP);
-                    app.vfx.weather.render_selector_grid(ui, ac);
-                });
-                ui.add_space(SECTION_GAP);
-                ui.columns(2, |cols| {
-                    ui_style::card(&mut cols[0], ac, |ui| {
-                        ui_style::card_header(ui, "🎭 Скин интерфейса и обои");
-                        ui.horizontal_wrapped(|ui| {
-                            for sk in crate::ui_skins::UiSkin::ALL {
-                                if ui.selectable_label(app.vfx.ui_skin == sk, sk.label()).clicked() {
-                                    app.vfx.ui_skin = sk;
-                                    sk.apply(ui.ctx(), ac);
-                                    if sk == crate::ui_skins::UiSkin::Minimalism {
-                                        app.vfx.show_orbs = false;
-                                        app.vfx.weather.set_weather(crate::weather::WeatherType::None);
-                                    }
+                    ui_style::card_header(ui, "Скин интерфейса и обои");
+                    ui.horizontal_wrapped(|ui| {
+                        for sk in crate::ui_skins::UiSkin::ALL {
+                            if ui.selectable_label(app.vfx.ui_skin == sk, sk.label()).clicked() {
+                                app.vfx.ui_skin = sk;
+                                sk.apply(ui.ctx(), ac);
+                                if sk == crate::ui_skins::UiSkin::Minimalism {
+                                    app.vfx.show_orbs = false;
+                                    app.vfx.weather.set_weather(crate::weather::WeatherType::None);
                                 }
                             }
-                        });
-                        ui.add_space(ITEM_GAP);
-                        ui_style::control_row(ui, "Обои (3D-параллакс)", None, |ui, w| {
-                            if !app.vfx.wallpaper_path.is_empty() && ui.small_button("✖").clicked() { app.vfx.wallpaper_path.clear(); }
-                            ui.add_sized([w, 26.0], egui::TextEdit::singleline(&mut app.vfx.wallpaper_path).hint_text("/путь/к/картинке.png"));
-                        });
+                        }
                     });
-                    ui_style::card(&mut cols[1], ac, |ui| {
-                        ui_style::card_header(ui, "🎁 Сезонный ивент (праздники)");
-                        ui.horizontal_wrapped(|ui| {
-                            for sv in crate::seasonal::SeasonEvent::ALL {
-                                if ui.selectable_label(app.vfx.season == sv, sv.label()).clicked() {
-                                    app.vfx.season = sv;
-                                    if sv.resolve() == crate::seasonal::SeasonEvent::NewYear { app.vfx.weather.set_weather(crate::weather::WeatherType::Snow); }
-                                    else if sv.resolve() == crate::seasonal::SeasonEvent::Halloween { app.vfx.weather.set_weather(crate::weather::WeatherType::NetherPortal); }
-                                }
+                    ui.add_space(ITEM_GAP);
+                    ui_style::control_row(ui, "Обои (3D-параллакс)", None, |ui, w| {
+                        if !app.vfx.wallpaper_path.is_empty() && ui.small_button("✖").clicked() { app.vfx.wallpaper_path.clear(); }
+                        ui.add_sized([w, 26.0], egui::TextEdit::singleline(&mut app.vfx.wallpaper_path).hint_text("/путь/к/картинке.png"));
+                    });
+                    ui.add_space(ITEM_GAP);
+                    ui_style::control_row(ui, "Сезонный ивент", None, |ui, _| {
+                        for sv in crate::seasonal::SeasonEvent::ALL {
+                            if ui.selectable_label(app.vfx.season == sv, sv.label()).clicked() {
+                                app.vfx.season = sv;
+                                if sv.resolve() == crate::seasonal::SeasonEvent::NewYear { app.vfx.weather.set_weather(crate::weather::WeatherType::Snow); }
+                                else if sv.resolve() == crate::seasonal::SeasonEvent::Halloween { app.vfx.weather.set_weather(crate::weather::WeatherType::NetherPortal); }
                             }
-                        });
+                        }
                     });
                 });
             }
@@ -160,7 +145,6 @@ pub fn render_settings_panel(app: &mut MadnessLauncher, ui: &mut egui::Ui) {
                     ui.add_space(ITEM_GAP);
                     ui_style::toggle_row(ui, &mut app.nvidia_offload, "Дискретная видеокарта NVIDIA (PRIME)", None);
                     ui.add_space(ITEM_GAP);
-                    ui_style::toggle_row(ui, &mut app.allow_unofficial_ports, "Разрешить неофициальные порты", None);
                     ui.add_space(ITEM_GAP);
                     let (j_busy, j_done) = {
                         let mut jst = app.java_installer.lock().unwrap_or_else(|e| e.into_inner());

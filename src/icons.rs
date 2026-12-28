@@ -299,3 +299,62 @@ impl IconCache {
         format!("{:x}.{}", h, ext)
     }
 }
+
+
+pub fn draw_nav_icon(painter: &egui::Painter, tab: crate::Tab, c: egui::Pos2, col: egui::Color32) {
+    let st = egui::Stroke::new(1.5, col);
+    let fill = egui::Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 28);
+    match tab {
+        crate::Tab::QuickLaunch | crate::Tab::Play => {
+            painter.add(egui::Shape::convex_polygon(
+                vec![c + egui::vec2(-3.5, -5.0), c + egui::vec2(5.0, 0.0), c + egui::vec2(-3.5, 5.0)],
+                fill, st,
+            ));
+        }
+        crate::Tab::Instances => {
+            painter.rect(egui::Rect::from_center_size(c, egui::vec2(10.0, 10.0)), 2.0, fill, st, egui::StrokeKind::Middle);
+            painter.line_segment([c + egui::vec2(-5.0, -1.5), c + egui::vec2(5.0, -1.5)], st);
+        }
+        crate::Tab::Mods | crate::Tab::InstMods => {
+            painter.rect(egui::Rect::from_center_size(c, egui::vec2(9.0, 9.0)), 2.0, fill, st, egui::StrokeKind::Middle);
+            painter.circle_stroke(c + egui::vec2(0.0, -4.5), 2.0, st);
+        }
+        crate::Tab::Modpacks | crate::Tab::ResourcePacks => {
+            painter.rect(egui::Rect::from_center_size(c + egui::vec2(-1.5, 1.5), egui::vec2(8.0, 8.0)), 1.5, fill, st, egui::StrokeKind::Middle);
+            painter.line_segment([c + egui::vec2(-2.0, -4.5), c + egui::vec2(4.5, -4.5)], st);
+            painter.line_segment([c + egui::vec2(4.5, -4.5), c + egui::vec2(4.5, 2.0)], st);
+        }
+        crate::Tab::Shaders => {
+            for d in [egui::vec2(0.0, -5.5), egui::vec2(0.0, 5.5), egui::vec2(-5.5, 0.0), egui::vec2(5.5, 0.0)] {
+                painter.line_segment([c, c + d], st);
+            }
+        }
+        crate::Tab::Graph => {
+            let pts = [c + egui::vec2(-4.0, -3.5), c + egui::vec2(4.0, -2.5), c + egui::vec2(0.0, 4.5)];
+            for p in pts { painter.circle_filled(p, 2.0, col); }
+            painter.line_segment([pts[0], pts[1]], st); painter.line_segment([pts[1], pts[2]], st);
+        }
+
+        crate::Tab::Logs => {
+            painter.rect(egui::Rect::from_center_size(c, egui::vec2(9.0, 11.0)), 1.5, fill, st, egui::StrokeKind::Middle);
+            for y in [-2.5, 0.0, 2.5] { painter.line_segment([c + egui::vec2(-2.5, y), c + egui::vec2(2.5, y)], st); }
+        }
+        crate::Tab::Settings => {
+            painter.circle(c, 3.2, fill, st);
+            for i in 0..6 {
+                let a = (i as f32) * std::f32::consts::TAU / 6.0;
+                painter.line_segment([c + egui::vec2(a.cos()*3.5, a.sin()*3.5), c + egui::vec2(a.cos()*5.5, a.sin()*5.5)], st);
+            }
+        }
+    }
+}
+
+
+pub fn draw_burger_icon(painter: &egui::Painter, c: egui::Pos2, col: egui::Color32, open_t: f32) {
+    let st = egui::Stroke::new(1.6, col);
+    let w = 6.5 - open_t * 1.5;
+    for (i, dy) in [-4.0, 0.0, 4.0].iter().enumerate() {
+        let shift = if i == 1 { -open_t * 2.0 } else { 0.0 };
+        painter.line_segment([c + egui::vec2(-w + shift, *dy), c + egui::vec2(w + shift, *dy)], st);
+    }
+}

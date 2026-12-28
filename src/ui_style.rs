@@ -218,7 +218,7 @@ pub fn glass_btn(ui: &mut egui::Ui, text: &str, ac: Color32, min_w: f32) -> egui
         egui::Button::new(egui::RichText::new(text).size(12.5).color(Color32::from_rgb(225, 232, 242)))
             .fill(themed_glass_fill(ac, 150, 0.12))
             .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 24)))
-            .corner_radius(CornerRadius::same(crate::ui_skins::UiSkin::from_ctx(ui.ctx()).btn_radius()))
+            .corner_radius(CornerRadius::same(255))
             .min_size(egui::vec2(min_w, 27.0)),
     ).on_hover_cursor(egui::CursorIcon::PointingHand)
 }
@@ -245,4 +245,78 @@ pub fn danger_icon_btn(ui: &mut egui::Ui, size: f32) -> egui::Response {
     p.line_segment([Pos2::new(c.x - 1.5, c.y - 0.5), Pos2::new(c.x - 1.5, c.y + 3.8)], Stroke::new(1.1, fg));
     p.line_segment([Pos2::new(c.x + 1.5, c.y - 0.5), Pos2::new(c.x + 1.5, c.y + 3.8)], Stroke::new(1.1, fg));
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+
+pub fn prefers_reduced_motion() -> bool {
+    std::env::var("REDUCED_MOTION").map(|v| v == "1" || v.eq_ignore_ascii_case("true")).unwrap_or(false)
+}
+
+pub fn anim_t(ctx: &egui::Context, id: egui::Id, active: bool) -> f32 {
+    if prefers_reduced_motion() {
+        return if active { 1.0 } else { 0.0 };
+    }
+    ctx.animate_bool_with_time(id, active, 0.16)
+}
+
+
+pub fn pill_btn(ui: &mut egui::Ui, text: &str, ac: Color32, primary: bool) -> egui::Response {
+    let fill = if primary {
+        Color32::from_rgba_unmultiplied(ac.r(), ac.g(), ac.b(), 36)
+    } else {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 11)
+    };
+    let stroke = if primary {
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(ac.r(), ac.g(), ac.b(), 120))
+    } else {
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 24))
+    };
+    let txt_col = if primary { Color32::WHITE } else { Color32::from_rgb(195, 205, 220) };
+    ui.add(
+        egui::Button::new(egui::RichText::new(text).size(12.0).color(txt_col))
+            .fill(fill)
+            .stroke(stroke)
+            .corner_radius(CornerRadius::same(255))
+            .min_size(egui::vec2(0.0, 26.0)),
+    ).on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+
+// --- ЕДИНЫЕ ТОКЕНЫ ТЕМЫ (П. 1 БРИФА) ---
+pub struct ThemeTokens {
+    pub accent: Color32,
+    pub bg_panel: Color32,
+    pub bg_card: Color32,
+    pub stroke: Color32,
+    pub stroke_strong: Color32,
+    pub text: Color32,
+    pub muted: Color32,
+    pub dim: Color32,
+}
+
+impl ThemeTokens {
+    pub fn from_accent(accent: Color32) -> Self {
+        Self {
+            accent,
+            bg_panel: Color32::from_rgba_unmultiplied(10, 12, 16, 210),
+            bg_card: Color32::from_rgba_unmultiplied(255, 255, 255, 11),
+            stroke: Color32::from_rgba_unmultiplied(255, 255, 255, 23),
+            stroke_strong: Color32::from_rgba_unmultiplied(255, 255, 255, 46),
+            text: Color32::from_rgb(230, 233, 239),
+            muted: Color32::from_rgb(139, 147, 161),
+            dim: Color32::from_rgb(92, 100, 112),
+        }
+    }
+}
+
+pub fn accent_pill_btn(ui: &mut egui::Ui, text: &str, ac: Color32, min_size: Vec2) -> egui::Response {
+    let lum = 0.299 * ac.r() as f32 + 0.587 * ac.g() as f32 + 0.114 * ac.b() as f32;
+    let fg = if lum > 150.0 { Color32::from_rgb(12, 15, 20) } else { Color32::WHITE };
+    ui.add(
+        egui::Button::new(egui::RichText::new(text).strong().size(12.5).color(fg))
+            .fill(ac)
+            .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 45)))
+            .corner_radius(CornerRadius::same(255))
+            .min_size(min_size),
+    ).on_hover_cursor(egui::CursorIcon::PointingHand)
 }

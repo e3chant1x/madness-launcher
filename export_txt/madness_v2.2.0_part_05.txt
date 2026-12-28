@@ -1,0 +1,1668 @@
+
+// ==================== FILE: src/runner.rs ====================
+use crate::api::{base_dir, client, ModLoader};
+use crate::auth::Account;
+use serde::Deserialize;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::io::{BufRead, BufReader};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+#[derive(Clone, Default)]
+pub struct LaunchProgress {
+    pub active: bool,
+    pub message: String,
+    pub done: usize,
+    pub total: usize,
+}
+
+#[derive(Deserialize, Debug)]
+struct RuleOs {
+    name: Option<String>,
+}
+
+#[derive(Deserialize, Debug)]
+struct Rule {
+    action: String,
+    os: Option<RuleOs>,
+}
+
+#[derive(Deserialize, Debug)]
+struct LibArtifact {
+    path: String,
+    url: String,
+}
+
+#[derive(Deserialize, Debug)]
+struct LibDownloads {
+    artifact: Option<LibArtifact>,
+}
+
+#[derive(Deserialize, Debug)]
+struct Library {
+    name: String,
+    url: Option<String>,
+    downloads: Option<LibDownloads>,
+    rules: Option<Vec<Rule>>,
+}
+
+#[derive(Deserialize, Debug)]
+struct AssetIndexInfo {
+    id: String,
+    url: String,
+}
+
+#[derive(Deserialize, Debug)]
+struct VersionProfile {
+    #[serde(rename = "mainClass")]
+    main_class: String,
+    libraries: Vec<Library>,
+    #[serde(rename = "assetIndex")]
+    asset_index: Option<AssetIndexInfo>,
+}
+
+fn is_allowed_on_linux(rules: &Option<Vec<Rule>>) -> bool {
+    let Some(rules) = rules else { return true };
+    let mut allowed = false;
+    for r in rules {
+        let ok = match &r.os {
+            None => true,
+            Some(os) => os.name.as_deref() == Some("linux"),
+        };
+        if ok {
+            allowed = r.action == "allow";
+        }
+    }
+    allowed
+}
+
+fn maven_to_path_and_url(coord: &str, base_url: &str) -> Option<(String, String)> {
+    let parts: Vec<&str> = coord.split(':').collect();
+    if parts.len() < 3 {
+        return None;
+    }
+    let group_path = parts[0].replace('.', "/");
+    let artifact = parts[1];
+    let version = parts[2];
+    let classifier = if parts.len() >= 4 { format!("-{}", parts[3]) } else { String::new() };
+    let rel = format!("{}/{}/{}/{}-{}{}.jar", group_path, artifact, version, artifact, version, classifier);
+    let url = format!("{}/{}", base_url.trim_end_matches('/'), rel);
+    Some((rel, url))
+}
+
+fn verify_file_sha1(path: &Path, expected_sha1: &str) -> bool {
+    use sha1::{Digest, Sha1};
+    let Ok(bytes) = fs::read(path) else { return false; };
+    let mut h = Sha1::new();
+    h.update(&bytes);
+    let actual: String = h.finalize().iter().map(|b| format!("{:02x}", b)).collect();
+    actual.eq_ignore_ascii_case(expected_sha1)
+}
+
+fn ensure_file_sha1(http: &reqwest::blocking::Client, url: &str, dest: &Path, expected_sha1: Option<&str>) -> Result<(), String> {
+    if dest.is_file() {
+        if let Some(exp) = expected_sha1 {
+            if verify_file_sha1(dest, exp) {
+                return Ok(());
+            }
+            let _ = fs::remove_file(dest);
+        } else {
+            return Ok(());
+        }
+    }
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+    }
+    let bytes = http
+        .get(url)
+        .send()
+        .map_err(|e| format!("Ошибка сети ({}): {}", url, e))?
+        .bytes()
+        .map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+    if let Some(exp) = expected_sha1 {
+        use sha1::{Digest, Sha1};
+        let mut h = Sha1::new();
+        h.update(&bytes);
+        let actual: String = h.finalize().iter().map(|b| format!("{:02x}", b)).collect();
+        if !actual.eq_ignore_ascii_case(exp) {
+            return Err(format!("Хэш SHA-1 не совпал для {}", dest.display()));
+        }
+    }
+    let tmp = dest.with_extension("part.tmp");
+    fs::write(&tmp, &bytes).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+    fs::rename(&tmp, dest).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())
+}
+
+fn ensure_file(http: &reqwest::blocking::Client, url: &str, dest: &Path) -> Result<(), String> {
+    ensure_file_sha1(http, url, dest, None)
+}
+
+fn extract_java_major(path: &Path) -> u32 {
+    if let Some(root) = path.parent().and_then(|p| p.parent()) {
+        if let Ok(rel) = fs::read_to_string(root.join("release")) {
+            for line in rel.lines() {
+                if let Some(v) = line.strip_prefix("JAVA_VERSION=") {
+                    let clean = v.trim_matches('"');
+                    let parts: Vec<u32> = clean.split('.').filter_map(|s| s.parse().ok()).collect();
+                    if parts.first() == Some(&1) {
+                        return parts.get(1).copied().unwrap_or(8);
+                    }
+                    if let Some(&m) = parts.first() {
+                        return m;
+                    }
+                }
+            }
+        }
+        if let Some(name) = root.file_name().and_then(|n| n.to_str()) {
+            for num in name.split(|c: char| !c.is_ascii_digit()).filter_map(|n| n.parse::<u32>().ok()) {
+                if num >= 8 && num <= 99 {
+                    return num;
+                }
+            }
+        }
+    }
+    0
+}
+
+fn resolve_java_bin(custom: &str, mc_ver: &str) -> Result<String, String> {
+    let trimmed = custom.trim().trim_matches('"').trim();
+    if !trimmed.is_empty() {
+        let pb = Path::new(trimmed);
+        if pb.is_file() {
+            return Ok(trimmed.to_owned());
+        }
+        let bin_name = if cfg!(windows) { "javaw.exe" } else { "java" };
+        let sub = pb.join("bin").join(bin_name);
+        if sub.is_file() {
+            return Ok(sub.to_string_lossy().into_owned());
+        }
+        return Err(format!("Указанный путь к Java не найден: {}", trimmed));
+    }
+
+    let parts: Vec<u32> = mc_ver.split('.').filter_map(|s| s.parse().ok()).collect();
+    let (maj, min, patch) = (
+        parts.first().copied().unwrap_or(1),
+        parts.get(1).copied().unwrap_or(0),
+        parts.get(2).copied().unwrap_or(0),
+    );
+    let req_java: u32 = if maj >= 26 {
+        25
+    } else if maj >= 2 || (maj == 1 && (min >= 21 || (min == 20 && patch >= 5))) {
+        21
+    } else if maj == 1 && min >= 17 {
+        17
+    } else {
+        8
+    };
+
+    for target_j in [req_java, 25, 21, 17, 8] {
+        if target_j < req_java { continue; }
+        if let Some(p) = crate::java_installer::find_portable_java(target_j) {
+            return Ok(p.to_string_lossy().into_owned());
+        }
+    }
+
+    let mut search_roots: Vec<PathBuf> = Vec::new();
+    #[cfg(target_os = "windows")]
+    {
+        search_roots.extend([
+            PathBuf::from(r"C:\Program Files\Eclipse Adoptium"),
+            PathBuf::from(r"C:\Program Files\Microsoft"),
+            PathBuf::from(r"C:\Program Files\Java"),
+            PathBuf::from(r"C:\"),
+        ]);
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            search_roots.push(Path::new(&appdata).join("ModrinthApp").join("meta").join("java_versions"));
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        search_roots.push(crate::config::LauncherConfig::load().jvm_dir.into());
+        if let Ok(home) = std::env::var("HOME") {
+            search_roots.push(Path::new(&home).join(".local/share/ModrinthApp/meta/java_versions"));
+        }
+        search_roots.push(PathBuf::from("/usr/lib/jvm"));
+    }
+
+    let bin_name = if cfg!(windows) { "javaw.exe" } else { "java" };
+    let mut found: Vec<(u32, PathBuf)> = Vec::new();
+
+    for root in search_roots {
+        if let Ok(entries) = fs::read_dir(&root) {
+            for e in entries.flatten() {
+                let p = e.path();
+                let direct = p.join("bin").join(bin_name);
+                if direct.is_file() {
+                    found.push((extract_java_major(&direct), direct));
+                } else if let Ok(sub_entries) = fs::read_dir(&p) {
+                    for se in sub_entries.flatten() {
+                        let sub_bin = se.path().join("bin").join(bin_name);
+                        if sub_bin.is_file() {
+                            found.push((extract_java_major(&sub_bin), sub_bin));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    found.sort_by_key(|(ver, _)| *ver);
+
+    if let Some((_, exact)) = found.iter().find(|(v, _)| *v == req_java) {
+        return Ok(exact.to_string_lossy().into_owned());
+    }
+    if let Some((_, compat)) = found.iter().find(|(v, _)| *v >= req_java) {
+        return Ok(compat.to_string_lossy().into_owned());
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        if std::process::Command::new("javaw.exe").arg("-version").output().is_ok() {
+            return Ok("javaw.exe".to_owned());
+        }
+        return Err(crate::errors::LauncherError::JavaNotFound.to_user_string());
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Some((_, best)) = found.last() {
+            return Ok(best.to_string_lossy().into_owned());
+        }
+        Ok("java".to_owned())
+    }
+}
+
+fn lib_key(coord: &str) -> String {
+    let parts: Vec<&str> = coord.split(':').collect();
+    if parts.len() >= 4 {
+        format!("{}:{}:{}", parts[0], parts[1], parts[3])
+    } else if parts.len() >= 2 {
+        format!("{}:{}", parts[0], parts[1])
+    } else {
+        coord.to_owned()
+    }
+}
+
+fn collect_libs(
+    libs: &[Library],
+    http: &reqwest::blocking::Client,
+    libs_dir: &Path,
+    cp: &mut Vec<PathBuf>,
+    seen: &mut std::collections::HashSet<String>,
+) -> Result<(), String> {
+    let default_maven = format!("{}://{}", "https", ["maven", "fabricmc", "net"].join("."));
+    for lib in libs {
+        if !is_allowed_on_linux(&lib.rules) {
+            continue;
+        }
+        let key = lib_key(&lib.name);
+        if !seen.insert(key) {
+            continue;
+        }
+        if let Some(dl) = &lib.downloads {
+            if let Some(art) = &dl.artifact {
+                let dest = libs_dir.join(&art.path);
+                ensure_file(http, &art.url, &dest)?;
+                cp.push(dest);
+                continue;
+            }
+        }
+        let repo = lib.url.as_deref().unwrap_or(&default_maven);
+        if let Some((rel, url)) = maven_to_path_and_url(&lib.name, repo) {
+            let dest = libs_dir.join(&rel);
+            ensure_file(http, &url, &dest)?;
+            cp.push(dest);
+        }
+    }
+    Ok(())
+}
+
+fn download_assets_parallel(
+    idx_path: &Path,
+    objects_dir: &Path,
+    proxy_url: &str,
+    prog: &Arc<Mutex<LaunchProgress>>,
+) -> Result<(), String> {
+    let raw = fs::read_to_string(idx_path).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+    let val: serde_json::Value = serde_json::from_str(&raw).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+    let Some(objs) = val.get("objects").and_then(|o| o.as_object()) else {
+        return Ok(());
+    };
+
+    let host = ["resources", "download", "minecraft", "net"].join(".");
+    let mut missing: Vec<(String, PathBuf)> = Vec::new();
+
+    for (_name, item) in objs {
+        if let Some(hash) = item.get("hash").and_then(|h| h.as_str()) {
+            if hash.len() < 2 {
+                continue;
+            }
+            let prefix = &hash[0..2];
+            let dest = objects_dir.join(prefix).join(hash);
+            if !dest.is_file() || !verify_file_sha1(&dest, hash) {
+                let url = format!("{}://{}/{}/{}", "https", host, prefix, hash);
+                missing.push((url, dest));
+            }
+        }
+    }
+
+    let total = missing.len();
+    if total == 0 {
+        return Ok(());
+    }
+
+    if let Ok(mut p) = prog.lock() {
+        p.total = total;
+        p.done = 0;
+        p.message = format!("Скачивание ассетов: 0 / {}", total);
+    }
+
+    let queue = Arc::new(Mutex::new(missing));
+    let counter = Arc::new(AtomicUsize::new(0));
+    let mut handles = Vec::new();
+
+    for _ in 0..12 {
+        let q = Arc::clone(&queue);
+        let cnt = Arc::clone(&counter);
+        let pr = Arc::clone(prog);
+        let proxy = proxy_url.to_owned();
+
+        handles.push(thread::spawn(move || {
+            let Ok(http) = client(&proxy) else { return };
+            loop {
+                let task = {
+                    let mut guard = q.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.pop()
+                };
+                let Some((url, dest)) = task else { break };
+                let sha1_opt = dest.file_name().and_then(|s| s.to_str()).map(str::to_owned);
+                let _ = ensure_file_sha1(&http, &url, &dest, sha1_opt.as_deref());
+                let finished = cnt.fetch_add(1, Ordering::Relaxed) + 1;
+                if let Ok(mut p) = pr.lock() {
+                    p.done = finished;
+                    p.message = format!("Скачивание ассетов: {} / {}", finished, total);
+                }
+            }
+        }));
+    }
+
+    for h in handles {
+        let _ = h.join();
+    }
+    Ok(())
+}
+
+pub fn launch_game_async(
+    mc_ver: String,
+    loader: ModLoader,
+    fabric_ver: Option<String>,
+    account: Account,
+    ram_gb: u32,
+    jvm_args: String,
+    proxy_url: String,
+    java_custom: String,
+    game_dir: PathBuf,
+    auto_server: Option<String>,
+    prog: Arc<Mutex<LaunchProgress>>,
+    logs: crate::logs::SharedLogs,
+) {
+    thread::spawn(move || {
+        let mut acc = account;
+        let cid = crate::config::LauncherConfig::load().ms_client_id;
+        if let Ok(true) = acc.refresh_if_needed(&cid, &proxy_url) {
+            if let Ok(mut lg) = logs.lock() {
+                lg.push_line("Сессия Microsoft автоматически обновлена через refresh_token.".to_owned(), false);
+            }
+        }
+        let res = run_pipeline(&mc_ver, loader, fabric_ver.as_deref(), &acc, ram_gb, &jvm_args, &proxy_url, &java_custom, &game_dir, auto_server.as_deref(), &prog, &logs);
+        if let Ok(mut p) = prog.lock() {
+            p.active = false;
+            p.message = match res {
+                Ok(msg) => msg,
+                Err(e) => format!("Ошибка запуска: {}", e),
+            };
+        }
+    });
+}
+
+fn extract_legacy_natives(raw_json: &str, libs_dir: &Path, natives_dir: &Path, proxy_url: &str) {
+    let Ok(ver_val) = serde_json::from_str::<serde_json::Value>(raw_json) else { return };
+    let Some(libs) = ver_val.get("libraries").and_then(|v| v.as_array()) else { return };
+    let Ok(hc) = crate::api::client(proxy_url) else { return };
+    for lib in libs {
+        let Some(nat_key) = lib.get("natives").and_then(|n| n.get("linux")).and_then(|v| v.as_str()) else { continue };
+        let Some(cls) = lib.get("downloads").and_then(|d| d.get("classifiers")).and_then(|c| c.get(nat_key)) else { continue };
+        let (Some(path_rel), Some(url)) = (cls.get("path").and_then(|v| v.as_str()), cls.get("url").and_then(|v| v.as_str())) else { continue };
+        let jar_dest = libs_dir.join(path_rel);
+        if !jar_dest.exists() {
+            if let Some(p) = jar_dest.parent() { let _ = fs::create_dir_all(p); }
+            if let Ok(resp) = hc.get(url).send() {
+                if let Ok(b) = resp.bytes() { let _ = fs::write(&jar_dest, &b); }
+            }
+        }
+        if let Ok(file) = fs::File::open(&jar_dest) {
+            if let Ok(mut zip) = zip::ZipArchive::new(file) {
+                for i in 0..zip.len() {
+                    if let Ok(mut entry) = zip.by_index(i) {
+                        let Ok(ename_cow) = entry.name() else { continue };
+                        let ename = ename_cow.as_ref();
+                        if ename.ends_with(".so") {
+                            if let Some(fname) = Path::new(ename).file_name() {
+                                let out_so = natives_dir.join(fname);
+                                if !out_so.exists() {
+                                    let mut buf = Vec::new();
+                                    if std::io::Read::read_to_end(&mut entry, &mut buf).is_ok() {
+                                        let _ = fs::write(out_so, buf);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn run_pipeline(
+    mc_ver: &str,
+    loader: ModLoader,
+    fabric_ver: Option<&str>,
+    account: &Account,
+    ram_gb: u32,
+    jvm_args: &str,
+    proxy_url: &str,
+    java_custom: &str,
+    game_dir: &Path,
+    auto_server: Option<&str>,
+    prog: &Arc<Mutex<LaunchProgress>>,
+    logs: &crate::logs::SharedLogs,
+) -> Result<String, String> {
+    let java_bin = resolve_java_bin(java_custom, mc_ver)?;
+    let root = base_dir();
+    let http = client(proxy_url)?;
+    let libs_dir = root.join("libraries");
+    let assets_dir = root.join("assets");
+    fs::create_dir_all(assets_dir.join("indexes")).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+    fs::create_dir_all(assets_dir.join("objects")).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+
+    let vanilla_json = root.join("versions").join(mc_ver).join(format!("{}.json", mc_ver));
+    let vanilla_jar = root.join("versions").join(mc_ver).join(format!("{}.jar", mc_ver));
+    if !vanilla_jar.exists() {
+        return Err("Сначала нажми «⬇ Скачать клиент и профиль»!".to_owned());
+    }
+
+    if let Ok(mut p) = prog.lock() {
+        p.message = "Проверка библиотек Java...".to_owned();
+    }
+
+    let raw_v = fs::read_to_string(&vanilla_json).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+    let vanilla: VersionProfile = serde_json::from_str(&raw_v).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+    let mut cp: Vec<PathBuf> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut main_class = vanilla.main_class.clone();
+    let mut loader_jvm_args: Vec<String> = Vec::new();
+    let mut loader_game_args: Vec<String> = Vec::new();
+
+    if loader == ModLoader::Horizon {
+        if let Ok(mut lg) = logs.lock() {
+            lg.clear();
+            lg.push_line("=== Запуск нативного движка HORIZON (Rust + Vulkan + JVM Port) ===".into(), false);
+        }
+        crate::horizon_patcher::ensure_horizon_jvm_patch(logs)?;
+        let staged_cnt = crate::horizon_patcher::stage_java_mods_for_horizon(game_dir, logs);
+        if let Ok(mut lg) = logs.lock() {
+            lg.push_line(format!("[Horizon-Port] Подготовлено Java .jar модов: {}", staged_cnt), false);
+        }
+        let bin = crate::horizon_patcher::ensure_horizon_binary(prog, logs)?;
+        let res_dir = crate::horizon_patcher::ensure_horizon_resources(prog, logs)?;
+        if let Ok(mut p) = prog.lock() { p.active = false; }
+        let mut hcmd = Command::new(&bin);
+        hcmd.current_dir(game_dir)
+            .arg("--resources").arg(&res_dir)
+            .arg("--game-dir").arg(game_dir)
+            .arg("--name").arg(&account.username);
+        let mut child = hcmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()
+            .map_err(|e| format!("Ошибка запуска Horizon ({}): {}", bin.display(), e))?;
+        if let Some(out) = child.stdout.take() {
+            let lg_out = Arc::clone(logs);
+            thread::spawn(move || {
+                for line in BufReader::new(out).lines().map_while(Result::ok) {
+                    if let Ok(mut lg) = lg_out.lock() { lg.push_line(line, false); }
+                }
+            });
+        }
+        if let Some(err) = child.stderr.take() {
+            let lg_err = Arc::clone(logs);
+            thread::spawn(move || {
+                for line in BufReader::new(err).lines().map_while(Result::ok) {
+                    if let Ok(mut lg) = lg_err.lock() { lg.push_line(line, true); }
+                }
+            });
+        }
+        let lg_wait = Arc::clone(logs);
+        thread::spawn(move || {
+            let msg = match child.wait() {
+                Ok(st) => format!("=== Horizon завершён (код: {}) ===", st),
+                Err(e) => format!("=== Ошибка ожидания Horizon: {} ===", e),
+            };
+            if let Ok(mut lg) = lg_wait.lock() { lg.push_line(msg, false); }
+        });
+        return Ok(format!("🚀 Horizon (Rust + JVM Port) запущен для {}! Модов в порту: {}", &account.username, staged_cnt));
+    }
+
+    if loader == ModLoader::NeoForge {
+        if let Ok(mut p) = prog.lock() {
+            p.message = format!("Установка и подготовка NeoForge для MC {}...", mc_ver);
+        }
+        let nf = crate::neoforge::ensure_neoforge_profile(mc_ver, &java_bin, proxy_url)?;
+        main_class = nf.main_class;
+        loader_jvm_args = nf.extra_jvm_args;
+        loader_game_args = nf.extra_game_args;
+        for jar in nf.lib_jars {
+            let key = jar.to_string_lossy().into_owned();
+            if seen.insert(key) {
+                cp.push(jar);
+            }
+        }
+    } else if loader != ModLoader::Vanilla {
+        let fver = fabric_ver.ok_or("Не выбрана версия Fabric Loader")?;
+        let pid = format!("fabric-loader-{}-{}", fver, mc_ver);
+        let fjson = root.join("versions").join(&pid).join(format!("{}.json", pid));
+        if !fjson.exists() {
+            return Err("Профиль Fabric не скачан — нажми «⬇ Скачать клиент и профиль»!".to_owned());
+        }
+        let raw_f = fs::read_to_string(&fjson).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+        let fab: VersionProfile = serde_json::from_str(&raw_f).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+        main_class = fab.main_class;
+        collect_libs(&fab.libraries, &http, &libs_dir, &mut cp, &mut seen)?;
+    }
+
+    collect_libs(&vanilla.libraries, &http, &libs_dir, &mut cp, &mut seen)?;
+    let inst_meta: Option<crate::instances::Instance> = fs::read_to_string(game_dir.join("instance.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok());
+    let use_patch = inst_meta.as_ref().map(|i| i.use_patched_core).unwrap_or(false);
+    let gc_mode = inst_meta.as_ref().map(|i| i.gc_mode).unwrap_or_default();
+    let prof_on = inst_meta.as_ref().map(|i| i.enable_profiler).unwrap_or(false);
+    let (active_jar, applied_classes) = crate::core_patcher::resolve_core_jar(&vanilla_jar, game_dir, use_patch)?;
+    if applied_classes > 0 {
+        if let Ok(mut lg) = logs.lock() {
+            lg.push_line(format!("[CORE PATCH] Применено классов ядра: {} -> {}", applied_classes, active_jar.display()), false);
+        }
+    }
+    cp.push(active_jar);
+
+    let asset_id = if let Some(ai) = &vanilla.asset_index {
+        let idx_path = assets_dir.join("indexes").join(format!("{}.json", ai.id));
+        ensure_file(&http, &ai.url, &idx_path)?;
+        download_assets_parallel(&idx_path, &assets_dir.join("objects"), proxy_url, prog)?;
+        ai.id.clone()
+    } else {
+        "legacy".to_owned()
+    };
+
+    let cp_str = cp.iter().map(|p| p.to_string_lossy().into_owned()).collect::<Vec<_>>().join(if cfg!(windows) { ";" } else { ":" });
+    let natives_dir = root.join("natives").join(mc_ver);
+    fs::create_dir_all(&natives_dir).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+    extract_legacy_natives(&raw_v, &libs_dir, &natives_dir, proxy_url);
+
+    let use_nv = crate::config::LauncherConfig::load().nvidia_offload;
+    let mut cmd = Command::new(&java_bin);
+    cmd.current_dir(game_dir)
+        .arg(format!("-Xmx{}G", ram_gb));
+    #[cfg(target_os = "linux")]
+    if use_nv {
+        cmd.env("WAYLAND_DISPLAY", "")
+            .env("GDK_BACKEND", "x11")
+            .env("__NV_PRIME_RENDER_OFFLOAD", "1")
+            .env("__GLX_VENDOR_LIBRARY_NAME", "nvidia")
+            .env("__VK_LAYER_NV_optimus", "NVIDIA_only")
+            .arg("-Dorg.lwjgl.opengl.libname=libGLX_nvidia.so.0");
+    }
+        let log_xml = game_dir.join("madness-log4j2.xml");
+    let _ = fs::write(&log_xml, r#"<?xml version="1.0" encoding="UTF-8"?>
+<Configuration status="OFF">
+  <Appenders>
+    <Console name="SysOut" target="SYSTEM_OUT"><PatternLayout pattern="[%d{HH:mm:ss}] [%t/%level]: %msg%n"/></Console>
+  </Appenders>
+  <Loggers>
+    <Root level="error"><AppenderRef ref="SysOut"/></Root>
+  </Loggers>
+</Configuration>"#);
+
+    cmd.arg("-Dterminal.jline=false")
+        .arg("-Dterminal.ansi=false")
+        .arg(format!("-Dlog4j.configurationFile={}", log_xml.display()))
+        .arg("--enable-native-access=ALL-UNNAMED").arg("-XX:+UnlockDiagnosticVMOptions")
+        .arg("-XX:-BytecodeVerificationLocal")
+        .arg("-XX:-BytecodeVerificationRemote")
+        .arg("-XX:+ParallelRefProcEnabled");
+
+    if !account.is_microsoft {
+        cmd.arg("-Dminecraft.api.auth.host=http://127.0.0.1:0")
+            .arg("-Dminecraft.api.account.host=http://127.0.0.1:0")
+            .arg("-Dminecraft.api.session.host=http://127.0.0.1:0")
+            .arg("-Dminecraft.api.services.host=http://127.0.0.1:0");
+    }
+
+    for flag in gc_mode.jvm_flags() {
+        cmd.arg(flag);
+    }
+    let prof_session = if prof_on {
+        let lbl = format!("MC {} {}", mc_ver, if applied_classes > 0 { "PATCH" } else { "VANILLA" });
+        let (sess, pflags) = crate::profiler::prepare_profile_session(game_dir, &lbl, applied_classes > 0, applied_classes, gc_mode);
+        for pf in pflags {
+            cmd.arg(pf);
+        }
+        Some(sess)
+    } else {
+        None
+    };
+    for arg in &loader_jvm_args {
+        cmd.arg(arg);
+    }
+    for extra in jvm_args.split_whitespace() {
+        cmd.arg(extra);
+    }
+    cmd
+        .arg(format!("-Djava.library.path={}", natives_dir.display()))
+        .arg(format!("-Dmadness.pack={}", game_dir.file_name().and_then(|s| s.to_str()).unwrap_or("Madness Pack")))
+        .arg("-cp")
+        .arg(&cp_str)
+        .arg(&main_class)
+        .arg("--username").arg(&account.username)
+        .arg("--version").arg(mc_ver)
+        .arg("--gameDir").arg(game_dir)
+        .arg("--assetsDir").arg(&assets_dir)
+        .arg("--assetIndex").arg(&asset_id)
+        .arg("--uuid").arg(&account.uuid)
+        .arg("--accessToken").arg(&account.access_token)
+        .arg("--userType").arg(if account.is_microsoft { "msa" } else { "legacy" })
+        .args(&loader_game_args);
+    if let Some(target) = auto_server.map(str::trim).filter(|v| !v.is_empty()) {
+        if let Some(world_dir) = target.strip_prefix("world:") {
+            cmd.arg("--quickPlaySingleplayer").arg(world_dir);
+        } else {
+            let minor = mc_ver.split('.').nth(1).and_then(|v| v.parse::<u32>().ok()).unwrap_or(20);
+            if minor >= 20 {
+                cmd.arg("--quickPlayMultiplayer").arg(target);
+            } else {
+                let mut parts = target.splitn(2, ':');
+                let host = parts.next().unwrap_or(target);
+                let port = parts.next().unwrap_or("25565");
+                cmd.arg("--server").arg(host).arg("--port").arg(port);
+            }
+        }
+    }
+    let mut child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Ошибка запуска ({}): {}", java_bin, e))?;
+
+    if let Ok(mut lg) = logs.lock() {
+        lg.clear();
+        lg.push_line(format!("=== Запуск Minecraft {} ({}) | Java: {} ===", mc_ver, loader.label(), java_bin), false);
+    }
+
+    if let Some(out) = child.stdout.take() {
+        let lg_out = Arc::clone(logs);
+        thread::spawn(move || {
+            for line in BufReader::new(out).lines().map_while(Result::ok) {
+                if let Ok(mut lg) = lg_out.lock() {
+                    lg.push_line(line, false);
+                }
+            }
+        });
+    }
+    if let Some(err) = child.stderr.take() {
+        let lg_err = Arc::clone(logs);
+        thread::spawn(move || {
+            for line in BufReader::new(err).lines().map_while(Result::ok) {
+                if let Ok(mut lg) = lg_err.lock() {
+                    lg.push_line(line, true);
+                }
+            }
+        });
+    }
+    let lg_wait = Arc::clone(logs);
+    let gdir_wait = game_dir.to_path_buf();
+    thread::spawn(move || {
+        let (code_msg, crashed) = match child.wait() {
+            Ok(st) => (format!("=== Процесс игры завершён (код: {}) ===", st), !st.success()),
+            Err(e) => (format!("=== Ошибка ожидания процесса игры: {} ===", e), true),
+        };
+        let prof_summary = prof_session.as_ref().and_then(|s| crate::profiler::finalize_profile_session(&gdir_wait, s));
+        if let Ok(mut lg) = lg_wait.lock() {
+            if let Some(rec) = prof_summary {
+                lg.push_line(format!("=== [PROFILER] GC: {} | Avg: {:.2}ms | P99: {:.2}ms | Max: {:.2}ms ===", rec.gc_count, rec.avg_pause_ms, rec.p99_pause_ms, rec.max_pause_ms), false);
+            }
+            lg.push_line(code_msg, crashed);
+            if crashed {
+                lg.pending_crash_dir = Some(gdir_wait);
+            }
+            lg.flush();
+        }
+    });
+
+    Ok(format!("🚀 Minecraft {} ({}) запущен для {}!", mc_ver, loader.label(), &account.username))
+}
+
+
+// ==================== FILE: src/scheduler.rs ====================
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub struct LaunchScheduler {
+    pub enabled: bool,
+    pub target_hour: u32,
+    pub target_min: u32,
+    pub last_fired_day: u64,
+}
+
+impl Default for LaunchScheduler {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            target_hour: 18,
+            target_min: 0,
+            last_fired_day: u64::MAX,
+        }
+    }
+}
+
+impl LaunchScheduler {
+    /// Возвращает (текущий_день, текущий_час, текущая_минута, текущая_секунда) по локальному времени (UTC+6)
+    pub fn local_hms() -> (u64, u32, u32, u32) {
+        let secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0)
+            + 6 * 3600;
+        let day = (secs.div_euclid(86400)) as u64;
+        let rem = secs.rem_euclid(86400) as u32;
+        (day, rem / 3600, (rem % 3600) / 60, rem % 60)
+    }
+
+    pub fn countdown_text(&self) -> String {
+        let (_, h, m, s) = Self::local_hms();
+        let now_sec = h * 3600 + m * 60 + s;
+        let tgt_sec = (self.target_hour % 24) * 3600 + (self.target_min % 60) * 60;
+        let diff = if tgt_sec >= now_sec {
+            tgt_sec - now_sec
+        } else {
+            86400 - now_sec + tgt_sec
+        };
+        format!("{:02}:{:02}:{:02}", diff / 3600, (diff % 3600) / 60, diff % 60)
+    }
+
+    /// Проверяет, не наступило ли время запуска. Возвращает true ровно один раз при срабатывании.
+    pub fn poll_should_launch(&mut self) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        let (day, h, m, _) = Self::local_hms();
+        if h == (self.target_hour % 24) && m == (self.target_min % 60) && self.last_fired_day != day {
+            self.last_fired_day = day;
+            self.enabled = false;
+            return true;
+        }
+        false
+    }
+}
+
+
+// ==================== FILE: src/schematic_viewer.rs ====================
+use eframe::egui::{self, Color32, Pos2, Sense, Stroke, Vec2};
+use flate2::read::GzDecoder;
+use std::collections::HashMap;
+use std::fs;
+use std::io::{Cursor, Read};
+use std::path::Path;
+
+pub struct VoxelModel {
+    pub name: String,
+    pub width: i32,
+    pub height: i32,
+    pub length: i32,
+    pub blocks: Vec<(i32, i32, i32, Color32)>,
+}
+
+pub struct SchematicViewerState {
+    pub path_input: String,
+    pub model: Option<VoxelModel>,
+    pub yaw: f32,
+    pub pitch: f32,
+    pub zoom: f32,
+    pub error: Option<String>,
+}
+
+impl Default for SchematicViewerState {
+    fn default() -> Self {
+        Self { path_input: String::new(), model: None, yaw: 0.75, pitch: 0.48, zoom: 12.0, error: None }
+    }
+}
+
+struct NbtCursor<'a> { buf: &'a [u8], pos: usize }
+
+impl<'a> NbtCursor<'a> {
+    fn u8(&mut self) -> Option<u8> { let v = *self.buf.get(self.pos)?; self.pos += 1; Some(v) }
+    fn i16(&mut self) -> Option<i16> { let b = self.buf.get(self.pos..self.pos + 2)?; self.pos += 2; Some(i16::from_be_bytes([b[0], b[1]])) }
+    fn i32(&mut self) -> Option<i32> { let b = self.buf.get(self.pos..self.pos + 4)?; self.pos += 4; Some(i32::from_be_bytes([b[0], b[1], b[2], b[3]])) }
+    fn str(&mut self) -> Option<String> {
+        let len = u16::from_be_bytes([self.u8()?, self.u8()?]) as usize;
+        let s = std::str::from_utf8(self.buf.get(self.pos..self.pos + len)?).ok()?.to_owned();
+        self.pos += len;
+        Some(s)
+    }
+    fn skip(&mut self, tag: u8) -> Option<()> {
+        match tag {
+            1 => { self.pos += 1; } 2 => { self.pos += 2; } 3 | 5 => { self.pos += 4; } 4 | 6 => { self.pos += 8; }
+            7 => { let n = self.i32()? as usize; self.pos += n; }
+            8 => { let _ = self.str()?; }
+            9 => { let sub = self.u8()?; let n = self.i32()?; for _ in 0..n { self.skip(sub)?; } }
+            10 => loop { let t = self.u8()?; if t == 0 { break; } let _ = self.str()?; self.skip(t)?; },
+            11 => { let n = self.i32()? as usize; self.pos += n * 4; }
+            12 => { let n = self.i32()? as usize; self.pos += n * 8; }
+            _ => return None,
+        }
+        Some(())
+    }
+}
+
+fn color_for_block(id: u32, name: &str) -> Color32 {
+    if name.contains("grass") || name.contains("leaves") { return Color32::from_rgb(76, 175, 80); }
+    if name.contains("water") { return Color32::from_rgba_unmultiplied(45, 135, 255, 190); }
+    if name.contains("lava") || name.contains("redstone") { return Color32::from_rgb(235, 75, 55); }
+    if name.contains("wood") || name.contains("oak") || name.contains("planks") { return Color32::from_rgb(168, 125, 72); }
+    if name.contains("glass") { return Color32::from_rgba_unmultiplied(195, 235, 255, 140); }
+    let h = id.wrapping_mul(2654435761);
+    Color32::from_rgb(95 + ((h >> 16) as u8 % 120), 105 + ((h >> 8) as u8 % 120), 115 + (h as u8 % 120))
+}
+
+pub fn load_schematic_file(path: &Path) -> Result<VoxelModel, String> {
+    let raw = fs::read(path).map_err(|e| e.to_string())?;
+    let mut data = Vec::new();
+    if raw.starts_with(&[0x1F, 0x8B]) {
+        GzDecoder::new(Cursor::new(&raw)).read_to_end(&mut data).map_err(|e| format!("Gzip: {}", e))?;
+    } else {
+        data = raw;
+    }
+
+    let mut cur = NbtCursor { buf: &data, pos: 0 };
+    if cur.u8() != Some(10) { return Err("Корневой NBT тег не Compound".to_owned()); }
+    let _ = cur.str();
+
+    let (mut w, mut h, mut l) = (0i32, 0i32, 0i32);
+    let mut legacy_blocks: Vec<u8> = Vec::new();
+    let mut varint_data: Vec<u8> = Vec::new();
+    let mut palette: HashMap<i32, String> = HashMap::new();
+
+    while let Some(tag) = cur.u8() {
+        if tag == 0 { break; }
+        let name = cur.str().unwrap_or_default();
+        match (tag, name.as_str()) {
+            (2, "Width") => w = cur.i16().unwrap_or(0) as i32,
+            (2, "Height") => h = cur.i16().unwrap_or(0) as i32,
+            (2, "Length") => l = cur.i16().unwrap_or(0) as i32,
+            (7, "Blocks") => { let n = cur.i32().unwrap_or(0) as usize; if let Some(s) = cur.buf.get(cur.pos..cur.pos + n) { legacy_blocks = s.to_vec(); cur.pos += n; } }
+            (7, "BlockData") => { let n = cur.i32().unwrap_or(0) as usize; if let Some(s) = cur.buf.get(cur.pos..cur.pos + n) { varint_data = s.to_vec(); cur.pos += n; } }
+            (10, "Palette") => {
+                while let Some(pt) = cur.u8() {
+                    if pt == 0 { break; }
+                    let bname = cur.str().unwrap_or_default();
+                    if pt == 3 { if let Some(idx) = cur.i32() { palette.insert(idx, bname); } } else { let _ = cur.skip(pt); }
+                }
+            }
+            _ => { let _ = cur.skip(tag); }
+        }
+    }
+
+    if w <= 0 || h <= 0 || l <= 0 { return Err("Некорректные габариты схематики".to_owned()); }
+    let mut blocks = Vec::new();
+
+    if !legacy_blocks.is_empty() {
+        for (i, &bid) in legacy_blocks.iter().enumerate() {
+            if bid == 0 { continue; }
+            let y = (i as i32) / (w * l);
+            let rem = (i as i32) % (w * l);
+            let z = rem / w;
+            let x = rem % w;
+            blocks.push((x - w / 2, y - h / 2, z - l / 2, color_for_block(bid as u32, "")));
+        }
+    } else if !varint_data.is_empty() {
+        let (mut p, mut idx) = (0usize, 0i32);
+        while p < varint_data.len() && idx < w * h * l {
+            let (mut val, mut shift) = (0i32, 0);
+            loop {
+                let b = *varint_data.get(p).unwrap_or(&0);
+                p += 1;
+                val |= ((b & 0x7F) as i32) << shift;
+                if (b & 0x80) == 0 { break; }
+                shift += 7;
+            }
+            let bname = palette.get(&val).map(String::as_str).unwrap_or("");
+            if !bname.contains("air") && !bname.is_empty() {
+                let y = idx / (w * l);
+                let rem = idx % (w * l);
+                let z = rem / w;
+                let x = rem % w;
+                blocks.push((x - w / 2, y - h / 2, z - l / 2, color_for_block(val as u32, bname)));
+            }
+            idx += 1;
+        }
+    }
+
+    Ok(VoxelModel { name: path.file_name().unwrap_or_default().to_string_lossy().into_owned(), width: w, height: h, length: l, blocks })
+}
+
+pub fn render_3d_viewport(ui: &mut egui::Ui, state: &mut SchematicViewerState) {
+    let (rect, resp) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 10.0, Color32::from_rgb(12, 14, 20));
+
+    if resp.dragged() {
+        let d = resp.drag_delta();
+        state.yaw += d.x * 0.012;
+        state.pitch = (state.pitch + d.y * 0.012).clamp(-1.4, 1.4);
+    }
+    let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+    if resp.hovered() && scroll.abs() > 0.1 {
+        state.zoom = (state.zoom + scroll * 0.04).clamp(2.0, 42.0);
+    }
+
+    let Some(ref model) = state.model else {
+        painter.text(rect.center(), egui::Align2::CENTER_CENTER, "Укажите путь к .schem или .schematic файлу выше для 3D-рендера", egui::FontId::proportional(15.0), Color32::GRAY);
+        return;
+    };
+
+    let (cy, sy) = (state.yaw.cos(), state.yaw.sin());
+    let (cp, sp) = (state.pitch.cos(), state.pitch.sin());
+    let mut projected: Vec<(f32, Pos2, Color32)> = model.blocks.iter().take(12_000).map(|&(bx, by, bz, col)| {
+        let (x, y, z) = (bx as f32, by as f32, bz as f32);
+        let rx = x * cy - z * sy;
+        let rz = x * sy + z * cy;
+        let ry = y * cp - rz * sp;
+        let depth = y * sp + rz * cp;
+        let scr = rect.center() + Vec2::new(rx * state.zoom, -ry * state.zoom);
+        (depth, scr, col)
+    }).collect();
+
+    projected.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    let sz = (state.zoom * 0.85).max(2.0);
+    for (_, pos, col) in projected {
+        let vrect = egui::Rect::from_center_size(pos, Vec2::splat(sz));
+        painter.rect_filled(vrect, 1.0, col);
+        if sz > 5.0 { painter.rect_stroke(vrect, 1.0, Stroke::new(0.6, Color32::from_black_alpha(90)), egui::StrokeKind::Inside); }
+    }
+    painter.text(rect.left_top() + Vec2::splat(12.0), egui::Align2::LEFT_TOP, format!("{} ({}x{}x{}) • Блоков: {}", model.name, model.width, model.height, model.length, model.blocks.len()), egui::FontId::monospace(12.0), Color32::from_rgb(130, 255, 180));
+}
+
+
+// ==================== FILE: src/seasonal.rs ====================
+use eframe::egui;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum SeasonEvent { #[default] None, Auto, NewYear, Halloween, AprilFools }
+impl SeasonEvent {
+    pub const ALL: [Self; 1] = [Self::None];
+    pub fn label(self) -> &'static str { "Выкл" }
+    pub fn resolve(self) -> Self { Self::None }
+}
+pub fn paint_seasonal_garland(_: &egui::Context, _: SeasonEvent) {}
+
+
+// ==================== FILE: src/settings_ui.rs ====================
+use crate::auth::{self, Account};
+use crate::ui_style::{self, BTN_RADIUS, ITEM_GAP, ROW_HEIGHT, SECTION_GAP};
+use crate::MadnessLauncher;
+use eframe::egui;
+use std::sync::Arc;
+
+fn settings_snapshot(app: &MadnessLauncher) -> String {
+    let vol = (app.audio.state.lock().map(|s| s.volume).unwrap_or(0.45) * 100.0) as i32;
+    format!(
+        "{}|{}|{}|{}|{}|{}|{}|{:?}|{:?}|{:?}|{:?}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}|{}|{}|{}|{}|{}|{}|{}",
+        app.ram_gb, app.nvidia_offload, app.allow_unofficial_ports,
+        app.java_path, app.proxy_url, app.ms_client_id, app.offline_input,
+        app.vfx.theme_id, app.vfx.multi_palette_idx, app.vfx.weather.target,
+        app.vfx.ui_skin, app.vfx.season, app.vfx.wallpaper_path,
+        app.vfx.show_orbs, app.vfx.show_grid, app.vfx.show_particles,
+        app.vfx.weather_sync, app.vfx.snow.active, app.vfx.snow.intensity,
+        app.vfx.custom_cursor, app.vfx.cursor_style, app.vfx.sfx_enabled,
+        app.vfx.sunset.enabled, app.vfx.show_hw_hud, app.vfx.hw_hud_top,
+        app.vfx.auto_backup_on_launch, (app.vfx.orb_speed * 100.0) as i32, vol
+    )
+}
+
+pub fn render_settings_panel(app: &mut MadnessLauncher, ui: &mut egui::Ui) {
+    let flow_snap = app.auth_flow.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let ac = app.vfx.accent();
+    let snap_before = settings_snapshot(app);
+
+    ui.horizontal(|ui| {
+        ui.heading("Центр управления Madness Launcher");
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let tabs = ["🎨 Внешний вид", "⚡ Железо и HUD", "👤 Аккаунт и сеть", "⏰ Автоматизация"];
+            for (i, title) in tabs.iter().enumerate().rev() {
+                if ui_style::subtab_btn(ui, title, app.vfx.settings_subtab == i, ac).clicked() {
+                    app.vfx.settings_subtab = i;
+                }
+            }
+        });
+    });
+    ui.add_space(SECTION_GAP);
+
+    egui::ScrollArea::vertical().show(ui, |ui| {
+        match app.vfx.settings_subtab {
+            0 => {
+                ui.columns(2, |cols| {
+                    ui_style::card(&mut cols[0], ac, |ui| {
+                        ui_style::card_header(ui, "🌌 Фон и атмосфера");
+                        ui_style::toggle_row(ui, &mut app.vfx.show_orbs, "Неоновые сферы", None);
+                        ui.add_space(ITEM_GAP);
+                        ui_style::toggle_row(ui, &mut app.vfx.show_grid, "Карбоновая сетка", None);
+                        ui.add_space(ITEM_GAP);
+                        ui_style::toggle_row(ui, &mut app.vfx.sunset.enabled, "🌅 Пиксельный закат", None);
+                    });
+                    ui_style::card(&mut cols[1], ac, |ui| {
+                        ui_style::card_header(ui, "✨ Интерактив и звук");
+                        ui_style::toggle_row(ui, &mut app.vfx.snow.active, "❄ Снег на кнопках", None);
+                        ui.add_space(ITEM_GAP);
+                        ui_style::toggle_row(ui, &mut app.vfx.sfx_enabled, "Звуки кликов (SFX)", None);
+                        ui.add_space(ITEM_GAP);
+                        ui_style::toggle_row(ui, &mut app.vfx.custom_cursor, "Кастомный курсор", None);
+                        if app.vfx.custom_cursor {
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                for st in crate::cursor_fx::CursorStyle::ALL {
+                                    if ui.selectable_label(app.vfx.cursor_style == st, st.label()).clicked() {
+                                        app.vfx.cursor_style = st;
+                                    }
+                                }
+                            });
+                        }
+                        ui.add_space(ITEM_GAP);
+                        ui_style::control_row(ui, "Плотность снежинок", None, |ui, w| {
+                            ui_style::accent_slider_usize(ui, &mut app.vfx.snow.intensity, 20..=300, w, ac, "");
+                        });
+                        ui.add_space(ITEM_GAP);
+                        ui_style::control_row(ui, "Скорость сфер", None, |ui, w| {
+                            ui_style::accent_slider_f32(ui, &mut app.vfx.orb_speed, 0.2..=2.5, w, ac, "{}x");
+                        });
+                        ui.add_space(ITEM_GAP);
+                        let mut vol = app.audio.state.lock().unwrap_or_else(|e| e.into_inner()).volume;
+                        ui_style::control_row(ui, "Громкость музыки", None, |ui, w| {
+                            if ui_style::accent_slider_f32(ui, &mut vol, 0.0..=1.0, w, ac, "{}") {
+                                app.audio.set_volume(vol);
+                            }
+                        });
+                    });
+                });
+                ui.add_space(SECTION_GAP);
+                ui.columns(2, |tcols| {
+                    ui_style::card(&mut tcols[0], ac, |ui| { crate::theme_palettes::render_mono_block(ui, &mut app.vfx); });
+                    ui_style::card(&mut tcols[1], ac, |ui| { crate::theme_palettes::render_multi_block(ui, &mut app.vfx); });
+                });
+                ui.add_space(SECTION_GAP);
+                ui_style::card(ui, ac, |ui| {
+                    ui_style::card_header(ui, "Скин интерфейса и обои");
+                    ui.horizontal_wrapped(|ui| {
+                        for sk in crate::ui_skins::UiSkin::ALL {
+                            if ui.selectable_label(app.vfx.ui_skin == sk, sk.label()).clicked() {
+                                app.vfx.ui_skin = sk;
+                                sk.apply(ui.ctx(), ac);
+                                if sk == crate::ui_skins::UiSkin::Minimalism {
+                                    app.vfx.show_orbs = false;
+                                    app.vfx.weather.set_weather(crate::weather::WeatherType::None);
+                                }
+                            }
+                        }
+                    });
+                    ui.add_space(ITEM_GAP);
+                    ui_style::control_row(ui, "Обои (3D-параллакс)", None, |ui, w| {
+                        if !app.vfx.wallpaper_path.is_empty() && ui.small_button("✖").clicked() { app.vfx.wallpaper_path.clear(); }
+                        ui.add_sized([w, 26.0], egui::TextEdit::singleline(&mut app.vfx.wallpaper_path).hint_text("/путь/к/картинке.png"));
+                    });
+                    ui.add_space(ITEM_GAP);
+                    ui_style::control_row(ui, "Сезонный ивент", None, |ui, _| {
+                        for sv in crate::seasonal::SeasonEvent::ALL {
+                            if ui.selectable_label(app.vfx.season == sv, sv.label()).clicked() {
+                                app.vfx.season = sv;
+                                if sv.resolve() == crate::seasonal::SeasonEvent::NewYear { app.vfx.weather.set_weather(crate::weather::WeatherType::Snow); }
+                                else if sv.resolve() == crate::seasonal::SeasonEvent::Halloween { app.vfx.weather.set_weather(crate::weather::WeatherType::NetherPortal); }
+                            }
+                        }
+                    });
+                });
+            }
+            1 => {
+                ui_style::card(ui, ac, |ui| {
+                    ui_style::card_header(ui, "📊 Мониторинг железа (RAM / CPU / GPU HUD)");
+                    ui_style::toggle_row(ui, &mut app.vfx.show_hw_hud, "Показывать оверлей RAM / CPU / GPU", None);
+                    ui.add_space(ITEM_GAP);
+                    ui_style::toggle_row(ui, &mut app.vfx.hw_hud_top, "Закрепить HUD сверху справа", None);
+                });
+                ui.add_space(SECTION_GAP);
+                ui_style::card(ui, ac, |ui| {
+                    ui_style::card_header(ui, "⚙ Память JVM, видеокарта и Java");
+                    ui_style::control_row(ui, "Выделенная память (ОЗУ, ГБ)", None, |ui, w| {
+                        if ui.button("🍃 Эконом").clicked() {
+                            let inst = app.instances.get_mut(app.selected_instance);
+                            app.status = crate::qol::apply_eco_preset(&mut app.ram_gb, inst);
+                        }
+                        if ui.button("🚀 Турбо").clicked() {
+                            let inst = app.instances.get_mut(app.selected_instance);
+                            app.status = crate::qol::apply_turbo_preset(&mut app.ram_gb, inst);
+                        }
+                        ui_style::accent_slider_u32(ui, &mut app.ram_gb, 2..=32, w, ac, " ГБ");
+                    });
+                    ui.add_space(ITEM_GAP);
+                    ui_style::toggle_row(ui, &mut app.nvidia_offload, "Дискретная видеокарта NVIDIA (PRIME)", None);
+                    ui.add_space(ITEM_GAP);
+                    ui.add_space(ITEM_GAP);
+                    let (j_busy, j_done) = {
+                        let mut jst = app.java_installer.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(msg) = jst.status.take() { app.status = msg; }
+                        (jst.busy, jst.installed_path.take())
+                    };
+                    if j_busy { ui.ctx().request_repaint(); }
+                    if let Some(jp) = j_done { app.java_path = jp; }
+                    ui_style::control_row(ui, "Исполняемый файл Java", None, |ui, w| {
+                        if ui.add_enabled(!j_busy, egui::Button::new("Java 17").min_size(egui::vec2(64.0, 26.0))).clicked() {
+                            crate::java_installer::spawn_install_temurin(Arc::clone(&app.java_installer), 17, app.proxy_url.clone());
+                        }
+                        if ui.add_enabled(!j_busy, egui::Button::new("Java 21").min_size(egui::vec2(64.0, 26.0))).clicked() {
+                            crate::java_installer::spawn_install_temurin(Arc::clone(&app.java_installer), 21, app.proxy_url.clone());
+                        }
+                        ui.add_sized([w + 50.0, 26.0], egui::TextEdit::singleline(&mut app.java_path).hint_text("авто (Temurin 21 / 17)"));
+                    });
+                });
+            }
+            2 => {
+                ui.columns(2, |cols| {
+                    ui_style::card(&mut cols[0], ac, |ui| {
+                        ui_style::card_header(ui, "🛡 Лицензия Microsoft");
+                        if app.account.is_microsoft {
+                            ui.colored_label(ac, egui::RichText::new(format!("Активен: {}", app.account.username)).strong());
+                            ui.add_space(ITEM_GAP);
+                        } else if let Some(saved_ms) = Account::load_saved_ms() {
+                            if ui.add(egui::Button::new(format!("Активировать {}", saved_ms.username)).min_size(egui::vec2(0.0, ROW_HEIGHT))).clicked() {
+                                app.account = saved_ms;
+                                app.account.save();
+                            }
+                            ui.add_space(ITEM_GAP);
+                        }
+                        if !flow_snap.active {
+                            if ui_style::accent_btn(ui, "🔑 Войти через код Microsoft", ac).clicked() {
+                                let mut st = app.auth_flow.lock().unwrap_or_else(|e| e.into_inner());
+                                st.active = true; st.user_code.clear(); st.status = "Запрос кода...".to_owned();
+                                auth::start_microsoft_login(app.ms_client_id.clone(), app.proxy_url.clone(), Arc::clone(&app.auth_flow));
+                            }
+                        } else {
+                            ui.ctx().request_repaint();
+                            ui.horizontal(|ui| { ui.spinner(); ui.label(&flow_snap.status); });
+                            if !flow_snap.user_code.is_empty() {
+                                let url = format!("{}://{}/{}", "https", ["www", "microsoft", "com"].join("."), "link");
+                                ui.horizontal(|ui| {
+                                    ui.label("Код:");
+                                    ui.label(egui::RichText::new(&flow_snap.user_code).monospace().size(17.0).strong().color(ac));
+                                    if ui.button("📋 Копировать").clicked() { ui.ctx().copy_text(flow_snap.user_code.clone()); }
+                                });
+                                ui.horizontal(|ui| {
+                                    if ui_style::accent_btn(ui, "🌐 Открыть сайт", ac).clicked() {
+                                        ui.ctx().copy_text(flow_snap.user_code.clone());
+                                        let _ = open::that(&url);
+                                    }
+                                    if ui.button("Отмена").clicked() { if let Ok(mut s) = app.auth_flow.lock() { s.active = false; } }
+                                });
+                            } else if ui.button("Отмена").clicked() { if let Ok(mut s) = app.auth_flow.lock() { s.active = false; } }
+                        }
+                    });
+                    ui_style::card(&mut cols[1], ac, |ui| {
+                        ui_style::card_header(ui, "👤 Оффлайн-профиль");
+                        ui_style::control_row(ui, "Игровой никнейм", None, |ui, w| {
+                            ui.add_sized([w, 28.0], egui::TextEdit::singleline(&mut app.offline_input));
+                        });
+                        ui.add_space(ITEM_GAP);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.add(egui::Button::new("Применить оффлайн-ник").min_size(egui::vec2(170.0, ROW_HEIGHT))).clicked() {
+                                app.account = Account::offline(&app.offline_input);
+                                app.account.save();
+                                app.status = format!("Активирован профиль {}", app.account.username);
+                            }
+                        });
+                    });
+                });
+                ui.add_space(SECTION_GAP);
+                ui_style::card(ui, ac, |ui| {
+                    ui_style::card_header(ui, "🌐 Сеть, прокси и кэш");
+                    ui_style::control_row(ui, "Прокси-сервер", None, |ui, w| {
+                        ui.add_sized([w + 60.0, 28.0], egui::TextEdit::singleline(&mut app.proxy_url).hint_text("socks5h://127.0.0.1:10808"));
+                    });
+                    ui.add_space(ITEM_GAP);
+                    ui_style::control_row(ui, "Локальные файлы лаунчера", None, |ui, _| {
+                        if ui.add(egui::Button::new("🗑 Очистить кэш").min_size(egui::vec2(130.0, ROW_HEIGHT))).clicked() {
+                            let cdir = crate::api::base_dir().join("cache");
+                            let _ = std::fs::remove_dir_all(&cdir);
+                            let _ = std::fs::create_dir_all(&cdir);
+                            app.status = "Кэш очищен.".to_owned();
+                        }
+                        if ui.add(egui::Button::new("📂 Папка данных").min_size(egui::vec2(130.0, ROW_HEIGHT))).clicked() {
+                            let _ = open::that(crate::api::base_dir());
+                        }
+                    });
+                });
+            }
+            _ => {
+                ui_style::card(ui, ac, |ui| {
+                    ui.horizontal(|ui| {
+                        ui_style::card_header(ui, "⏰ Планировщик запуска и фон");
+                        if app.scheduler.enabled {
+                            ui.colored_label(ac, egui::RichText::new(format!("• Запуск через {}", app.scheduler.countdown_text())).strong());
+                        }
+                    });
+                    ui_style::toggle_row(ui, &mut app.scheduler.enabled, "Автозапуск по расписанию", None);
+                    ui.add_space(ITEM_GAP);
+                    ui_style::control_row(ui, "Время автозапуска (ЧЧ : ММ)", None, |ui, _| {
+                        ui_style::accent_stepper(ui, &mut app.scheduler.target_min, 0..=59, "Мин", ac);
+                        ui_style::accent_stepper(ui, &mut app.scheduler.target_hour, 0..=23, "Час", ac);
+                    });
+                    ui.add_space(ITEM_GAP);
+                    let mut bg_music = app.audio.state.lock().unwrap_or_else(|e| e.into_inner()).play_in_game_bg;
+                    ui_style::toggle_row(ui, &mut bg_music, "🎵 Музыка в фоне при запуске игры", None);
+                    app.audio.state.lock().unwrap_or_else(|e| e.into_inner()).play_in_game_bg = bg_music;
+                });
+                ui.add_space(SECTION_GAP);
+                ui_style::card(ui, ac, |ui| {
+                    ui_style::card_header(ui, "💾 Умные бэкапы сборки (последние 3 снимка)");
+                    ui_style::toggle_row(ui, &mut app.vfx.auto_backup_on_launch, "Авто-бэкап mods + config перед запуском", None);
+                    if let Some(inst) = app.active_instance() {
+                        ui.add_space(ITEM_GAP);
+                        ui.horizontal_wrapped(|ui| {
+                            if ui_style::accent_btn(ui, "📸 Создать снимок сейчас", ac).clicked() {
+                                app.status = match crate::backup::create_snapshot(&inst.dir(), "manual") {
+                                    Ok(id) => format!("Создан снимок: {}", id),
+                                    Err(e) => format!("Ошибка: {}", e),
+                                };
+                            }
+                            for s in crate::backup::list_snapshots(&inst.dir()) {
+                                if ui.add(egui::Button::new(format!("↩ Откатить: {}", s.label)).min_size(egui::vec2(0.0, 32.0))).clicked() {
+                                    app.status = match crate::backup::restore_snapshot(&inst.dir(), &s.path) {
+                                        Ok(_) => format!("Восстановлено из {}", s.id),
+                                        Err(e) => format!("Ошибка: {}", e),
+                                    };
+                                }
+                            }
+                        });
+                    }
+                });
+            }
+        }
+        ui.add_space(54.0);
+    });
+
+    if settings_snapshot(app) != snap_before { app.vfx.settings_dirty = true; }
+    if app.vfx.settings_dirty {
+        egui::Area::new(egui::Id::unique("floating_save_settings_btn"))
+            .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-18.0, -42.0))
+            .show(ui.ctx(), |ui| {
+                let btn = egui::Button::new(egui::RichText::new("💾 Сохранить настройки").size(14.0).strong().color(egui::Color32::from_rgb(12, 16, 20)))
+                    .min_size(egui::vec2(205.0, 36.0)).corner_radius(egui::CornerRadius::same(BTN_RADIUS)).fill(ac).stroke(egui::Stroke::new(1.5, egui::Color32::WHITE));
+                if ui.add(btn).clicked() {
+                    app.status = match app.save_all_settings() {
+                        Ok(_) => { app.vfx.settings_dirty = false; "Настройки сохранены.".to_owned() }
+                        Err(e) => format!("Ошибка: {}", e),
+                    };
+                }
+            });
+    }
+}
+
+
+// ==================== FILE: src/side_player.rs ====================
+use crate::audio::AudioEngine;
+use crate::vinyl_player::VinylPlayerState;
+use eframe::egui::{self, Color32};
+pub fn render_side_player(_: &egui::Context, _: &AudioEngine, _: &mut bool, _: &mut VinylPlayerState, _: Color32) {}
+
+
+// ==================== FILE: src/snow.rs ====================
+use eframe::egui::{self, Color32, Rect};
+#[derive(Default)]
+pub struct SnowEngine { pub ledges: Vec<Rect>, pub active: bool, pub intensity: usize }
+impl SnowEngine {
+    pub fn add_ledge(&mut self, _: Rect) {}
+    pub fn update_and_paint(&mut self, _: &egui::Context, _: Rect, _: Color32) {}
+}
+
+
+// ==================== FILE: src/social_sync.rs ====================
+use crate::api::{client, download_client_by_id, install_fabric_profile};
+use crate::instances::{slugify, Instance};
+use crate::mod_versions::{load_manifest, record_installed_mod, InstalledModMeta, RemoteModVersion};
+use crate::runner::LaunchProgress;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::collections::HashMap;
+use std::fs;
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct SharedModRef { pub pid: String, pub vid: String, pub title: String, pub fname: String }
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct SharedPackSnapshot {
+    pub name: String, pub mc: String, pub loader: String, pub fabric: Option<String>,
+    pub mods: Vec<SharedModRef>,
+    #[serde(default)] pub configs: HashMap<String, String>,
+}
+
+pub fn encode_share_code(inst: &Instance) -> Result<String, String> {
+    let mods = load_manifest(&inst.dir()).into_values()
+        .filter(|m| !m.project_id.is_empty() && !m.version_id.is_empty())
+        .map(|m| SharedModRef { pid: m.project_id, vid: m.version_id, title: m.title, fname: m.filename }).collect();
+    let snap = SharedPackSnapshot { name: inst.name.clone(), mc: inst.mc_version.clone(), loader: inst.loader_name.clone(), fabric: inst.fabric_version.clone(), mods, configs: HashMap::new() };
+    let hex: String = serde_json::to_vec(&snap).map_err(|e| e.to_string())?.iter().map(|b| format!("{:02x}", b)).collect();
+    Ok(format!("MDNS2:{}", hex))
+}
+
+pub fn decode_share_code(code: &str) -> Result<SharedPackSnapshot, String> {
+    let clean = code.trim().strip_prefix("MDNS2:").ok_or("Ожидается префикс MDNS2:")?;
+    if clean.len() % 2 != 0 { return Err("Повреждённый код".to_owned()); }
+    let mut bytes = Vec::with_capacity(clean.len() / 2);
+    for i in (0..clean.len()).step_by(2) { bytes.push(u8::from_str_radix(&clean[i..i + 2], 16).map_err(|_| "Некорректный hex".to_owned())?); }
+    serde_json::from_slice(&bytes).map_err(|e| e.to_string())
+}
+
+pub fn spawn_import_from_snapshot(snap: SharedPackSnapshot, api_host: String, proxy_url: String, prog: Arc<Mutex<LaunchProgress>>) {
+    thread::spawn(move || {
+        let res = import_snapshot_blocking(&snap, &api_host, &proxy_url, &prog);
+        if let Ok(mut p) = prog.lock() { p.active = false; p.message = res.unwrap_or_else(|e| format!("Ошибка импорта: {}", e)); }
+    });
+}
+
+fn import_snapshot_blocking(snap: &SharedPackSnapshot, api_host: &str, proxy_url: &str, prog: &Arc<Mutex<LaunchProgress>>) -> Result<String, String> {
+    let inst = Instance { id: slugify(&snap.name), name: snap.name.clone(), mc_version: snap.mc.clone(), loader_name: snap.loader.clone(), fabric_version: snap.fabric.clone(), ram_gb: None, jvm_args: String::new(), gc_mode: Default::default(), use_patched_core: false, enable_profiler: false };
+    inst.save()?;
+    let (inst_dir, mods_dir) = (inst.dir(), inst.dir().join("mods"));
+    for (rel_cfg, content) in &snap.configs {
+        if !rel_cfg.contains("..") {
+            let target = inst_dir.join("config").join(rel_cfg);
+            if let Some(p) = target.parent() { let _ = fs::create_dir_all(p); }
+            let _ = fs::write(target, content);
+        }
+    }
+    let _ = download_client_by_id(&snap.mc, proxy_url);
+    if let Some(ref fl) = snap.fabric { let _ = install_fabric_profile(&snap.mc, fl, proxy_url); }
+    let base = format!("https://{}", api_host.trim().trim_start_matches("https://").trim_end_matches('/'));
+    let http = client(proxy_url)?;
+    let mut linked_cnt = 0usize;
+    for (idx, m) in snap.mods.iter().enumerate() {
+        if let Ok(mut p) = prog.lock() { p.done = idx + 1; p.message = format!("CAS: {} ({}/{})", m.title, idx + 1, snap.mods.len()); }
+        let Ok(resp) = http.get(format!("{}/v2/version/{}", base, m.vid)).send() else { continue; };
+        let Ok(ver) = resp.json::<RemoteModVersion>() else { continue; };
+        let Some(file) = ver.files.iter().find(|f| f.primary).or(ver.files.first()) else { continue; };
+        if let Ok((_, linked)) = crate::cas::install_mod_via_cas(&file.url, &file.filename, file.hashes.get("sha512").map(String::as_str), file.hashes.get("sha1").map(String::as_str), proxy_url, &mods_dir) {
+            if linked { linked_cnt += 1; }
+            record_installed_mod(&inst_dir, InstalledModMeta { project_id: m.pid.clone(), title: m.title.clone(), version_id: ver.id, version_number: ver.version_number, filename: file.filename.clone() });
+        }
+    }
+    Ok(format!("Сборка «{}» развёрнута ({} модов, {} из CAS)!", snap.name, snap.mods.len(), linked_cnt))
+}
+
+pub fn cloud_push_github_gist(token: &str, proxy_url: &str, instances: &[Instance]) -> Result<String, String> {
+    let tok = token.trim();
+    if tok.is_empty() { return Err("Укажите GitHub Token (право gist).".to_owned()); }
+    let mut snaps = Vec::new();
+    for inst in instances {
+        let mods = load_manifest(&inst.dir()).into_values().filter(|m| !m.project_id.is_empty()).map(|m| SharedModRef { pid: m.project_id, vid: m.version_id, title: m.title, fname: m.filename }).collect();
+        let mut configs = HashMap::new();
+        if let Ok(entries) = fs::read_dir(inst.dir().join("config")) {
+            for e in entries.flatten().take(30) {
+                let p = e.path();
+                if p.is_file() && p.metadata().map(|m| m.len() < 65_536).unwrap_or(false) {
+                    if let Ok(txt) = fs::read_to_string(&p) { configs.insert(e.file_name().to_string_lossy().into_owned(), txt); }
+                }
+            }
+        }
+        snaps.push(SharedPackSnapshot { name: inst.name.clone(), mc: inst.mc_version.clone(), loader: inst.loader_name.clone(), fabric: inst.fabric_version.clone(), mods, configs });
+    }
+    let http = client(proxy_url)?;
+    let gh_api = "https://github.com";
+    let list: serde_json::Value = http.get(gh_api).bearer_auth(tok).header("Accept", "application/vnd.github+json").send().map_err(|e| e.to_string())?.json().map_err(|e| e.to_string())?;
+    let existing = list.as_array().and_then(|arr| arr.iter().find_map(|g| g["files"].get("madness-launcher-sync.json").and(g["id"].as_str())));
+    let body = json!({ "description": "Madness Launcher v2.0 Cloud Sync", "public": false, "files": { "madness-launcher-sync.json": { "content": serde_json::to_string_pretty(&snaps).map_err(|e| e.to_string())? } } });
+    let req = if let Some(gid) = existing { http.patch(format!("{}/{}", gh_api, gid)) } else { http.post(gh_api) };
+    let resp = req.bearer_auth(tok).header("Accept", "application/vnd.github+json").json(&body).send().map_err(|e| e.to_string())?;
+    if !resp.status().is_success() { return Err(format!("GitHub HTTP {}", resp.status())); }
+    Ok(format!("Выгружено {} сборок в GitHub Gist.", snaps.len()))
+}
+
+pub fn cloud_pull_github_gist(token: &str, proxy_url: &str) -> Result<Vec<SharedPackSnapshot>, String> {
+    let tok = token.trim();
+    if tok.is_empty() { return Err("Укажите GitHub Token.".to_owned()); }
+    let http = client(proxy_url)?;
+    let gh_api = "https://github.com";
+    let list: serde_json::Value = http.get(gh_api).bearer_auth(tok).header("Accept", "application/vnd.github+json").send().map_err(|e| e.to_string())?.json().map_err(|e| e.to_string())?;
+    let gid = list.as_array().and_then(|arr| arr.iter().find_map(|g| g["files"].get("madness-launcher-sync.json").and(g["id"].as_str()))).ok_or("Gist не найден")?;
+    let detail: serde_json::Value = http.get(format!("{}/{}", gh_api, gid)).bearer_auth(tok).header("Accept", "application/vnd.github+json").send().map_err(|e| e.to_string())?.json().map_err(|e| e.to_string())?;
+    let content = detail["files"]["madness-launcher-sync.json"]["content"].as_str().ok_or("Пустой Gist")?;
+    serde_json::from_str(content).map_err(|e| e.to_string())
+}
+
+
+// ==================== FILE: src/tater_pet.rs ====================
+use crate::audio::AudioEngine;
+use eframe::egui::{self, Pos2, Rect};
+#[derive(Default)]
+pub struct TaterPet { pub pos: Pos2 }
+impl TaterPet {
+    pub fn on_status(&mut self, _: &str) {}
+    pub fn render(&mut self, _: &egui::Context, _: &AudioEngine, _: &[Rect], _: Pos2) {}
+}
+
+
+// ==================== FILE: src/theme_palettes.rs ====================
+use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, Sense, Stroke, Vec2};
+use std::sync::LazyLock;
+
+#[derive(Clone, Debug)]
+pub struct MonoTheme {
+    pub tag: &'static str,
+    pub primary: (u8, u8, u8),
+    pub secondary: (u8, u8, u8),
+}
+
+#[derive(Clone, Debug)]
+pub struct MultiPalette {
+    pub name: &'static str,
+    pub colors: [Color32; 5],
+}
+
+pub const MONO_18: [MonoTheme; 18] = [
+    MonoTheme { tag: "EMERALD", primary: (27, 217, 106), secondary: (16, 145, 78) },
+    MonoTheme { tag: "SAPPHIRE", primary: (59, 130, 246), secondary: (37, 99, 235) },
+    MonoTheme { tag: "CYAN", primary: (34, 211, 238), secondary: (14, 155, 185) },
+    MonoTheme { tag: "MYTHIC", primary: (168, 85, 247), secondary: (126, 34, 206) },
+    MonoTheme { tag: "LEGENDARY", primary: (244, 63, 94), secondary: (190, 18, 60) },
+    MonoTheme { tag: "AMBER", primary: (245, 158, 11), secondary: (180, 83, 9) },
+    MonoTheme { tag: "COSMETIC", primary: (244, 114, 182), secondary: (190, 24, 93) },
+    MonoTheme { tag: "MATRIX", primary: (0, 255, 65), secondary: (0, 140, 38) },
+    MonoTheme { tag: "ARCTIC", primary: (140, 225, 255), secondary: (56, 189, 248) },
+    MonoTheme { tag: "ROYAL", primary: (251, 191, 36), secondary: (180, 120, 15) },
+    MonoTheme { tag: "TOXIC", primary: (163, 230, 53), secondary: (77, 124, 15) },
+    MonoTheme { tag: "CRIMSON", primary: (220, 38, 38), secondary: (127, 29, 29) },
+    MonoTheme { tag: "INDIGO", primary: (99, 102, 241), secondary: (55, 48, 163) },
+    MonoTheme { tag: "MINT", primary: (45, 212, 191), secondary: (15, 118, 110) },
+    MonoTheme { tag: "CORAL", primary: (251, 113, 133), secondary: (159, 18, 57) },
+    MonoTheme { tag: "SOLAR", primary: (250, 204, 21), secondary: (161, 98, 7) },
+    MonoTheme { tag: "PLASMA", primary: (217, 70, 239), secondary: (134, 25, 143) },
+    MonoTheme { tag: "SILVER", primary: (186, 198, 214), secondary: (100, 116, 139) },
+];
+
+pub static MULTI_18: LazyLock<Vec<MultiPalette>> = LazyLock::new(|| {
+    vec![
+        MultiPalette { name: "MAGMA", colors: [Color32::from_rgb(24, 10, 26), Color32::from_rgb(56, 20, 44), Color32::from_rgb(138, 42, 54), Color32::from_rgb(232, 114, 46), Color32::from_rgb(255, 218, 92)] },
+        MultiPalette { name: "MUSHROOM", colors: [Color32::from_rgb(18, 16, 42), Color32::from_rgb(32, 34, 78), Color32::from_rgb(54, 72, 134), Color32::from_rgb(86, 168, 224), Color32::from_rgb(162, 236, 255)] },
+        MultiPalette { name: "MOSS", colors: [Color32::from_rgb(14, 24, 34), Color32::from_rgb(22, 46, 54), Color32::from_rgb(38, 86, 72), Color32::from_rgb(76, 158, 84), Color32::from_rgb(164, 228, 96)] },
+        MultiPalette { name: "MANGROVE", colors: [Color32::from_rgb(16, 14, 38), Color32::from_rgb(34, 28, 72), Color32::from_rgb(68, 56, 118), Color32::from_rgb(122, 134, 178), Color32::from_rgb(218, 228, 206)] },
+        MultiPalette { name: "MOONLIGHT", colors: [Color32::from_rgb(16, 14, 30), Color32::from_rgb(34, 30, 56), Color32::from_rgb(66, 58, 94), Color32::from_rgb(146, 128, 164), Color32::from_rgb(242, 232, 212)] },
+        MultiPalette { name: "DEEP SPACE", colors: [Color32::from_rgb(13, 6, 48), Color32::from_rgb(24, 49, 79), Color32::from_rgb(48, 96, 118), Color32::from_rgb(139, 190, 178), Color32::from_rgb(202, 172, 75)] },
+        MultiPalette { name: "MALACHITE", colors: [Color32::from_rgb(20, 32, 32), Color32::from_rgb(53, 76, 74), Color32::from_rgb(57, 136, 127), Color32::from_rgb(79, 229, 102), Color32::from_rgb(174, 245, 229)] },
+        MultiPalette { name: "HYPER VELVET", colors: [Color32::from_rgb(10, 8, 16), Color32::from_rgb(45, 22, 54), Color32::from_rgb(91, 42, 98), Color32::from_rgb(191, 64, 250), Color32::from_rgb(227, 217, 252)] },
+        MultiPalette { name: "GOLDEN SAND", colors: [Color32::from_rgb(12, 18, 16), Color32::from_rgb(34, 21, 60), Color32::from_rgb(14, 80, 71), Color32::from_rgb(215, 46, 46), Color32::from_rgb(227, 212, 115)] },
+        MultiPalette { name: "NETHER LAVA", colors: [Color32::from_rgb(22, 10, 28), Color32::from_rgb(64, 22, 58), Color32::from_rgb(136, 44, 92), Color32::from_rgb(235, 92, 42), Color32::from_rgb(255, 198, 68)] },
+        MultiPalette { name: "SCULK DEPTH", colors: [Color32::from_rgb(8, 16, 24), Color32::from_rgb(14, 34, 48), Color32::from_rgb(18, 68, 86), Color32::from_rgb(24, 154, 172), Color32::from_rgb(112, 248, 236)] },
+        MultiPalette { name: "CHERRY GROVE", colors: [Color32::from_rgb(28, 16, 26), Color32::from_rgb(56, 30, 48), Color32::from_rgb(112, 56, 86), Color32::from_rgb(218, 124, 166), Color32::from_rgb(255, 206, 228)] },
+        MultiPalette { name: "END VOID", colors: [Color32::from_rgb(12, 10, 22), Color32::from_rgb(28, 22, 48), Color32::from_rgb(58, 44, 96), Color32::from_rgb(154, 118, 212), Color32::from_rgb(236, 226, 174)] },
+        MultiPalette { name: "ICE SPIKES", colors: [Color32::from_rgb(10, 20, 34), Color32::from_rgb(20, 42, 68), Color32::from_rgb(42, 86, 132), Color32::from_rgb(104, 178, 232), Color32::from_rgb(210, 244, 255)] },
+        MultiPalette { name: "MESA CANYON", colors: [Color32::from_rgb(26, 14, 12), Color32::from_rgb(58, 28, 22), Color32::from_rgb(128, 58, 36), Color32::from_rgb(208, 118, 58), Color32::from_rgb(248, 196, 112)] },
+        MultiPalette { name: "AURORA NIGHT", colors: [Color32::from_rgb(10, 18, 26), Color32::from_rgb(18, 38, 46), Color32::from_rgb(28, 84, 78), Color32::from_rgb(52, 212, 146), Color32::from_rgb(174, 132, 255)] },
+        MultiPalette { name: "CYBER GRID", colors: [Color32::from_rgb(12, 10, 24), Color32::from_rgb(26, 20, 52), Color32::from_rgb(58, 34, 108), Color32::from_rgb(255, 42, 148), Color32::from_rgb(34, 236, 255)] },
+        MultiPalette { name: "SUNSET BAY", colors: [Color32::from_rgb(22, 12, 32), Color32::from_rgb(52, 24, 58), Color32::from_rgb(118, 46, 78), Color32::from_rgb(238, 108, 76), Color32::from_rgb(255, 212, 128)] },
+    ]
+});
+
+fn draw_mono_card(ui: &mut egui::Ui, mt: &MonoTheme, is_sel: bool) -> bool {
+    let (r, g, b) = mt.primary;
+    let c_main = Color32::from_rgb(r, g, b);
+    let w = (ui.available_width() - 4.0).max(120.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 34.0), Sense::click());
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same(6), Color32::from_rgba_unmultiplied(r, g, b, if is_sel { 52 } else { 18 }));
+    p.rect_stroke(rect, CornerRadius::same(6), Stroke::new(if is_sel { 2.0 } else { 1.0 }, c_main), egui::StrokeKind::Inside);
+    for cp in [rect.left_top() + Vec2::splat(3.0), rect.right_top() + Vec2::new(-3.0, 3.0), rect.left_bottom() + Vec2::new(3.0, -3.0), rect.right_bottom() - Vec2::splat(3.0)] {
+        p.circle_filled(cp, 1.3, Color32::WHITE);
+    }
+    let tag_r = Rect::from_min_size(rect.min + Vec2::new(6.0, 7.0), Vec2::new(76.0, 20.0));
+    p.rect_filled(tag_r, CornerRadius::same(4), Color32::from_rgb(14, 18, 26));
+    p.rect_stroke(tag_r, CornerRadius::same(4), Stroke::new(1.0, c_main), egui::StrokeKind::Inside);
+    p.text(tag_r.center(), egui::Align2::CENTER_CENTER, mt.tag, egui::FontId::monospace(8.5), Color32::WHITE);
+    let bar_r = Rect::from_min_max(Pos2::new(tag_r.right() + 6.0, rect.top() + 12.0), Pos2::new(rect.right() - 8.0, rect.bottom() - 12.0));
+    p.rect_filled(bar_r, CornerRadius::same(3), c_main);
+    resp.clicked()
+}
+
+pub fn render_mono_block(ui: &mut egui::Ui, vfx: &mut crate::vfx::VfxEngine) {
+    ui.heading("🏷 Монохромные темы (18 стилей + Свой цвет)");
+    ui.add_space(6.0);
+    ui.columns(3, |cols| {
+        for i in 0..9 {
+            let sel = vfx.theme_mode == 0 && vfx.mono_theme_idx == i;
+            if draw_mono_card(&mut cols[0], &MONO_18[i], sel) { vfx.theme_mode = 0; vfx.mono_theme_idx = i; }
+            cols[0].add_space(3.0);
+        }
+        for i in 9..18 {
+            let sel = vfx.theme_mode == 0 && vfx.mono_theme_idx == i;
+            if draw_mono_card(&mut cols[1], &MONO_18[i], sel) { vfx.theme_mode = 0; vfx.mono_theme_idx = i; }
+            cols[1].add_space(3.0);
+        }
+        // 3-й столбец: Пользовательская монохромная тема с цветовым кругом-превью
+        let is_custom = vfx.theme_mode == 2;
+        egui::Frame::NONE.fill(crate::ui_style::themed_glass_fill(vfx.accent(), 132, 0.09))
+            .stroke(Stroke::new(if is_custom { 2.0 } else { 1.0 }, if is_custom { vfx.custom_mono_color } else { Color32::from_rgb(55, 65, 85) }))
+            .corner_radius(CornerRadius::same(10)).inner_margin(10).show(&mut cols[2], |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.strong("🎯 Свой моно-цвет");
+                    ui.add_space(8.0);
+                    let (cr, _) = ui.allocate_exact_size(Vec2::splat(78.0), Sense::hover());
+                    let c = vfx.custom_mono_color;
+                    ui.painter().circle_filled(cr.center(), 36.0, Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 45));
+                    ui.painter().circle_filled(cr.center(), 26.0, c);
+                    ui.painter().circle_stroke(cr.center(), 28.0, Stroke::new(2.0, Color32::WHITE));
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        ui.label("Цвет:");
+                        if ui.color_edit_button_srgba(&mut vfx.custom_mono_color).changed() { vfx.theme_mode = 2; }
+                        ui.monospace(format!("#{:02X}{:02X}{:02X}", c.r(), c.g(), c.b()));
+                    });
+                    ui.add_space(8.0);
+                    if ui.add(egui::Button::new(egui::RichText::new("✨ Применить").strong().color(Color32::from_rgb(12, 16, 20))).fill(c)).clicked() {
+                        vfx.theme_mode = 2;
+                    }
+                });
+            });
+    });
+}
+
+fn draw_multi_card(ui: &mut egui::Ui, idx: usize, pal: &MultiPalette, is_sel: bool) -> bool {
+    let w = (ui.available_width() - 4.0).max(140.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 34.0), Sense::click());
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same(6), Color32::from_rgba_unmultiplied(18, 16, 30, 235));
+    p.rect_stroke(rect, CornerRadius::same(6), Stroke::new(if is_sel { 2.0 } else { 1.0 }, if is_sel { pal.colors[4] } else { pal.colors[2] }), egui::StrokeKind::Inside);
+
+    let art_r = Rect::from_min_size(rect.min + Vec2::new(5.0, 4.0), Vec2::new(44.0, 26.0));
+    p.rect_filled(art_r, 2.0, pal.colors[0]);
+    for ci in 0..4 {
+        let hf = 0.28 + (((idx * 7 + ci * 13) % 5) as f32 * 0.11);
+        let hill = Rect::from_min_max(Pos2::new(art_r.left() + ci as f32 * 11.0, art_r.bottom() - art_r.height() * hf), Pos2::new(art_r.left() + (ci + 1) as f32 * 11.0, art_r.bottom()));
+        p.rect_filled(hill, 0.0, pal.colors[1 + (ci % 3)]);
+    }
+    p.circle_filled(Pos2::new(art_r.left() + 11.0 + (idx % 3) as f32 * 8.0, art_r.top() + 8.0), 3.0, pal.colors[4]);
+
+    p.text(Pos2::new(art_r.right() + 6.0, rect.top() + 9.0), egui::Align2::LEFT_CENTER, pal.name, egui::FontId::monospace(8.5), pal.colors[4]);
+    let bar_r = Rect::from_min_max(Pos2::new(art_r.right() + 6.0, rect.top() + 17.0), Pos2::new(rect.right() - 6.0, rect.bottom() - 4.0));
+    let sw = bar_r.width() / 5.0;
+    for (ci, &c) in pal.colors.iter().enumerate() {
+        p.rect_filled(Rect::from_min_size(Pos2::new(bar_r.left() + ci as f32 * sw, bar_r.top()), Vec2::new(sw, bar_r.height())), 0.0, c);
+    }
+    p.rect_stroke(bar_r, 1.0, Stroke::new(1.0, pal.colors[4]), egui::StrokeKind::Inside);
+    resp.clicked()
+}
+
+pub fn render_multi_block(ui: &mut egui::Ui, vfx: &mut crate::vfx::VfxEngine) {
+    ui.heading("🌈 Многоцветные палитры (18 биомов + Своя 5-цветная)");
+    ui.add_space(6.0);
+    ui.columns(3, |cols| {
+        for i in 0..9 {
+            let sel = vfx.theme_mode == 1 && vfx.multi_palette_idx == Some(i);
+            if draw_multi_card(&mut cols[0], i, &MULTI_18[i], sel) { vfx.theme_mode = 1; vfx.multi_palette_idx = Some(i); }
+            cols[0].add_space(3.0);
+        }
+        for i in 9..18 {
+            let sel = vfx.theme_mode == 1 && vfx.multi_palette_idx == Some(i);
+            if draw_multi_card(&mut cols[1], i, &MULTI_18[i], sel) { vfx.theme_mode = 1; vfx.multi_palette_idx = Some(i); }
+            cols[1].add_space(3.0);
+        }
+        // 3-й столбец: Пользовательская 5-цветная палитра с превью биома и 5 пикерами
+        let is_custom = vfx.theme_mode == 3;
+        let pal = vfx.custom_multi_colors;
+        egui::Frame::NONE.fill(crate::ui_style::themed_glass_fill(pal[4], 132, 0.09))
+            .stroke(Stroke::new(if is_custom { 2.0 } else { 1.0 }, if is_custom { pal[4] } else { Color32::from_rgb(55, 65, 85) }))
+            .corner_radius(CornerRadius::same(10)).inner_margin(10).show(&mut cols[2], |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.strong("🎨 Своя 5-цветная тема");
+                    ui.add_space(6.0);
+                    let (pr, _) = ui.allocate_exact_size(Vec2::new(160.0, 54.0), Sense::hover());
+                    let p = ui.painter();
+                    p.rect_filled(pr, 6.0, pal[0]);
+                    for ci in 0..5 {
+                        let hill = Rect::from_min_max(Pos2::new(pr.left() + ci as f32 * 32.0, pr.bottom() - (16.0 + (ci % 3) as f32 * 7.0)), Pos2::new(pr.left() + (ci + 1) as f32 * 32.0, pr.bottom()));
+                        p.rect_filled(hill, 0.0, pal[1 + (ci % 3)]);
+                    }
+                    p.circle_filled(Pos2::new(pr.center().x + 24.0, pr.top() + 16.0), 8.0, pal[4]);
+                    p.rect_stroke(pr, 6.0, Stroke::new(1.2, pal[3]), egui::StrokeKind::Inside);
+
+                    ui.add_space(6.0);
+                    let labels = ["Фон", "Панель", "Блок", "Втор.", "Акцент"];
+                    ui.horizontal(|ui| {
+                        for idx in 0..5 {
+                            ui.vertical(|ui| {
+                                if ui.color_edit_button_srgba(&mut vfx.custom_multi_colors[idx]).changed() { vfx.theme_mode = 3; }
+                                ui.label(egui::RichText::new(labels[idx]).small());
+                            });
+                        }
+                    });
+                    ui.add_space(6.0);
+                    if ui.add(egui::Button::new(egui::RichText::new("🎨 Применить палитру").strong().color(Color32::from_rgb(12, 16, 20))).fill(pal[4])).clicked() {
+                        vfx.theme_mode = 3;
+                    }
+                });
+            });
+    });
+}
+

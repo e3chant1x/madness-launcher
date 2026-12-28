@@ -1,10 +1,8 @@
 
-============================================================
-=== FILE: Cargo.toml ===
-============================================================
+// ==================== FILE: Cargo.toml ====================
 [package]
 name = "madness-launcher"
-version = "2.0.0"
+version = "2.2.0"
 edition = "2024"
 
 [dependencies]
@@ -22,19 +20,44 @@ sha2 = "0.11.3"
 toml = "0.8"
 flate2 = "1.0"
 zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
-
 sysinfo = "0.33"
-rodio = { version = "0.20", default-features = false, features = ["wav", "vorbis"] }
 
 [profile.release]
 opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
 strip = true
 
 
-============================================================
-=== FILE: src/api.rs ===
-============================================================
-const MOJANG_META_HOST: &str = "piston-meta.mojang.com";
+// ==================== FILE: packaging/PKGBUILD ====================
+pkgname=madness-launcher
+pkgver=2.2.0
+pkgrel=1
+pkgdesc="Custom high-speed Minecraft & modpack launcher with kinetic glass UI"
+arch=('x86_64')
+license=('MIT')
+depends=('gtk3' 'libxkbcommon' 'wayland' 'mesa' 'alsa-lib')
+
+package() {
+    install -Dm755 "/home/madness/.cargo/shared-target/release/madness-launcher" "$pkgdir/usr/bin/madness-launcher"
+    install -Dm644 "$HOME/.local/share/icons/hicolor/128x128/apps/madness-launcher.png" "$pkgdir/usr/share/icons/hicolor/128x128/apps/madness-launcher.png"
+    install -Dm644 /dev/stdin "$pkgdir/usr/share/applications/madness-launcher.desktop" << 'DESK'
+[Desktop Entry]
+Type=Application
+Name=Madness Launcher
+Comment=Kinetic Glass Launcher
+Exec=/usr/bin/madness-launcher
+Icon=madness-launcher
+Terminal=false
+Categories=Game;
+StartupWMClass=madness-launcher
+DESK
+}
+
+
+// ==================== FILE: src/api.rs ====================
+pub const MOJANG_META_HOST: &str = "piston-meta.mojang.com";
 const FABRIC_META_HOST: &str = "meta.fabricmc.net";
 
 use serde::Deserialize;
@@ -48,6 +71,7 @@ pub enum ModLoader {
     Fabric,
     Forge,
     NeoForge,
+    Horizon,
 }
 
 impl ModLoader {
@@ -57,6 +81,7 @@ impl ModLoader {
             ModLoader::Fabric => "Fabric",
             ModLoader::Forge => "Forge",
             ModLoader::NeoForge => "NeoForge",
+            ModLoader::Horizon => "Horizon (Rust + JVM Port)",
         }
     }
 
@@ -66,6 +91,7 @@ impl ModLoader {
             ModLoader::Fabric => Some("fabric"),
             ModLoader::Forge => Some("forge"),
             ModLoader::NeoForge => Some("neoforge"),
+            ModLoader::Horizon => Some("fabric"),
         }
     }
 }
@@ -349,313 +375,24 @@ pub fn install_mod(
 }
 
 
-============================================================
-=== FILE: src/audio.rs ===
-============================================================
-use crate::api::base_dir;
-use rodio::{Decoder, OutputStream, Sink, Source};
-use std::fs::{self, File};
-use std::io::BufReader;
-use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Sender};
+// ==================== FILE: src/audio.rs ====================
 use std::sync::{Arc, Mutex};
-use std::thread;
-use std::time::Duration;
-
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub enum AmbientMode { #[default] Off, Rain, Wind, Portal, Birds }
-struct SoftHissSource { idx: usize, len: usize, seed: u32, lp: f32, pitch_mod: f32 }
-impl Iterator for SoftHissSource {
-    type Item = f32;
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.idx >= self.len { return None; }
-        let t = self.idx as f32 / self.len as f32;
-        self.idx += 1;
-        self.seed ^= self.seed << 13;
-        self.seed ^= self.seed >> 17;
-        self.seed ^= self.seed << 5;
-        let white = ((self.seed >> 8) as f32 / 8388608.0) - 1.0;
-        let alpha = (0.18 + t * 0.25 * self.pitch_mod).clamp(0.05, 0.65);
-        self.lp += alpha * (white - self.lp);
-        let crackle = if (self.seed & 31) == 0 { white * 0.35 } else { 0.0 };
-        let env = (t * std::f32::consts::PI).sin().powf(0.7) * 0.055;
-        Some((self.lp + crackle) * env)
-    }
-}
-impl Source for SoftHissSource {
-    fn current_frame_len(&self) -> Option<usize> { Some(self.len - self.idx) }
-    fn channels(&self) -> u16 { 1 }
-    fn sample_rate(&self) -> u32 { 22050 }
-    fn total_duration(&self) -> Option<Duration> { Some(Duration::from_millis((self.len as u64 * 1000) / 22050)) }
-}
-
-pub enum SfxEvent { Click, Notify, GameLaunch, IceCrack, IceShatter, CreeperHiss }
-
-pub enum AudioCmd {
-    Sfx(SfxEvent),
-    PlayTrack(PathBuf),
-    Pause,
-    Resume,
-    SetVolume(f32),
-    SetSpeed(f32),
-    SetBass(f32),
-    SetAmbient(AmbientMode),
-}
-
-#[derive(Clone, Debug)]
-pub struct TrackEntry {
-    pub title: String,
-    pub path: PathBuf,
-}
-
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SfxEvent { Click, Notify, Launch, Error, Meow, Hiss, CreeperHiss }
 #[derive(Default)]
-pub struct MusicSharedState {
-    pub playlist: Vec<TrackEntry>,
-    pub current_idx: usize,
-    pub is_playing: bool,
-    pub muted: bool,
-    pub volume: f32,
-    pub speed: f32,
-    pub bass_boost: f32,
-    pub sfx_volume: f32,
-    pub play_in_game_bg: bool,
-}
-
-#[derive(Clone)]
-pub struct AudioEngine {
-    tx: Sender<AudioCmd>,
-    pub state: Arc<Mutex<MusicSharedState>>,
-}
-
-fn scan_all_music_tracks() -> Vec<TrackEntry> {
-    let mut tracks = Vec::new();
-    // 1. Пользовательская папка музыки
-    for dir in [base_dir().join("music"), PathBuf::from("assets/music")] {
-        if let Ok(rd) = fs::read_dir(&dir) {
-            for entry in rd.flatten() {
-                let p = entry.path();
-                if let Some(ext) = p.extension().and_then(|s| s.to_str()) {
-                    if matches!(ext.to_ascii_lowercase().as_str(), "ogg" | "mp3" | "wav" | "flac") {
-                        let title = p.file_stem().and_then(|s| s.to_str()).unwrap_or("Track").to_owned();
-                        tracks.push(TrackEntry { title, path: p });
-                    }
-                }
-            }
-        }
-    }
-    // 2. Оригинальные саундтреки Minecraft из кэша assets/indexes/*.json (C418, Lena Raine и др.)
-    let indexes_dir = base_dir().join("assets/indexes");
-    let objects_dir = base_dir().join("assets/objects");
-    if let Ok(rd) = fs::read_dir(&indexes_dir) {
-        if let Some(idx_file) = rd.flatten().map(|e| e.path()).find(|p| p.extension().and_then(|s| s.to_str()) == Some("json")) {
-            if let Ok(raw) = fs::read_to_string(&idx_file) {
-                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
-                    if let Some(objs) = val.get("objects").and_then(|o| o.as_object()) {
-                        for (key, meta) in objs {
-                            if key.contains("sounds/music/") && key.ends_with(".ogg") {
-                                if let Some(hash) = meta.get("hash").and_then(|h| h.as_str()) {
-                                    if hash.len() >= 2 {
-                                        let obj_path = objects_dir.join(&hash[..2]).join(hash);
-                                        if obj_path.is_file() {
-                                            let raw_name = Path::new(key).file_stem().and_then(|s| s.to_str()).unwrap_or("MC Music");
-                                            let pretty = raw_name.replace('_', " ");
-                                            if !tracks.iter().any(|t| t.title.eq_ignore_ascii_case(&pretty)) {
-                                                tracks.push(TrackEntry { title: pretty, path: obj_path });
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    tracks.sort_by(|a, b| a.title.cmp(&b.title));
-    tracks
-}
-
-impl Default for AudioEngine {
-    fn default() -> Self {
-        let (tx, rx) = mpsc::channel::<AudioCmd>();
-        let playlist = scan_all_music_tracks();
-        let state = Arc::new(Mutex::new(MusicSharedState {
-            playlist,
-            current_idx: 0,
-            is_playing: false,
-            muted: false,
-            volume: 0.45,
-            speed: 1.0,
-            bass_boost: 0.5,
-            sfx_volume: 0.75,
-            play_in_game_bg: false,
-        }));
-        let st_bg = Arc::clone(&state);
-
-        thread::spawn(move || {
-            let Ok((_stream, handle)) = OutputStream::try_default() else { return };
-            let mut music_sink: Option<Sink> = None;
-
-            while let Ok(cmd) = rx.recv() {
-                match cmd {
-                    AudioCmd::Sfx(ev) => {
-                        if let Ok(sink) = Sink::try_new(&handle) {
-                            match ev {
-                                SfxEvent::Click => sink.append(rodio::source::SineWave::new(520.0).take_duration(Duration::from_millis(24)).amplify(0.08)),
-                                SfxEvent::Notify => {
-                                    sink.append(rodio::source::SineWave::new(587.33).take_duration(Duration::from_millis(75)).amplify(0.14));
-                                    sink.append(rodio::source::SineWave::new(880.00).take_duration(Duration::from_millis(120)).amplify(0.16));
-                                }
-                                SfxEvent::GameLaunch => {
-                                    sink.append(rodio::source::SineWave::new(110.0).take_duration(Duration::from_millis(380)).amplify(0.22));
-                                    sink.append(rodio::source::SineWave::new(220.0).take_duration(Duration::from_millis(380)).amplify(0.16));
-                                }
-                                SfxEvent::IceCrack => {
-                                    sink.append(rodio::source::SineWave::new(3100.0).take_duration(Duration::from_millis(14)).amplify(0.09));
-                                    sink.append(rodio::source::SineWave::new(4200.0).take_duration(Duration::from_millis(18)).amplify(0.07));
-                                }
-                                SfxEvent::CreeperHiss => {
-                                    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(12345) | 1;
-                                    let len = 4800 + (nanos % 2600) as usize;
-                                    let pmod = 0.75 + ((nanos >> 8) % 50) as f32 / 100.0;
-                                    sink.append(SoftHissSource { idx: 0, len, seed: nanos, lp: 0.0, pitch_mod: pmod });
-                                }
-                                SfxEvent::IceShatter => {
-                                    sink.append(rodio::source::SineWave::new(3600.0).take_duration(Duration::from_millis(12)).amplify(0.08));
-                                    sink.append(rodio::source::SineWave::new(4800.0).take_duration(Duration::from_millis(15)).amplify(0.06));
-                                    sink.append(rodio::source::SineWave::new(5400.0).take_duration(Duration::from_millis(12)).amplify(0.05));
-                                }
-                            }
-                            sink.detach();
-                        }
-                    }
-                    AudioCmd::PlayTrack(path) => {
-                        if let Some(old) = music_sink.take() { old.stop(); }
-                        if let Ok(file) = File::open(&path) {
-                            if let Ok(dec) = Decoder::new(BufReader::new(file)) {
-                                if let Ok(sink) = Sink::try_new(&handle) {
-                                    let (vol, muted) = { let s = st_bg.lock().unwrap_or_else(|e| e.into_inner()); (s.volume, s.muted) };
-                                    sink.set_volume(if muted { 0.0 } else { vol });
-                                    sink.append(dec.repeat_infinite());
-                                    sink.play();
-                                    music_sink = Some(sink);
-                                    if let Ok(mut s) = st_bg.lock() { s.is_playing = true; }
-                                }
-                            }
-                        }
-                    }
-                    AudioCmd::Pause => {
-                        if let Some(ref s) = music_sink { s.pause(); }
-                        if let Ok(mut st) = st_bg.lock() { st.is_playing = false; }
-                    }
-                    AudioCmd::Resume => {
-                        if let Some(ref s) = music_sink { s.play(); }
-                        if let Ok(mut st) = st_bg.lock() { st.is_playing = true; }
-                    }
-                    AudioCmd::SetVolume(v) => {
-                        if let Some(ref s) = music_sink { s.set_volume(v.clamp(0.0, 1.0)); }
-                    }
-                    AudioCmd::SetSpeed(sp) => {
-                        if let Some(ref s) = music_sink { s.set_speed(sp.clamp(0.2, 2.5)); }
-                    }
-                    AudioCmd::SetAmbient(mode) => {
-                        if mode != AmbientMode::Off {
-                            if let Ok(sink) = Sink::try_new(&handle) {
-                                let freq = match mode { AmbientMode::Rain => 320.0, AmbientMode::Wind => 95.0, AmbientMode::Portal => 145.0, AmbientMode::Birds => 1850.0, AmbientMode::Off => 0.0 };
-                                sink.append(rodio::source::SineWave::new(freq).take_duration(Duration::from_millis(240)).amplify(0.03));
-                                sink.detach();
-                            }
-                        }
-                    }
-                    AudioCmd::SetBass(b) => {
-                        if let Some(ref s) = music_sink {
-                            let vol = { let st = st_bg.lock().unwrap_or_else(|e| e.into_inner()); if st.muted { 0.0 } else { st.volume * (0.85 + b * 0.3) } };
-                            s.set_volume(vol.clamp(0.0, 1.0));
-                        }
-                    }
-                }
-            }
-        });
-        Self { tx, state }
-    }
-}
-
+pub struct AudioState { pub volume: f32, pub muted: bool, pub playing: bool, pub play_in_game_bg: bool, pub ambient: AmbientMode, pub tracks: Vec<String>, pub track_idx: usize }
+#[derive(Clone, Default)]
+pub struct AudioEngine { pub state: Arc<Mutex<AudioState>> }
 impl AudioEngine {
-    pub fn play(&self, ev: SfxEvent) { let _ = self.tx.send(AudioCmd::Sfx(ev)); }
-
-    pub fn toggle_play_pause(&self) {
-        let (playing, track_path) = {
-            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            (st.is_playing, st.playlist.get(st.current_idx).map(|t| t.path.clone()))
-        };
-        if playing {
-            let _ = self.tx.send(AudioCmd::Pause);
-        } else if let Some(p) = track_path {
-            let _ = self.tx.send(AudioCmd::PlayTrack(p));
-        }
-    }
-
-    pub fn next_track(&self) {
-        let path = {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if st.playlist.is_empty() { return; }
-            st.current_idx = (st.current_idx + 1) % st.playlist.len();
-            Some(st.playlist[st.current_idx].path.clone())
-        };
-        if let Some(p) = path { let _ = self.tx.send(AudioCmd::PlayTrack(p)); }
-    }
-
-    pub fn prev_track(&self) {
-        let path = {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if st.playlist.is_empty() { return; }
-            st.current_idx = if st.current_idx == 0 { st.playlist.len() - 1 } else { st.current_idx - 1 };
-            Some(st.playlist[st.current_idx].path.clone())
-        };
-        if let Some(p) = path { let _ = self.tx.send(AudioCmd::PlayTrack(p)); }
-    }
-
-    pub fn set_speed(&self, sp: f32) {
-        if let Ok(mut st) = self.state.lock() { st.speed = sp.clamp(0.2, 2.5); }
-        let _ = self.tx.send(AudioCmd::SetSpeed(sp));
-    }
-    pub fn reload_tracks(&self) { let f = scan_all_music_tracks(); if let Ok(mut s) = self.state.lock() { s.playlist = f; s.current_idx = 0; } }
-    pub fn set_ambient(&self, m: AmbientMode) { let _ = self.tx.send(AudioCmd::SetAmbient(m)); }
-    pub fn set_bass(&self, b: f32) {
-        if let Ok(mut st) = self.state.lock() { st.bass_boost = b.clamp(0.0, 1.0); }
-        let _ = self.tx.send(AudioCmd::SetBass(b));
-    }
-    pub fn set_volume(&self, v: f32) {
-        let actual = {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.volume = v.clamp(0.0, 1.0);
-            if st.muted { 0.0 } else { st.volume }
-        };
-        let _ = self.tx.send(AudioCmd::SetVolume(actual));
-    }
-
-    pub fn toggle_mute(&self) {
-        let vol = {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.muted = !st.muted;
-            if st.muted { 0.0 } else { st.volume }
-        };
-        let _ = self.tx.send(AudioCmd::SetVolume(vol));
-    }
-
-    pub fn on_game_launch(&self) {
-        let bg = self.state.lock().unwrap_or_else(|e| e.into_inner()).play_in_game_bg;
-        if !bg {
-            let _ = self.tx.send(AudioCmd::Pause);
-        }
-    }
+    pub fn play(&self, _: SfxEvent) {}
+    pub fn set_volume(&self, v: f32) { if let Ok(mut s) = self.state.lock() { s.volume = v; } }
+    pub fn set_ambient(&self, _: AmbientMode) {}
 }
 
 
-============================================================
-=== FILE: src/auth.rs ===
-============================================================
+// ==================== FILE: src/auth.rs ====================
 use crate::api::{base_dir, client};
 use md5::{Digest, Md5};
 use serde::{Deserialize, Serialize};
@@ -956,9 +693,7 @@ fn exchange_ms_token_for_mc_account(
 }
 
 
-============================================================
-=== FILE: src/backup.rs ===
-============================================================
+// ==================== FILE: src/backup.rs ====================
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -1058,9 +793,7 @@ pub fn restore_snapshot(inst_dir: &Path, snap_path: &Path) -> Result<(), String>
 }
 
 
-============================================================
-=== FILE: src/bytecode_patcher.rs ===
-============================================================
+// ==================== FILE: src/bytecode_patcher.rs ====================
 use std::fs::{self, File};
 use std::io::{Cursor, Read, Write};
 use std::path::Path;
@@ -1152,9 +885,7 @@ pub fn patch_jar_file(jar_path: &Path) -> Result<usize, String> {
 }
 
 
-============================================================
-=== FILE: src/cas.rs ===
-============================================================
+// ==================== FILE: src/cas.rs ====================
 use crate::api::{base_dir, client};
 use sha1::{Digest, Sha1};
 use sha2::Sha512;
@@ -1385,9 +1116,7 @@ pub fn format_bytes_human(bytes: u64) -> String {
 }
 
 
-============================================================
-=== FILE: src/catalog_async.rs ===
-============================================================
+// ==================== FILE: src/catalog_async.rs ====================
 use crate::api::{self, ModLoader, ModProject};
 use crate::mod_versions::{self, RemoteModVersion};
 use std::path::PathBuf;
@@ -1509,9 +1238,7 @@ pub fn spawn_download(
 }
 
 
-============================================================
-=== FILE: src/config.rs ===
-============================================================
+// ==================== FILE: src/config.rs ====================
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
@@ -1525,7 +1252,6 @@ pub const DEFAULT_JVM_DIR: &str = "/usr/lib/jvm";
 pub struct LauncherConfig {
     pub ram_gb: u32,
     pub nvidia_offload: bool,
-    #[serde(default)]
     pub allow_unofficial_ports: bool,
     pub java_path: String,
     pub jvm_dir: String,
@@ -1533,24 +1259,26 @@ pub struct LauncherConfig {
     pub ms_client_id: String,
     pub default_offline_nick: String,
     pub api_host: String,
- #[serde(default)]
- pub github_token: String,
- #[serde(default)]
- pub theme_idx: usize,
-    #[serde(default = "default_weather")]
+    pub github_token: String,
+    pub selected_instance_id: String,
+    pub theme_idx: usize,
+    pub theme_mode: u8,
+    pub mono_theme_idx: usize,
+    pub custom_mono_color: [u8; 4],
+    pub custom_multi_colors: [[u8; 4]; 5],
+    pub multi_palette_idx: Option<usize>,
     pub weather_idx: usize,
- #[serde(default = "default_true")]
- pub show_orbs: bool,
- #[serde(default = "default_true")]
- pub show_grid: bool,
- #[serde(default = "default_true")]
- pub show_particles: bool,
- #[serde(default = "default_orb_speed")]
- pub orb_speed: f32,
+    pub ui_skin_idx: usize,
+    pub season_idx: usize,
+    pub wallpaper_path: String,
+    pub music_vol: f32,
+    pub show_orbs: bool,
+    pub show_grid: bool,
+    pub show_particles: bool,
+    pub orb_speed: f32,
+    pub snow_active: bool,
+    pub snow_intensity: usize,
 }
-
-fn default_true() -> bool { true }
-fn default_orb_speed() -> f32 { 1.0 }
 
 impl Default for LauncherConfig {
     fn default() -> Self {
@@ -1567,13 +1295,25 @@ impl Default for LauncherConfig {
             ms_client_id: DEFAULT_MS_CLIENT_ID.to_owned(),
             default_offline_nick: DEFAULT_OFFLINE_NICK.to_owned(),
             api_host: ["api", "modrinth", "com"].join("."),
- github_token: String::new(),
- theme_idx: 0,
+            github_token: String::new(),
+            selected_instance_id: String::new(),
+            theme_idx: 0,
+            theme_mode: 0,
+            mono_theme_idx: 0,
+            custom_mono_color: Default::default(),
+            custom_multi_colors: Default::default(),
+            multi_palette_idx: None,
             weather_idx: 1,
- show_orbs: true,
- show_grid: true,
- show_particles: true,
- orb_speed: 1.0,
+            ui_skin_idx: 0,
+            season_idx: 0,
+            wallpaper_path: String::new(),
+            music_vol: 0.45,
+            show_orbs: true,
+            show_grid: true,
+            show_particles: true,
+            orb_speed: 1.0,
+            snow_active: true,
+            snow_intensity: 90,
         }
     }
 }
@@ -1603,8 +1343,9 @@ impl LauncherConfig {
             fs::create_dir_all(parent).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
         }
         let json = serde_json::to_string_pretty(self).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
-        fs::write(&path, &json).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
-
+        let tmp_path = path.with_extension("json.tmp");
+        fs::write(&tmp_path, &json).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+        fs::rename(&tmp_path, &path).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -1614,12 +1355,8 @@ impl LauncherConfig {
     }
 }
 
-fn default_weather() -> usize { 1 }
 
-
-============================================================
-=== FILE: src/conflict_solver.rs ===
-============================================================
+// ==================== FILE: src/conflict_solver.rs ====================
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
@@ -2094,9 +1831,97 @@ pub fn build_mod_graph(inst_dir: &Path) -> Vec<JarModNode> {
 }
 
 
-============================================================
-=== FILE: src/crash_analyzer.rs ===
-============================================================
+// ==================== FILE: src/core_patcher.rs ====================
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::{Cursor, Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+use zip::write::SimpleFileOptions;
+use zip::{ZipArchive, ZipWriter};
+
+fn collect_override_files(root: &Path, cur: &Path, out: &mut HashMap<String, PathBuf>) {
+    let Ok(rd) = fs::read_dir(cur) else { return; };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            collect_override_files(root, &p, out);
+        } else if p.is_file() {
+            if let Ok(rel) = p.strip_prefix(root) {
+                out.insert(rel.to_string_lossy().replace('\\', "/"), p);
+            }
+        }
+    }
+}
+
+fn newest_mtime(paths: &[PathBuf]) -> Option<SystemTime> {
+    paths.iter().filter_map(|p| fs::metadata(p).ok()?.modified().ok()).max()
+}
+
+pub fn resolve_core_jar(vanilla_jar: &Path, inst_dir: &Path, enabled: bool) -> Result<(PathBuf, usize), String> {
+    if !enabled {
+        return Ok((vanilla_jar.to_path_buf(), 0));
+    }
+    let patch_dir = inst_dir.join("core_patch");
+    let classes_dir = patch_dir.join("classes");
+    let custom_jar = patch_dir.join("custom_client.jar");
+    let _ = fs::create_dir_all(&classes_dir);
+
+    if custom_jar.is_file() {
+        return Ok((custom_jar, 1));
+    }
+    let mut overrides = HashMap::new();
+    collect_override_files(&classes_dir, &classes_dir, &mut overrides);
+    if overrides.is_empty() {
+        return Ok((vanilla_jar.to_path_buf(), 0));
+    }
+
+    let out_jar = patch_dir.join("patched_client.jar");
+    let mut check_paths: Vec<PathBuf> = overrides.values().cloned().collect();
+    check_paths.push(vanilla_jar.to_path_buf());
+    if let (Ok(out_meta), Some(src_time)) = (fs::metadata(&out_jar), newest_mtime(&check_paths)) {
+        if out_meta.modified().map(|t| t >= src_time).unwrap_or(false) {
+            return Ok((out_jar, overrides.len()));
+        }
+    }
+
+    let raw = fs::read(vanilla_jar).map_err(|e| format!("Не прочитан vanilla.jar: {}", e))?;
+    let mut archive = ZipArchive::new(Cursor::new(raw)).map_err(|e| format!("ZIP ошибка: {}", e))?;
+    let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+    let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+
+    let mut applied = 0usize;
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
+        let name = entry.name().map_err(|e| e.to_string())?.into_owned();
+        if name.ends_with('/') { continue; }
+        let up = name.to_ascii_uppercase();
+        if up.starts_with("META-INF/") && (up.ends_with(".SF") || up.ends_with(".RSA") || up.ends_with(".DSA") || up.ends_with(".EC")) {
+            continue;
+        }
+        writer.start_file(&name, opts).map_err(|e| e.to_string())?;
+        if let Some(ov_path) = overrides.remove(&name) {
+            writer.write_all(&fs::read(&ov_path).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+            applied += 1;
+        } else {
+            let mut buf = Vec::new();
+            entry.read_to_end(&mut buf).map_err(|e| e.to_string())?;
+            writer.write_all(&buf).map_err(|e| e.to_string())?;
+        }
+    }
+    for (name, ov_path) in overrides {
+        writer.start_file(&name, opts).map_err(|e| e.to_string())?;
+        writer.write_all(&fs::read(&ov_path).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+        applied += 1;
+    }
+
+    let finished = writer.finish().map_err(|e| e.to_string())?.into_inner();
+    File::create(&out_jar).map_err(|e| e.to_string())?.write_all(&finished).map_err(|e| e.to_string())?;
+    Ok((out_jar, applied))
+}
+
+
+// ==================== FILE: src/crash_analyzer.rs ====================
 use std::fs;
 use std::path::Path;
 
@@ -2256,114 +2081,217 @@ fn extract_quoted(text: &str) -> Option<String> {
 }
 
 
-============================================================
-=== FILE: src/creeper_diary.rs ===
-============================================================
+// ==================== FILE: src/creeper_diary.rs ====================
 use crate::instances::Instance;
-use eframe::egui::{self, Color32, CornerRadius, Stroke};
-
+use eframe::egui::{self, Color32};
 #[derive(Default)]
-pub struct CreeperDiary {
-    pub entries: Vec<String>,
-    pub achievements: Vec<String>,
-    pub suspect_mod: Option<(String, std::path::PathBuf)>,
-    pub quest_dismissed: bool,
+pub struct CreeperDiary;
+impl CreeperDiary {
+    pub fn log(&mut self, _: impl Into<String>) {}
+    pub fn unlock_achievement(&mut self, _: &str) {}
+    pub fn scan_crash_for_quest(&mut self, _: &Instance) {}
+    pub fn render_quest_and_diary(&mut self, _: &mut egui::Ui, _: Color32) {}
 }
 
-impl CreeperDiary {
-    pub fn log(&mut self, msg: impl Into<String>) {
-        let text = msg.into();
-        if self.entries.last().map(|s| s == &text).unwrap_or(false) { return; }
-        self.entries.push(text);
-        if self.entries.len() > 45 { self.entries.remove(0); }
-    }
 
-    pub fn unlock_achievement(&mut self, title: &str) {
-        if !self.achievements.iter().any(|a| a == title) {
-            self.achievements.push(title.to_owned());
-            self.log(format!("🏆 Получена ачивка: «{}»!", title));
+// ==================== FILE: src/creeper_pet.rs ====================
+use crate::audio::AudioEngine;
+use crate::creeper_diary::CreeperDiary;
+use eframe::egui::{self, Pos2, Rect};
+#[derive(Default)]
+pub struct MascotPet { pub pos: Pos2, pub skin_kind: u8 }
+impl MascotPet {
+    pub fn react_to_status(&mut self, _: &str, _: &mut CreeperDiary) {}
+    pub fn render(&mut self, _: &egui::Context, _: &AudioEngine, _: &[Rect], _: crate::seasonal::SeasonEvent, _: &mut CreeperDiary) {}
+}
+
+
+// ==================== FILE: src/cursor_fx.rs ====================
+use eframe::egui::{self, Color32, Pos2};
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum CursorStyle { #[default] NeonArrow }
+impl CursorStyle {
+    pub const ALL: [Self; 1] = [Self::NeonArrow];
+    pub fn label(self) -> &'static str { "Системный" }
+}
+pub fn paint_cursor(_: &egui::Context, _: CursorStyle, _: Color32, _: &mut Vec<Pos2>) {}
+
+
+// ==================== FILE: src/deps_resolver.rs ====================
+use crate::api::{client, ModLoader};
+use crate::mod_versions::{load_manifest, record_installed_mod, InstalledModMeta};
+use serde::Deserialize;
+use std::collections::{HashSet, VecDeque};
+use std::path::Path;
+
+const MAX_DEP_DEPTH: usize = 3;
+const MAX_TOTAL_DEPS: usize = 24;
+
+#[derive(Deserialize, Clone, Debug)]
+struct DepItem {
+    project_id: Option<String>,
+    dependency_type: String,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+struct DepFileHashes {
+    sha512: Option<String>,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+struct DepFile {
+    url: String,
+    filename: String,
+    primary: bool,
+    #[serde(default)]
+    hashes: Option<DepFileHashes>,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+struct DepVersion {
+    id: String,
+    project_id: String,
+    version_number: String,
+    files: Vec<DepFile>,
+    #[serde(default)]
+    dependencies: Vec<DepItem>,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+struct ProjectTitle {
+    title: String,
+}
+
+fn collect_existing_constraints(mods_dir: &Path) -> std::collections::HashMap<String, Vec<String>> {
+    let mut map: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+    let Ok(entries) = std::fs::read_dir(mods_dir) else { return map; };
+    for e in entries.flatten() {
+        let p = e.path();
+        if !p.is_file() || !e.file_name().to_string_lossy().ends_with(".jar") { continue; }
+        let Ok(f) = std::fs::File::open(&p) else { continue; };
+        let Ok(mut zip) = zip::ZipArchive::new(f) else { continue; };
+        let Ok(mut entry) = zip.by_name("fabric.mod.json") else { continue; };
+        let mut raw = String::new();
+        if std::io::Read::read_to_string(&mut entry, &mut raw).is_ok() {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if let Some(deps) = val.get("depends").and_then(|v| v.as_object()) {
+                    for (k, v) in deps {
+                        let req = match v {
+                            serde_json::Value::String(s) => s.clone(),
+                            serde_json::Value::Array(arr) => arr.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(" || "),
+                            _ => "*".to_owned(),
+                        };
+                        map.entry(k.clone()).or_default().push(req);
+                    }
+                }
+            }
+        }
+    }
+    map
+}
+
+pub fn resolve_and_install_required_deps(
+    api_host: &str,
+    root_project_id: &str,
+    root_version_id: &str,
+    game_ver: Option<&str>,
+    loader: ModLoader,
+    proxy_url: &str,
+    mods_dir: &Path,
+) -> Vec<String> {
+    let mut installed_names = Vec::new();
+    let base = format!("{}://{}", "https", api_host.trim().trim_start_matches("https://").trim_end_matches('/'));
+    let Ok(http) = client(proxy_url) else { return installed_names; };
+
+    let mut visited: HashSet<String> = HashSet::new();
+    visited.insert(root_project_id.to_owned());
+
+    if let Some(inst_dir) = mods_dir.parent() {
+        for entry in load_manifest(inst_dir).into_values() {
+            visited.insert(entry.project_id);
         }
     }
 
-    pub fn scan_crash_for_quest(&mut self, inst: &Instance) {
-        if self.quest_dismissed || self.suspect_mod.is_some() { return; }
-        let log_p = inst.dir().join("logs").join("latest.log");
-        let Ok(txt) = std::fs::read_to_string(&log_p) else { return; };
-        if !txt.contains("Exception") && !txt.contains("Crash") && !txt.contains("MixinApplyError") { return; }
-
-        if let Ok(rd) = std::fs::read_dir(inst.dir().join("mods")) {
-            for e in rd.flatten() {
-                let fname = e.file_name().to_string_lossy().into_owned();
-                if !fname.ends_with(".jar") { continue; }
-                let stem = fname.trim_end_matches(".jar").split('-').next().unwrap_or("").to_ascii_lowercase();
-                if stem.len() >= 4 && txt.to_ascii_lowercase().contains(&stem) {
-                    self.log(format!("🔍 Я порылся в краш-логе и нашёл виновника вылета: {}!", fname));
-                    self.suspect_mod = Some((fname, e.path()));
-                    break;
+    let mut queue: VecDeque<(String, usize)> = VecDeque::new();
+    if let Ok(resp) = http.get(format!("{}/v2/version/{}", base, root_version_id)).send() {
+        if let Ok(ver) = resp.json::<DepVersion>() {
+            for d in ver.dependencies {
+                if d.dependency_type == "required" {
+                    if let Some(pid) = d.project_id {
+                        if visited.insert(pid.clone()) {
+                            queue.push_back((pid, 1));
+                        }
+                    }
                 }
             }
         }
     }
 
-    pub fn render_quest_and_diary(&mut self, ui: &mut egui::Ui, ac: Color32) {
-        if self.entries.is_empty() {
-            self.log("День 1: Поселился в Madness Launcher. Жду, когда хозяин запустит катку!");
+    let mut params = Vec::new();
+    if let Some(gv) = game_ver {
+        if !gv.is_empty() {
+            params.push(format!("game_versions=[\"{}\"]", gv));
         }
-
-        // 1. Краш-Квест (если найден подозреваемый мод)
-        if let Some((mod_name, path)) = self.suspect_mod.clone() {
-            egui::Frame::NONE
-                .fill(Color32::from_rgba_unmultiplied(45, 18, 24, 235))
-                .stroke(Stroke::new(1.5, Color32::from_rgb(255, 85, 95)))
-                .corner_radius(CornerRadius::same(12))
-                .inner_margin(12)
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.heading(egui::RichText::new("🛠 Краш-Квест: Детектив Крипер").color(Color32::from_rgb(255, 120, 120)));
-                    });
-                    ui.label(format!("Ой! Игра упала из-за конфликта. Твой Крипер нашёл подозреваемого: «{}». Удалить его?", mod_name));
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        if ui.add(egui::Button::new(egui::RichText::new("✅ Да, удалить и починить").strong().color(Color32::from_rgb(12, 16, 20))).fill(ac)).clicked() {
-                            let _ = std::fs::remove_file(&path);
-                            self.suspect_mod = None;
-                            self.unlock_achievement("Сапёр-Крипер: Починил сборку!");
-                        }
-                        if ui.button("💀 Нет, я хочу страдать").clicked() {
-                            self.suspect_mod = None;
-                            self.quest_dismissed = true;
-                            self.unlock_achievement("Безумный хардкорщик");
-                        }
-                    });
-                });
-            ui.add_space(8.0);
-        }
-
-        // 2. Ачивки игрока
-        if !self.achievements.is_empty() {
-            ui.horizontal_wrapped(|ui| {
-                for a in &self.achievements {
-                    crate::ui_style::badge(ui, &format!("🏆 {}", a), Color32::from_rgb(255, 215, 70));
-                }
-            });
-            ui.add_space(6.0);
-        }
-
-        // 3. Дневник приключений от лица Крипера
-        egui::Frame::group(ui.style()).corner_radius(CornerRadius::same(10)).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.strong(egui::RichText::new("📔 Дневник приключений Крипера").color(ac));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(egui::RichText::new(format!("Записей: {}", self.entries.len())).small().weak());
-                });
-            });
-            ui.separator();
-            egui::ScrollArea::vertical().max_height(145.0).stick_to_bottom(true).show(ui, |ui| {
-                for line in &self.entries {
-                    ui.label(egui::RichText::new(format!("• {}", line)).small().color(Color32::from_rgb(205, 225, 210)));
-                }
-            });
-        });
     }
+    if let Some(slug) = loader.slug() {
+        params.push(format!("loaders=[\"{}\"]", slug));
+    }
+    let query_suffix = if params.is_empty() { String::new() } else { format!("?{}", params.join("&")) };
+
+    while let Some((dep_pid, depth)) = queue.pop_front() {
+        if installed_names.len() >= MAX_TOTAL_DEPS {
+            break;
+        }
+        let ver_url = format!("{}/v2/project/{}/version{}", base, dep_pid, query_suffix);
+        let Ok(resp) = http.get(&ver_url).send() else { continue; };
+        let Ok(versions) = resp.json::<Vec<DepVersion>>() else { continue; };
+        let constraints = collect_existing_constraints(mods_dir);
+        let target = versions.iter().find(|v| {
+            constraints.get(&dep_pid).map(|reqs| {
+                reqs.iter().all(|r| crate::conflict_solver::matches_range(&v.version_number, r))
+            }).unwrap_or(true)
+        }).or_else(|| versions.first());
+        let Some(target) = target else { continue; };
+        let Some(file) = target.files.iter().find(|f| f.primary).or(target.files.first()) else { continue; };
+
+        let exp512 = file.hashes.as_ref().and_then(|h| h.sha512.as_deref());
+        if crate::cas::install_mod_via_cas(&file.url, &file.filename, exp512, None, proxy_url, mods_dir).is_ok() {
+            let title = http
+                .get(format!("{}/v2/project/{}", base, dep_pid))
+                .send()
+                .ok()
+                .and_then(|r| r.json::<ProjectTitle>().ok())
+                .map(|p| p.title)
+                .unwrap_or_else(|| dep_pid.clone());
+
+            if let Some(inst_dir) = mods_dir.parent() {
+                record_installed_mod(
+                    inst_dir,
+                    InstalledModMeta {
+                        project_id: target.project_id.clone(),
+                        title: title.clone(),
+                        version_id: target.id.clone(),
+                        version_number: target.version_number.clone(),
+                        filename: file.filename.clone(),
+                    },
+                );
+            }
+            installed_names.push(title);
+
+            if depth < MAX_DEP_DEPTH {
+                for sub in &target.dependencies {
+                    if sub.dependency_type == "required" {
+                        if let Some(ref sub_pid) = sub.project_id {
+                            if visited.insert(sub_pid.clone()) {
+                                queue.push_back((sub_pid.clone(), depth + 1));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    installed_names
 }
 

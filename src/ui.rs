@@ -28,14 +28,6 @@ impl MadnessLauncher {
     }
 
  pub fn render_play(&mut self, ui: &mut egui::Ui) {
-        let ac_fr = self.vfx.accent();
-        egui::Panel::right("friends_discord_panel")
-            .resizable(false)
-            .default_size(242.0)
-            .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(6, 4)))
-            .show(ui, |ui| {
-                self.vfx.friends.render_discord_sidebar(ui, ac_fr, &mut self.status);
-            });
  let is_busy = self.progress.lock().unwrap_or_else(|e| e.into_inner()).active;
  ui.horizontal(|ui| {
  ui.heading("Главная");
@@ -145,7 +137,7 @@ impl MadnessLauncher {
  let ac = self.vfx.accent();
  crate::ui_style::card(ui, ac, |ui| {
  ui.horizontal(|ui| {
- crate::ui_style::card_header(ui, "✨ Создать новую сборку");
+ crate::ui_style::card_header(ui, "Создать новую сборку");
  ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
  if crate::ios_toggle(ui, &mut self.only_releases, "Только релизы").changed() {
  self.selected_idx = 0;
@@ -162,7 +154,7 @@ impl MadnessLauncher {
  crate::ui_style::control_row(&mut cols[0], "Название сборки", None, |ui, w| {
  ui.add_sized([w + 30.0, 28.0], egui::TextEdit::singleline(&mut self.new_inst_name).hint_text("Моя сборка..."));
  });
- cols[0].add_space(crate::ui_style::ITEM_GAP);
+ cols[0].add_space(12.0);
  crate::ui_style::control_row(&mut cols[0], "Версия Minecraft", None, |ui, w| {
  let prev = self.selected_idx;
  egui::ComboBox::from_id_salt("new_inst_mc_combo").width(w + 30.0).selected_text(&mc_label).show_ui(ui, |ui| {
@@ -179,7 +171,7 @@ impl MadnessLauncher {
  }
  }
  });
- cols[1].add_space(crate::ui_style::ITEM_GAP);
+ cols[1].add_space(12.0);
  if self.loader == ModLoader::Fabric {
  crate::ui_style::control_row(&mut cols[1], "Версия Fabric", None, |ui, w| {
  let fl_label = self.fabric_loaders.get(self.fabric_idx).map(|f| f.loader.version.clone()).unwrap_or_else(|| "Нет".to_owned());
@@ -194,7 +186,7 @@ impl MadnessLauncher {
 
  ui.add_space(crate::ui_style::SECTION_GAP);
  ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
- if crate::ui_style::accent_btn(ui, "🚀 Создать и скачать ядро сборки", ac).clicked() {
+ if crate::ui_style::accent_pill_btn(ui, "Создать и скачать ядро сборки", ac, egui::vec2(220.0, 32.0)).clicked() {
  if let Some(mc) = self.current_mc() {
  let fver = if self.loader == ModLoader::Fabric { self.fabric_loaders.get(self.fabric_idx).map(|f| f.loader.version.clone()) } else { None };
  let inst = Instance { id: slugify(&self.new_inst_name), name: self.new_inst_name.trim().to_owned(), mc_version: mc.id.clone(), loader_name: self.loader.label().to_owned(), fabric_version: fver.clone(), ram_gb: None, jvm_args: String::new(), gc_mode: Default::default(), use_patched_core: false, enable_profiler: false };
@@ -435,7 +427,7 @@ impl MadnessLauncher {
  for c in self.inst_conflicts.clone() {
  egui::Frame::NONE
  .fill(egui::Color32::from_rgba_unmultiplied(180, 42, 42, 26))
- .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(240, 85, 85, 130)))
+ .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(180, 60, 60, 85)))
  .corner_radius(egui::CornerRadius::same(8))
  .inner_margin(egui::Margin::symmetric(12, 7))
  .show(ui, |ui| {
@@ -492,15 +484,16 @@ impl MadnessLauncher {
  }
 
  ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
- if crate::ui_style::danger_icon_btn(ui, 27.0).on_hover_text("Удалить мод").clicked() {
+ if crate::ui_style::danger_icon_btn(ui, 30.0).on_hover_text("Удалить мод").clicked() {
  let _ = std::fs::remove_file(&path);
  let mut mf = crate::mod_versions::load_manifest(&inst.dir());
  if mf.remove(&clean_name).is_some() { let _ = crate::mod_versions::save_manifest(&inst.dir(), &mf); }
  }
  let toggle_lbl = if enabled { "Вкл" } else { "Выкл" };
  let toggle_col = if enabled { ac } else { egui::Color32::from_rgb(28, 34, 46) };
- let txt_col = if enabled { egui::Color32::from_rgb(12, 16, 20) } else { egui::Color32::from_rgb(190, 200, 215) };
- if ui.add(egui::Button::new(egui::RichText::new(toggle_lbl).strong().color(txt_col)).fill(toggle_col).corner_radius(egui::CornerRadius::same(7)).min_size(egui::vec2(64.0, 27.0))).clicked() {
+ let lum = 0.299 * ac.r() as f32 + 0.587 * ac.g() as f32 + 0.114 * ac.b() as f32;
+ let txt_col = if enabled { if lum > 150.0 { egui::Color32::from_rgb(12, 16, 20) } else { egui::Color32::WHITE } } else { egui::Color32::from_rgb(165, 175, 190) };
+ if ui.add(egui::Button::new(egui::RichText::new(toggle_lbl).strong().color(txt_col)).fill(toggle_col).corner_radius(egui::CornerRadius::same(255)).min_size(egui::vec2(66.0, 27.0))).clicked() {
  let np = if enabled { path.with_extension("jar.disabled") } else { path.with_file_name(&clean_name) };
  let _ = std::fs::rename(&path, np);
  }
@@ -536,74 +529,7 @@ impl MadnessLauncher {
      crate::settings_ui::render_settings_panel(self, ui);
  }
 
- pub fn render_unofficial_ports(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Неофициальные порты и сторонние каталоги");
-        ui.add_space(8.0);
-        egui::Frame::group(ui.style())
-            .fill(egui::Color32::from_rgba_unmultiplied(180, 35, 35, 45))
-            .stroke(egui::Stroke::new(1.5, egui::Color32::from_rgb(235, 75, 75)))
-            .corner_radius(egui::CornerRadius::same(10))
-            .show(ui, |ui| {
-                ui.colored_label(egui::Color32::from_rgb(255, 110, 110), egui::RichText::new("ВНИМАНИЕ: Это неофициальные порты и непроверенные источники.").strong());
-                ui.label("Лаунчер не скачивает файлы с этих сайтов напрямую. Авторы Madness Launcher не несут ответственности за возможный вред, вирусы или краши сборки. Скачивайте в браузере и переносите в папку mods на свой страх и риск.");
-            });
-        ui.add_space(12.0);
-        ui.horizontal(|ui| {
-            ui.label("Название мода:");
-            ui.add(egui::TextEdit::singleline(&mut self.port_query).desired_width(240.0).hint_text("Например: Create, JEI, Twilight Forest..."));
-            if let Some(inst) = self.active_instance() {
-                if ui.button("Открыть папку mods сборки").clicked() {
-                    let mdir = inst.dir().join("mods");
-                    let _ = std::fs::create_dir_all(&mdir);
-                    let _ = open::that(mdir);
-                }
-            }
-        });
-        ui.add_space(12.0);
-        let q_enc: String = self.port_query.trim().bytes().map(|b| match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' => (b as char).to_string(),
-            b' ' => "+".to_owned(),
-            _ => format!("%{:02X}", b),
-        }).collect();
-        let sites = [
-            ("ru-minecraft.ru", "ru-minecraft.ru (Каталог Fabric)", "Русскоязычный архив модов. Часто выкладывает сборки с задержкой.",
-             if q_enc.is_empty() { "https://ru-minecraft.ru".to_owned() } else { format!("https://ru-minecraft.ru{}", q_enc) }),
-            ("minecraft-inside.ru", "minecraft-inside.ru (Каталог модов)", "Крупный каталог с фильтрами по версиям и загрузчикам (Fabric / Forge / NeoForge).",
-             if q_enc.is_empty() { "https://minecraft-inside.ru".to_owned() } else { format!("https://minecraft-inside.ru{}", q_enc) }),
-            ("metamods.net", "metamods.net (Агрегатор портов — повышенный риск)", "Неофициальные порты модов между загрузчиками. Тщательно проверяйте файлы перед запуском.",
-             if q_enc.is_empty() { "https://metamods.net".to_owned() } else { format!("https://metamods.net{}", q_enc) }),
-        ];
-        for (domain, title, desc, url) in sites {
-            let icon_url = format!("https://google.com{}&sz=64", domain);
-            egui::Frame::group(ui.style()).corner_radius(egui::CornerRadius::same(10)).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let mut drew_icon = false;
-                    if let Some(src) = self.icons.get_or_fetch(ui.ctx(), &icon_url, &self.proxy_url) {
-                        ui.add(egui::Image::new(src).fit_to_exact_size(egui::vec2(36.0, 36.0)).corner_radius(8.0));
-                        drew_icon = true;
-                    }
-                    if !drew_icon {
-                        let (ph_rect, _) = ui.allocate_exact_size(egui::vec2(36.0, 36.0), egui::Sense::hover());
-                        ui.painter().rect_filled(ph_rect, 8.0, egui::Color32::from_rgb(38, 44, 56));
-                        let ch = domain.chars().next().unwrap_or('S').to_uppercase().to_string();
-                        ui.painter().text(ph_rect.center(), egui::Align2::CENTER_CENTER, ch, egui::FontId::proportional(16.0), egui::Color32::from_rgb(160, 175, 195));
-                    }
-                    ui.add_space(4.0);
-                    ui.allocate_ui(egui::vec2((ui.available_width() - 246.0).max(320.0), ui.available_height()), |ui| {
-                        ui.strong(title);
-                        ui.label(egui::RichText::new(desc).weak().small());
-                    });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Открыть в браузере").clicked() {
-                            let _ = open::that(&url);
-                            self.status = format!("Открыт внешний каталог: {}", title);
-                        }
-                    });
-                });
-            });
-            ui.add_space(6.0);
-        }
-    }
+
 
  pub fn render_logs_screen(&mut self, ui: &mut egui::Ui) {
  let mut run_analysis = false;
@@ -672,76 +598,9 @@ impl MadnessLauncher {
      let ac_g = self.vfx.accent(); self.dep_graph.render(ui, &manifest, &mut self.icons, ac_g);
  }
 
- pub fn render_tools(&mut self, ui: &mut egui::Ui) {
-     ui.heading("Инженерный отсек: Локальный сервер & 3D Schematic");
-     ui.add_space(6.0);
-     let (srv_run, srv_busy, srv_status, srv_logs, mut port, mut online, mut motd) = {
-         let st = self.local_srv.lock().unwrap_or_else(|e| e.into_inner());
-         (st.running, st.busy, st.status.clone(), st.logs.clone(), st.port, st.online_mode, st.motd.clone())
-     };
-     if srv_busy || srv_run { ui.ctx().request_repaint(); }
 
-     egui::Frame::group(ui.style()).corner_radius(egui::CornerRadius::same(10)).show(ui, |ui| {
-         ui.horizontal(|ui| {
-             ui.strong("Встроенный сервер Minecraft");
-             ui.label(egui::RichText::new(format!("• {}", srv_status)).color(if srv_run { self.vfx.accent() } else { egui::Color32::GRAY }));
-         });
-         ui.horizontal(|ui| {
-             ui.label("Порт:");
-             ui.add(egui::DragValue::new(&mut port).range(1024..=65535));
-             crate::ios_toggle(ui, &mut online, "Online-mode (лицензия)");
-             ui.label("MOTD:");
-             ui.add(egui::TextEdit::singleline(&mut motd).desired_width(180.0));
-             if !srv_run {
-                 if ui.add_enabled(!srv_busy, egui::Button::new("▶ Поднять сервер")).clicked() {
-                     let mc = self.active_instance().map(|i| i.mc_version).unwrap_or_else(|| "1.21.4".to_owned());
-                     crate::local_server::spawn_start_server(Arc::clone(&self.local_srv), mc, self.ram_gb, self.proxy_url.clone());
-                 }
-             } else if ui.button("⏹ Остановить").clicked() {
-                 self.local_srv.lock().unwrap_or_else(|e| e.into_inner()).stop();
-             }
-         });
-         {
-             let mut st = self.local_srv.lock().unwrap_or_else(|e| e.into_inner());
-             st.port = port; st.online_mode = online; st.motd = motd;
-         }
-         if !srv_logs.is_empty() {
-             egui::ScrollArea::vertical().max_height(85.0).stick_to_bottom(true).show(ui, |ui| {
-                 for line in srv_logs.iter().rev().take(15).rev() {
-                     ui.label(egui::RichText::new(line).monospace().size(11.0));
-                 }
-             });
-         }
-     });
-
-     ui.add_space(8.0);
-     ui.horizontal(|ui| {
-         ui.strong("3D NBT / Schematic Вьюер:");
-         ui.add(egui::TextEdit::singleline(&mut self.schem_view.path_input).hint_text("/путь/к/постройке.schem или .schematic").desired_width(300.0));
-         if ui.button("Загрузить 3D").clicked() {
-             let p = std::path::Path::new(self.schem_view.path_input.trim());
-             match crate::schematic_viewer::load_schematic_file(p) {
-                 Ok(m) => { self.schem_view.model = Some(m); self.schem_view.error = None; }
-                 Err(e) => { self.schem_view.error = Some(e); }
-             }
-         }
-         if let Some(ref err) = self.schem_view.error {
-             ui.colored_label(egui::Color32::from_rgb(255, 95, 95), err);
-         }
-     });
-     ui.add_space(4.0);
-     crate::schematic_viewer::render_3d_viewport(ui, &mut self.schem_view);
- }
 
  pub fn render_launch_screen(&mut self, ui: &mut egui::Ui) {
-        let ac_fr = self.vfx.accent();
-        egui::Panel::right("friends_discord_panel_main")
-            .resizable(false)
-            .default_size(242.0)
-            .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(6, 4)))
-            .show(ui, |ui| {
-                self.vfx.friends.render_discord_sidebar(ui, ac_fr, &mut self.status);
-            });
      let is_busy = self.progress.lock().unwrap_or_else(|e| e.into_inner()).active;
      let act = crate::panorama::render_panorama(ui, &mut self.panorama, &self.instances, self.selected_instance, is_busy, &self.icons, &mut self.vfx, &self.proxy_url);
      match act {

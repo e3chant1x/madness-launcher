@@ -43,7 +43,7 @@ jobs:
           @"
           [Setup]
           AppName=Madness Launcher
-          AppVersion=2.1.0
+          AppVersion=2.2.0
           DefaultDirName={autopf}\Madness Launcher
           DefaultGroupName=Madness Launcher
           OutputDir=.

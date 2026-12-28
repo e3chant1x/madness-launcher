@@ -34,25 +34,49 @@ impl MadnessLauncher {
  };
  let no_loader_filter = ptype == "resourcepack"|| ptype == "shader";
  let (cat_title, cat_desc) = match ptype {
-     "modpack" => ("🗂 Каталог модпаков Modrinth", "Готовые сборки — устанавливаются как отдельный профиль в 1 клик"),
-     "resourcepack" => ("🎨 Ресурспаки Modrinth", "Текстуры и модели для активной сборки"),
-     "shader" => ("✨ Шейдеры Modrinth", "Освещение и графика (Iris / OptiFine) для активной сборки"),
-     _ => ("🧩 Каталог модов Modrinth", "Поиск совместимых модов с автоустановкой зависимостей"),
+     "modpack" => ("Каталог модпаков Modrinth", "Готовые сборки — устанавливаются как отдельный профиль в 1 клик"),
+     "resourcepack" => ("Ресурспаки Modrinth", "Текстуры и модели для активной сборки"),
+     "shader" => ("Шейдеры Modrinth", "Освещение и графика (Iris / OptiFine) для активной сборки"),
+     _ => ("Каталог модов Modrinth", "Поиск совместимых модов с автоустановкой зависимостей"),
  };
  let ac_cat = self.vfx.accent();
+
+        ui.horizontal(|ui| {
+            let tabs = [
+                (crate::Tab::Mods, "МОДЫ"),
+                (crate::Tab::Modpacks, "МОДПАКИ"),
+                (crate::Tab::ResourcePacks, "РЕСУРСПАКИ"),
+                (crate::Tab::Shaders, "ШЕЙДЕРЫ"),
+            ];
+            for (t_item, lbl) in tabs {
+                let is_sel = self.tab == t_item;
+                let fill = if is_sel {
+                    egui::Color32::from_rgba_unmultiplied(ac_cat.r(), ac_cat.g(), ac_cat.b(), 42)
+                } else {
+                    egui::Color32::from_rgba_unmultiplied(255, 255, 255, 10)
+                };
+                let stroke = if is_sel {
+                    egui::Stroke::new(1.2, ac_cat)
+                } else {
+                    egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 24))
+                };
+                let txt = egui::RichText::new(lbl).monospace().size(11.5).strong()
+                    .color(if is_sel { ac_cat } else { egui::Color32::from_rgb(185, 195, 215) });
+                let btn = egui::Button::new(txt).fill(fill).stroke(stroke).corner_radius(255.0);
+                if ui.add_sized([110.0, 26.0], btn).clicked() {
+                    self.tab = t_item;
+                }
+            }
+        });
+        ui.add_space(8.0);
+
  crate::ui_style::card(ui, ac_cat, |ui| {
          ui.horizontal(|ui| {
              ui.vertical(|ui| {
                  ui.heading(cat_title);
                  ui.label(egui::RichText::new(cat_desc).small().weak());
              });
-             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                 if let Some(ref ai) = active_inst {
-                     ui.colored_label(ac_cat, egui::RichText::new(format!("🎯 Целевая сборка: {} (MC {} • {})", ai.name, ai.mc_version, ai.loader_name)).strong());
-                 } else if ptype != "modpack" {
-                     ui.colored_label(egui::Color32::from_rgb(255, 200, 70), "⚠️ Сначала выберите сборку во вкладке «Играть»");
-                 }
-             });
+             
          });
      });
  ui.add_space(6.0);

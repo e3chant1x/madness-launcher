@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Madness Launcher
+Comment=Kinetic Glass Launcher
+Exec=/usr/bin/madness-launcher
+Icon=madness-launcher
+Terminal=false
+Categories=Game;
+StartupWMClass=madness-launcher

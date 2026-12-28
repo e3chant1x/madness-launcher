@@ -299,7 +299,36 @@ pub enum PanoramaAction {
 }
 
 /// Глобальный фикс затемнения: цвет зависит от текущей темы (не жесткий BLACK), без треугольников, с идеальным Rounding
-fn draw_themed_banner_dim(ui: &mut egui::Ui, area: Rect, banner_path: Option<&Path>, icons: &IconCache, accent: Color32) {
+fn get_themed_panorama_tex(ctx: &egui::Context, path: &Path, accent: Color32) -> Option<egui::TextureHandle> {
+    let key = format!("themed_pano:{}:{:02x}{:02x}{:02x}", path.display(), accent.r(), accent.g(), accent.b());
+    let id = egui::Id::unique(&key);
+    if let Some(tex) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(id)) {
+        return Some(tex);
+    }
+    let img = image::open(path).ok()?.to_rgba8();
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    let max_c = accent.r().max(accent.g()).max(accent.b()) as f32;
+    let min_c = accent.r().min(accent.g()).min(accent.b()) as f32;
+    let sat = if max_c > 1.0 { (max_c - min_c) / max_c } else { 0.0 };
+    let tint_mix = (sat * 0.65).clamp(0.0, 0.60);
+    let (ar, ag, ab) = (accent.r() as f32 / 255.0, accent.g() as f32 / 255.0, accent.b() as f32 / 255.0);
+
+    let mut rgba = Vec::with_capacity(w * h * 4);
+    for px in img.pixels() {
+        let l = (0.299 * px[0] as f32 + 0.587 * px[1] as f32 + 0.114 * px[2] as f32) / 255.0;
+        let c_l = (l * l * (3.0 - 2.0 * l)).clamp(0.0, 1.0);
+        rgba.push(((c_l * (1.0 - tint_mix) + c_l * (0.18 + 0.82 * ar) * tint_mix) * 255.0) as u8);
+        rgba.push(((c_l * (1.0 - tint_mix) + c_l * (0.18 + 0.82 * ag) * tint_mix) * 255.0) as u8);
+        rgba.push(((c_l * (1.0 - tint_mix) + c_l * (0.18 + 0.82 * ab) * tint_mix) * 255.0) as u8);
+        rgba.push(px[3]);
+    }
+    let color_img = egui::ColorImage::from_rgba_unmultiplied([w, h], &rgba);
+    let tex = ctx.load_texture(key, color_img, egui::TextureOptions::LINEAR);
+    ctx.data_mut(|d| d.insert_temp(id, tex.clone()));
+    Some(tex)
+}
+
+fn draw_themed_banner_dim(ui: &mut egui::Ui, area: Rect, banner_path: Option<&Path>, _icons: &IconCache, accent: Color32) {
     let theme_bg = ui.visuals().panel_fill;
     let is_light = (theme_bg.r() as u16 + theme_bg.g() as u16 + theme_bg.b() as u16) > 380;
     let dim_base = if is_light {
@@ -312,30 +341,20 @@ fn draw_themed_banner_dim(ui: &mut egui::Ui, area: Rect, banner_path: Option<&Pa
     let radius = CornerRadius::same(18);
 
     if let Some(path) = banner_path {
-        if let Some((src, _)) = icons.local_icon_and_color(ui.ctx(), path) {
-            let tex_size = ui.ctx().try_load_texture(
-                &format!("file://{}", path.display()),
-                egui::TextureOptions::LINEAR,
-                egui::SizeHint::default(),
-            ).ok().and_then(|p| p.size());
-
-            let uv = if let Some(ts) = tex_size {
-                let img_aspect = ts.x / ts.y.max(1.0);
-                let box_aspect = banner_rect.width() / banner_rect.height().max(1.0);
-                if img_aspect > box_aspect {
-                    let w = box_aspect / img_aspect;
-                    let pad = (1.0 - w) * 0.5;
-                    Rect::from_min_max(Pos2::new(pad, 0.0), Pos2::new(1.0 - pad, 1.0))
-                } else {
-                    let h = img_aspect / box_aspect;
-                    let pad = (1.0 - h) * 0.5;
-                    Rect::from_min_max(Pos2::new(0.0, pad), Pos2::new(1.0, 1.0 - pad))
-                }
+        if let Some(tex) = get_themed_panorama_tex(ui.ctx(), path, accent) {
+            let ts = tex.resolution_vec2();
+            let img_aspect = ts.x / ts.y.max(1.0);
+            let box_aspect = banner_rect.width() / banner_rect.height().max(1.0);
+            let uv = if img_aspect > box_aspect {
+                let w = box_aspect / img_aspect;
+                let pad = (1.0 - w) * 0.5;
+                Rect::from_min_max(Pos2::new(pad, 0.0), Pos2::new(1.0 - pad, 1.0))
             } else {
-                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0))
+                let h = img_aspect / box_aspect;
+                let pad = (1.0 - h) * 0.5;
+                Rect::from_min_max(Pos2::new(0.0, pad), Pos2::new(1.0, 1.0 - pad))
             };
-
-            egui::Image::new(src)
+            egui::Image::new(&tex)
                 .uv(uv)
                 .corner_radius(radius)
                 .tint(Color32::from_rgba_unmultiplied(255, 255, 255, if is_light { 195 } else { 235 }))
@@ -494,7 +513,7 @@ pub fn render_panorama(
 ) -> PanoramaAction {
     let mut action = PanoramaAction::None;
     let accent = vfx.accent();
-    let green_play = Color32::from_rgb(27, 217, 106);
+    let green_play = accent;
     let dt = ui.input(|i| i.stable_dt).clamp(0.001, 0.05);
     let time = ui.input(|i| i.time) as f32;
 
@@ -622,9 +641,7 @@ pub fn render_panorama(
                                     };
                                 });
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    let play_b = egui::Button::new(egui::RichText::new("▶ Играть").strong().size(12.5).color(Color32::from_rgb(10, 16, 12)))
-                                        .fill(green_play).corner_radius(CornerRadius::same(8)).min_size(Vec2::new(86.0, 30.0));
-                                    if ui.add_enabled(!is_busy, play_b).clicked() { action = PanoramaAction::LaunchServer(srv.ip.clone()); }
+                                    if ui.add_enabled_ui(!is_busy, |ui| crate::ui_style::accent_pill_btn(ui, "Играть", accent, Vec2::new(86.0, 30.0))).inner.clicked() { action = PanoramaAction::LaunchServer(srv.ip.clone()); }
                                 });
                             });
                         });
@@ -634,7 +651,7 @@ pub fn render_panorama(
             });
             ios_glass_panel(&mut cols[1], accent, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("🗺 Одиночные миры").size(15.0).strong());
+                    ui.label(egui::RichText::new("Одиночные миры").size(15.0).strong());
                     crate::ui_style::badge(ui, &format!("{}", state.worlds.len()), accent);
                 });
                 ui.add_space(8.0);
@@ -657,9 +674,7 @@ pub fn render_panorama(
                                 ui.add_space(8.0);
                                 ui.label(egui::RichText::new(&w.folder_name).strong().size(13.5).color(Color32::WHITE));
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    let play_b = egui::Button::new(egui::RichText::new("▶ Играть").strong().size(12.5).color(Color32::from_rgb(10, 16, 12)))
-                                        .fill(green_play).corner_radius(CornerRadius::same(8)).min_size(Vec2::new(86.0, 30.0));
-                                    if ui.add_enabled(!is_busy, play_b).clicked() { action = PanoramaAction::LaunchServer(format!("world:{}", w.folder_name)); }
+                                    if ui.add_enabled_ui(!is_busy, |ui| crate::ui_style::accent_pill_btn(ui, "Играть", accent, Vec2::new(86.0, 30.0))).inner.clicked() { action = PanoramaAction::LaunchServer(format!("world:{}", w.folder_name)); }
                                 });
                             });
                         });

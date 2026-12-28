@@ -114,7 +114,7 @@ impl Default for VfxEngine {
             custom_multi_colors: [Color32::from_rgb(18, 16, 42), Color32::from_rgb(32, 34, 78), Color32::from_rgb(54, 72, 134), Color32::from_rgb(86, 168, 224), Color32::from_rgb(162, 236, 255)],
             multi_palette_idx: None,
             settings_dirty: false, cur_p: (p.0 as f32, p.1 as f32, p.2 as f32), cur_s: (s.0 as f32, s.1 as f32, s.2 as f32),
-            show_orbs: true, show_grid: true, show_particles: false, orb_speed: 1.0,
+            show_orbs: true, show_grid: true, show_particles: true, orb_speed: 1.0,
             snow: crate::snow::SnowEngine::default(),
             weather: crate::weather::WeatherEngine::default(),
             pet: crate::creeper_pet::MascotPet::default(),
@@ -209,27 +209,33 @@ impl VfxEngine {
         self.sunset.update_and_paint(ctx, self.mouse_offset);
         let (ac, sc) = (self.accent(), self.secondary());
 
-        if self.show_orbs {
-            let t = time * (if is_busy { 2.6 } else { 0.75 }) * self.orb_speed;
-            let boost = (if is_busy { 1.4 } else { 1.0 }) * period.orb_alpha_mul();
+                if self.show_orbs {
+            let t = time * (if is_busy { 2.2 } else { 0.55 }) * self.orb_speed;
+            let boost = (if is_busy { 1.35 } else { 1.0 }) * period.orb_alpha_mul();
+            let phi = 1.6180339_f32;
+            let s2 = 1.4142135_f32;
             let orbs = [
-                (0.20 + 0.07 * (t * 0.55).sin(), 0.25 + 0.06 * (t * 0.45).cos(), 270.0, ac, 44, 1.0),
-                (0.80 + 0.08 * (t * 0.40).cos(), 0.74 + 0.07 * (t * 0.65).sin(), 300.0, sc, 40, 1.4),
-                (0.54 + 0.06 * (t * 0.60).sin(), 0.18 + 0.05 * (t * 0.50).cos(), 220.0, ac, 32, 1.2),
-                (0.16 + 0.05 * (t * 0.48).cos(), 0.80 + 0.06 * (t * 0.58).sin(), 240.0, sc, 30, 0.9),
+                (0.50 + 0.30 * (t * 0.41).sin() + 0.12 * (t * phi * 0.29).cos(), 0.45 + 0.28 * (t * 0.37).cos() + 0.11 * (t * s2 * 0.31).sin(), 290.0, ac, 46, 1.1),
+                (0.50 + 0.32 * (t * 0.33 + 1.7).cos() + 0.10 * (t * s2 * 0.43).sin(), 0.52 + 0.29 * (t * 0.47 + 0.9).sin() + 0.12 * (t * phi * 0.23).cos(), 320.0, sc, 42, 1.4),
+                (0.48 + 0.34 * (t * 0.51 + 3.1).sin() + 0.09 * (t * 0.83).cos(), 0.48 + 0.31 * (t * 0.29 + 2.2).cos() + 0.10 * (t * phi * 0.37).sin(), 250.0, ac, 36, 0.9),
+                (0.52 + 0.29 * (t * 0.39 + 4.4).cos() + 0.13 * (t * s2 * 0.27).sin(), 0.50 + 0.33 * (t * 0.53 + 1.3).sin() + 0.09 * (t * 0.71).cos(), 270.0, sc, 34, 1.25),
             ];
             for (fx, fy, rad, col, alpha, par_mul) in orbs {
                 let c = Pos2::new(screen_rect.width() * fx + self.mouse_offset.x * par_mul, screen_rect.height() * fy + self.mouse_offset.y * par_mul);
-                paint_gradient_orb(&bg, c, rad, col.r(), col.g(), col.b(), ((alpha as f32 * boost).min(85.0)) as u8);
+                let a_top = ((alpha as f32 * boost).min(88.0)) as u8;
+                paint_gradient_orb(&bg, c, rad, col.r(), col.g(), col.b(), a_top);
+                paint_gradient_orb(&bg, c, rad * 0.48, 255, 255, 255, a_top / 4);
             }
         }
         if self.show_particles {
-            let p_col = Color32::from_rgba_unmultiplied(ac.r(), ac.g(), ac.b(), 42);
-            for i in 0..22 {
+            for i in 0..34 {
                 let fi = i as f32;
-                let px = ((fi * 173.3 + time * (8.0 + (i % 5) as f32 * 3.0)) % screen_rect.width().max(1.0)) + self.mouse_offset.x * 1.6;
-                let py = ((fi * 97.7 + (time * 0.4 + fi).sin() * 24.0) % screen_rect.height().max(1.0)) + self.mouse_offset.y * 1.6;
-                bg.circle_filled(Pos2::new(px, py), 1.4 + (i % 2) as f32 * 0.7, p_col);
+                let spd = 10.0 + (i % 7) as f32 * 3.5;
+                let px = ((fi * 173.3 + time * spd + (time * 0.35 + fi).sin() * 28.0).rem_euclid(screen_rect.width().max(1.0))) + self.mouse_offset.x * 1.5;
+                let py = ((fi * 97.7 + (time * 0.42 + fi * 1.3).sin() * 36.0 + time * 4.0).rem_euclid(screen_rect.height().max(1.0))) + self.mouse_offset.y * 1.5;
+                let pulse = 0.55 + 0.45 * (time * 1.8 + fi * 0.9).sin();
+                let p_col = Color32::from_rgba_unmultiplied(ac.r(), ac.g(), ac.b(), (62.0 * pulse) as u8);
+                bg.circle_filled(Pos2::new(px, py), 1.5 + (i % 3) as f32 * 0.65, p_col);
             }
         }
         self.ui_skin.paint_atmosphere(&bg, screen_rect, time, ac);
@@ -242,7 +248,7 @@ impl VfxEngine {
             let mut y = oy; while y < max_y { bg.line_segment([Pos2::new(0.0, y), Pos2::new(max_x, y)], Stroke::new(1.0, grid_col)); y += step; }
         }
         if is_busy || theme_anim || self.show_orbs || self.show_particles || self.flash_alpha > 0.0 || self.tab_fade < 1.0 || !self.particles.is_empty() {
-            if is_busy { ctx.request_repaint(); }
+            if is_busy || self.show_orbs || self.show_particles { ctx.request_repaint(); }
         }
     }
 

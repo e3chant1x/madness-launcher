@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 #![allow(dead_code)]
+mod onboarding;
 
 mod audio;
 mod cursor_fx;
@@ -73,9 +74,9 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 #[derive(PartialEq, Clone, Copy)]
+#[derive(Eq, Hash)]
 pub enum Tab {
-    UnofficialPorts,
-    QuickLaunch,
+QuickLaunch,
     Instances,
     Play,
     Mods,
@@ -84,8 +85,7 @@ pub enum Tab {
     Shaders,
     InstMods,
     Graph,
-    Tools,
-    Logs,
+Logs,
     Settings,
 }
 
@@ -166,6 +166,7 @@ pub struct MadnessLauncher {
     pub schem_view: schematic_viewer::SchematicViewerState,
     pub saved_selected_instance_id: String,
     pub last_auto_save: Option<std::time::Instant>,
+    pub onboarding: onboarding::OnboardingTour,
 }
 
 fn apply_madness_theme(ctx: &egui::Context) {
@@ -278,6 +279,7 @@ impl Default for MadnessLauncher {
             schem_view: schematic_viewer::SchematicViewerState::default(),
             saved_selected_instance_id: cfg.selected_instance_id,
             last_auto_save: None,
+            onboarding: onboarding::OnboardingTour::default(),
             boot_state: Arc::new(Mutex::new(AsyncBootState::default())),
             cas_saved_label: {
                 let (cnt, b) = cas::cas_dedup_stats();
@@ -401,7 +403,11 @@ impl eframe::App for MadnessLauncher {
             active_skin.decorate_card(ui, ui.max_rect(), theme_accent);
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                if ui.add(egui::Button::new(egui::RichText::new("☰").size(16.0))).clicked() {
+                let (b_rect, b_resp) = ui.allocate_exact_size(egui::vec2(30.0, 28.0), egui::Sense::click());
+                let open_t = crate::ui_style::anim_t(ui.ctx(), ui.make_persistent_id("burger_anim"), self.menu_open);
+                if b_resp.hovered() { ui.painter().rect_filled(b_rect, 6.0, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 16)); }
+                crate::icons::draw_burger_icon(ui.painter(), b_rect.center(), theme_accent, open_t);
+                if b_resp.clicked() {
                     self.menu_open = !self.menu_open;
                 }
                 ui.heading(egui::RichText::new("MADNESS LAUNCHER").color(theme_accent));
@@ -419,25 +425,40 @@ impl eframe::App for MadnessLauncher {
             ui.add_space(6.0);
         });
 
-        if self.menu_open {
-            let compact_nav = ui.ctx().viewport_rect().width() < 900.0;
-            let side_w = if compact_nav { 58.0 } else { 184.0 };
-            egui::Panel::left("burger_menu").resizable(false).exact_size(side_w).show(ui, |ui| {
+        {
+            let nav_open_t = crate::ui_style::anim_t(ui.ctx(), ui.make_persistent_id("side_nav_w"), self.menu_open);
+            let side_w = egui::lerp(54.0..=186.0, nav_open_t);
+            let compact_nav = side_w < 118.0;
+            let glass_panel = egui::Frame::NONE
+                .fill(egui::Color32::from_rgba_unmultiplied(14, 18, 26, 132))
+                .stroke(egui::Stroke::NONE)
+                .inner_margin(egui::Margin::symmetric(5, 6));
+            egui::Panel::left("burger_menu").resizable(false).exact_size(side_w).frame(glass_panel).show(ui, |ui| {
                 active_skin.decorate_card(ui, ui.max_rect(), theme_accent);
+                let sr = ui.max_rect();
+                let x = sr.right() - 1.0;
+                let (y0, y1, ym1, ym2) = (sr.top() + 14.0, sr.bottom() - 14.0, sr.top() + 56.0, sr.bottom() - 56.0);
+                let mut div_mesh = egui::Mesh::default();
+                let c_end = egui::Color32::TRANSPARENT;
+                let c_mid = egui::Color32::from_rgba_unmultiplied(255, 255, 255, 30);
+                for (yy, cc) in [(y0, c_end), (ym1, c_mid), (ym2, c_mid), (y1, c_end)] {
+                    div_mesh.colored_vertex(egui::pos2(x, yy), cc);
+                    div_mesh.colored_vertex(egui::pos2(x + 1.0, yy), cc);
+                }
+                for seg in 0..3u32 {
+                    let b = seg * 2;
+                    div_mesh.add_triangle(b, b + 1, b + 2);
+                    div_mesh.add_triangle(b + 1, b + 3, b + 2);
+                }
+                ui.painter().add(egui::Shape::mesh(div_mesh));
                 egui::Panel::bottom("burger_profile_footer")
                     .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(4, 6)))
                     .show(ui, |ui| {
                         let bw = ui.available_width();
                         if let Some(act_inst) = self.active_instance() {
                             let is_busy_play = self.progress.lock().unwrap_or_else(|e| e.into_inner()).active;
-                            let play_lbl = if compact_nav { "▶".to_owned() } else { "▶  ИГРАТЬ".to_owned() };
-                            let side_play = egui::Button::new(
-                                egui::RichText::new(play_lbl).size(14.0).strong().color(egui::Color32::from_rgb(12, 16, 20))
-                            )
-                            .min_size(egui::vec2(bw, 36.0))
-                            .corner_radius(egui::CornerRadius::same(active_skin.btn_radius()))
-                            .fill(theme_accent);
-                            if ui.add_enabled(!is_busy_play, side_play)
+                            let play_lbl = if compact_nav { "GO".to_owned() } else { "ИГРАТЬ".to_owned() };
+                            if ui.add_enabled_ui(!is_busy_play, |ui| crate::ui_style::glass_btn(ui, &play_lbl, theme_accent, bw)).inner
                                 .on_hover_text(format!("Запустить «{}» ({})", act_inst.name, act_inst.mc_version))
                                 .clicked()
                             {
@@ -473,15 +494,19 @@ impl eframe::App for MadnessLauncher {
                             });
                         }
                     });
-                egui::CentralPanel::default()
+                if ui.ctx().input(|i| i.modifiers.alt && i.key_pressed(egui::Key::Num1)) { self.tab = Tab::QuickLaunch; }
+        if ui.ctx().input(|i| i.modifiers.alt && i.key_pressed(egui::Key::Num2)) { self.tab = Tab::Instances; }
+        if ui.ctx().input(|i| i.modifiers.alt && i.key_pressed(egui::Key::Num3)) { self.tab = Tab::Mods; }
+        if ui.ctx().input(|i| i.modifiers.alt && i.key_pressed(egui::Key::Num4)) { self.tab = Tab::Logs; }
+        if ui.ctx().input(|i| i.modifiers.alt && i.key_pressed(egui::Key::Num5)) { self.tab = Tab::Settings; }
+        egui::CentralPanel::default()
                     .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(4, 6)))
                     .show(ui, |ui| {
                         egui::ScrollArea::vertical().id_salt("side_nav_scroll").auto_shrink([false, false]).show(ui, |ui| {
                             let game_items = [(Tab::QuickLaunch, "▶", "Играть"), (Tab::Instances, "📦", "Сборки")];
-                            let content_items = [(Tab::Mods, "🧩", "Моды"), (Tab::Modpacks, "🗂", "Модпаки"), (Tab::ResourcePacks, "🎨", "Ресурспаки"), (Tab::Shaders, "✨", "Шейдеры"), (Tab::InstMods, "🔧", "Моды сборки")];
-                            let mut sys_items = vec![(Tab::Graph, "🕸", "Граф"), (Tab::Tools, "🔬", "Core Lab")];
-                            if self.allow_unofficial_ports { sys_items.push((Tab::UnofficialPorts, "🔌", "Порты (Риск)")); }
-                            sys_items.push((Tab::Logs, "📜", "Логи"));
+                            let content_items = [(Tab::Mods, "", "Каталог"), (Tab::InstMods, "", "Моды сборки")];
+                            let mut sys_items = vec![(Tab::Graph, "🕸", "Граф")];
+sys_items.push((Tab::Logs, "📜", "Логи"));
                             sys_items.push((Tab::Settings, "⚙", "Настройки"));
 
                             let groups: [(&str, &[(Tab, &str, &str)]); 3] = [("ИГРА", &game_items), ("КОНТЕНТ", &content_items), ("СИСТЕМА", &sys_items)];
@@ -496,14 +521,25 @@ impl eframe::App for MadnessLauncher {
                                     ui.add_space(2.0);
                                 }
                                 for &(t, icon, title) in *list {
-                                    let selected = self.tab == t;
+                                    let selected = self.tab == t || (t == Tab::Mods && matches!(self.tab, Tab::Modpacks | Tab::ResourcePacks | Tab::Shaders));
                                     let (rect, resp) = ui.allocate_exact_size(egui::vec2(btn_w, 30.0), egui::Sense::click());
                                     if selected { target_y = Some(rect.min.y); }
-                                    if resp.hovered() && !selected {
-                                        ui.painter().rect_filled(rect, 7.0, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 14));
-                                    }
-                                    let label = if compact_nav { icon.to_owned() } else { format!("{} {}", icon, title) };
-                                    item_rects.push((rect, label, selected));
+                                    let hov_t = crate::ui_style::anim_t(ui.ctx(), resp.id.with("aglass"), resp.hovered() || selected);
+                                    let g_fill = if selected {
+                                        egui::Color32::from_rgba_unmultiplied(theme_accent.r(), theme_accent.g(), theme_accent.b(), 34)
+                                    } else {
+                                        egui::Color32::from_rgba_unmultiplied(255, 255, 255, (10.0 + hov_t * 14.0) as u8)
+                                    };
+                                    let g_stroke = if selected {
+                                        egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(theme_accent.r(), theme_accent.g(), theme_accent.b(), 150))
+                                    } else {
+                                        egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(255, 255, 255, (22.0 + hov_t * 32.0) as u8))
+                                    };
+                                    ui.painter().rect(rect, 8.0, g_fill, g_stroke, egui::StrokeKind::Inside);
+                                    ui.painter().line_segment([rect.left_top() + egui::vec2(6.0, 1.0), rect.right_top() + egui::vec2(-6.0, 1.0)], egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(255, 255, 255, (24.0 + hov_t * 30.0) as u8)));
+                                    let _ = icon; let label = title.to_owned();
+                                    self.onboarding.nav_rects.insert(t, rect);
+                                    item_rects.push((rect, label, selected, t));
                                     self.vfx.snow.add_ledge(rect);
                             let resp = if compact_nav { resp.on_hover_text(title) } else { resp };
                                     if resp.clicked() { self.tab = t; }
@@ -512,21 +548,22 @@ impl eframe::App for MadnessLauncher {
                             }
 
                             if let Some(ty) = target_y {
-                                if self.nav_pill_y <= 1.0 { self.nav_pill_y = ty; }
+                                if self.nav_pill_y <= 1.0 || crate::ui_style::prefers_reduced_motion() { self.nav_pill_y = ty; }
                                 else if (ty - self.nav_pill_y).abs() > 0.5 { self.nav_pill_y += (ty - self.nav_pill_y) * 0.25; ui.ctx().request_repaint(); }
                                 else { self.nav_pill_y = ty; }
-                                if let Some((first_rect, _, _)) = item_rects.first() {
+                                if let Some((first_rect, _, _, _)) = item_rects.first() {
                                     let pill_rect = egui::Rect::from_min_size(egui::pos2(first_rect.min.x, self.nav_pill_y), egui::vec2(btn_w, 30.0));
                                     ui.painter().rect_filled(pill_rect, 7.0, egui::Color32::from_rgba_unmultiplied(theme_accent.r(), theme_accent.g(), theme_accent.b(), 38));
                                     ui.painter().rect_stroke(pill_rect, 7.0, egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(theme_accent.r(), theme_accent.g(), theme_accent.b(), 145)), egui::StrokeKind::Inside);
                                 }
                             }
 
-                            for (rect, label, selected) in item_rects {
+                            for (rect, label, selected, t) in item_rects {
                                 let txt_color = if selected { theme_accent } else { egui::Color32::from_rgb(210, 218, 232) };
                                 let align = if compact_nav { egui::Align2::CENTER_CENTER } else { egui::Align2::LEFT_CENTER };
-                                let pos = if compact_nav { rect.center() } else { egui::pos2(rect.min.x + 10.0, rect.center().y) };
-                                ui.painter().text(pos, align, label, egui::FontId::proportional(13.0), txt_color);
+                                let ic_pos = if compact_nav { rect.center() } else { egui::pos2(rect.min.x + 15.0, rect.center().y) };
+                                crate::icons::draw_nav_icon(ui.painter(), t, ic_pos, txt_color);
+                                if !compact_nav { ui.painter().text(egui::pos2(rect.min.x + 28.0, rect.center().y), align, label, egui::FontId::proportional(13.0), txt_color); }
                             }
                         });
                     });
@@ -570,29 +607,60 @@ impl eframe::App for MadnessLauncher {
             Tab::Shaders => self.render_catalog(ui, "shader"),
             Tab::InstMods => self.render_inst_mods(ui),
             Tab::Graph => self.render_graph(ui),
-            Tab::Tools => self.render_tools(ui),
             Tab::Logs => self.render_logs_screen(ui),
-            Tab::UnofficialPorts => self.render_unofficial_ports(ui),
             Tab::Settings => self.render_settings(ui),
         });
         hud::render_hud_overlay(ui.ctx(), &self.hw_metrics, self.vfx.show_hw_hud, theme_accent, self.vfx.hw_hud_top);
+        let cur_season = self.vfx.season.resolve();
+        seasonal::paint_seasonal_garland(ui.ctx(), cur_season);
+        self.vfx.pet.react_to_status(&self.status, &mut self.vfx.diary);
+        self.vfx.pet.render(ui.ctx(), &self.audio, &self.vfx.snow.ledges, cur_season, &mut self.vfx.diary);
+        self.vfx.tater.on_status(&self.status);
+        self.vfx.tater.render(ui.ctx(), &self.audio, &self.vfx.snow.ledges, self.vfx.pet.pos);
+        self.vfx.coop.render_modal(ui.ctx(), theme_accent);
         if self.vfx.konami.check(ui.ctx()) {
             self.vfx.weather.set_weather(weather::WeatherType::MeteorShower);
             self.vfx.orb_speed = 2.4;
         }
-        self.vfx.weather.update_and_paint(ui.ctx(), ui.ctx().input(|i| i.viewport_rect()), theme_accent);
-        let cur_season = self.vfx.season.resolve(); seasonal::paint_seasonal_garland(ui.ctx(), cur_season); self.vfx.pet.react_to_status(&self.status, &mut self.vfx.diary); self.vfx.pet.render(ui.ctx(), &self.audio, &self.vfx.snow.ledges, cur_season, &mut self.vfx.diary); self.vfx.tater.on_status(&self.status); self.vfx.tater.render(ui.ctx(), &self.audio, &self.vfx.snow.ledges, self.vfx.pet.pos); self.vfx.coop.render_modal(ui.ctx(), theme_accent);
-        self.vfx.paint_foreground_fx(ui.ctx());
+                        self.vfx.paint_foreground_fx(ui.ctx());
         side_player::render_side_player(ui.ctx(), &self.audio, &mut self.vfx.player_expanded, &mut self.vfx.vinyl, theme_accent);
         let _ac_i = self.vfx.accent();
+        self.onboarding.render(ui.ctx(), &mut self.tab);
         if self.vfx.custom_cursor { cursor_fx::paint_cursor(ui.ctx(), self.vfx.cursor_style, theme_accent, &mut self.vfx.cursor_trail); }
     }
 }
 
 pub fn build_lightning_icon() -> egui::IconData {
-    let size = 32usize;
+    let size = 64usize;
     let mut rgba = vec![0u8; size * size * 4];
-    for idx in (0..rgba.len()).step_by(4) { rgba[idx] = 24; rgba[idx + 1] = 28; rgba[idx + 2] = 36; rgba[idx + 3] = 255; }
+    let dist_seg = |px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32| -> f32 {
+        let (vx, vy, wx, wy) = (bx - ax, by - ay, px - ax, py - ay);
+        let t = ((wx * vx + wy * vy) / (vx * vx + vy * vy).max(1e-4)).clamp(0.0, 1.0);
+        (px - (ax + t * vx)).hypot(py - (ay + t * vy))
+    };
+    for y in 0..size {
+        for x in 0..size {
+            let (px, py) = (x as f32, y as f32);
+            let dx = (px - 31.5).abs() - 20.5;
+            let dy = (py - 31.5).abs() - 20.5;
+            let box_d = dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - 9.5;
+            if box_d > 0.6 { continue; }
+            let aa = (0.6 - box_d).clamp(0.0, 1.0);
+            let mut lum = 20.0 + (1.0 - py / 63.0) * 24.0;
+            if box_d > -1.4 { lum = 128.0 + (1.0 - py / 63.0) * 45.0; }
+            let d1 = dist_seg(px, py, 19.0, 45.0, 19.0, 19.0);
+            let d2 = dist_seg(px, py, 19.0, 19.0, 31.5, 33.0);
+            let d3 = dist_seg(px, py, 31.5, 33.0, 44.0, 19.0);
+            let d4 = dist_seg(px, py, 44.0, 19.0, 44.0, 45.0);
+            let d_base = dist_seg(px, py, 19.0, 45.0, 44.0, 45.0);
+            let md = d1.min(d2).min(d3).min(d4);
+            if d_base < 1.3 { lum = lum.max(115.0); }
+            if md < 2.1 { lum = 236.0 - (md / 2.1) * 35.0; }
+            let c = lum.clamp(0.0, 255.0) as u8;
+            let idx = (y * size + x) * 4;
+            rgba[idx] = c; rgba[idx + 1] = c; rgba[idx + 2] = c.saturating_add(3); rgba[idx + 3] = (aa * 255.0) as u8;
+        }
+    }
     egui::IconData { rgba, width: size as u32, height: size as u32 }
 }
 
@@ -612,11 +680,26 @@ pub fn ios_toggle(ui: &mut egui::Ui, on: &mut bool, label: impl Into<egui::Widge
 
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([960.0, 620.0]).with_icon(std::sync::Arc::new(build_lightning_icon())),
+        viewport: egui::ViewportBuilder::default()
+            .with_app_id("madness-launcher")
+            .with_inner_size([1440.0, 900.0])
+            .with_min_inner_size([1100.0, 700.0])
+            .with_resizable(true)
+            .with_icon(std::sync::Arc::new(build_lightning_icon())),
+        persist_window: true,
         ..Default::default()
     };
     eframe::run_native("Madness Launcher v2.1", options, Box::new(|cc| {
         egui_extras::install_image_loaders(&cc.egui_ctx);
+        let mut fonts = egui::FontDefinitions::default();
+        fonts.font_data.insert(
+            "jetbrains_mono".to_owned(),
+            std::sync::Arc::new(egui::FontData::from_static(include_bytes!("../assets/JetBrainsMono-Regular.ttf"))),
+        );
+        if let Some(fam) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
+            fam.insert(0, "jetbrains_mono".to_owned());
+        }
+        cc.egui_ctx.set_fonts(fonts);
         apply_madness_theme(&cc.egui_ctx);
         Ok(Box::new(MadnessLauncher::default()))
     }))

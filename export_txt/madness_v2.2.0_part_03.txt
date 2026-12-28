@@ -1,384 +1,5 @@
 
-============================================================
-=== FILE: src/instances_grid.rs ===
-============================================================
-use crate::instances;
-use crate::MadnessLauncher;
-use eframe::egui::{self, Color32, CornerRadius, Sense, Stroke};
-
-pub fn render_instances_grid(app: &mut MadnessLauncher, ui: &mut egui::Ui) {
-    let ac = app.vfx.accent();
-
-    // Если выбрана карточка для просмотра — показываем детальный экран сборки в стиле Modrinth App
-    if let Some(view_idx) = app.editing_instance {
-        if let Some(inst) = app.instances.get(view_idx).cloned() {
-            ui.horizontal(|ui| {
-                if ui.add(egui::Button::new("← Все сборки").corner_radius(CornerRadius::same(8))).clicked() {
-                    app.editing_instance = None;
-                    return;
-                }
-                ui.label(egui::RichText::new(format!("Сборки / {}", inst.name)).small().weak());
-            });
-            ui.add_space(6.0);
-            crate::instance_view::render_modrinth_instance_view(app, ui, &inst);
-            crate::instance_table::render_content_table(app, ui, &inst);
-            return;
-        }
-        app.editing_instance = None;
-    }
-
-    ui.horizontal(|ui| {
-        ui.heading("📦 Мои сборки");
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.button("🔄 Обновить").clicked() { app.instances = instances::list_instances(); }
-            if ui.button("🎲 Мне повезёт (ДНК)").clicked() {
-                crate::dna_generator::spawn_dna_random_pack(app.api_host.clone(), app.proxy_url.clone(), app.vfx.dna_hardcore, std::sync::Arc::clone(&app.progress));
-            }
-            crate::ios_toggle(ui, &mut app.vfx.dna_hardcore, "💀 Beta");
-            if ui.button("📂 Папка сборок").clicked() { let _ = open::that(crate::api::base_dir().join("instances")); }
-        });
-    });
-    ui.add_space(8.0);
-
-    let list = app.instances.clone();
-    let base_size = 164.0_f32;
-    let gap = 14.0_f32;
-    let cols = ((ui.available_width() + gap) / (base_size + gap)).floor().max(2.0) as usize;
-
-    egui::ScrollArea::vertical().max_height(370.0).show(ui, |ui| {
-        ui.add_space(6.0);
-        for row in list.chunks(cols) {
-            ui.horizontal(|ui| {
-                ui.add_space(4.0);
-                for (c_i, inst) in row.iter().enumerate() {
-                    let idx = list.iter().position(|x| x.id == inst.id).unwrap_or(c_i);
-                    let is_sel = idx == app.selected_instance;
-                    let icon_info = app.icons.local_icon_and_color(ui.ctx(), &inst.icon_path());
-
-                    let (slot_rect, resp) = ui.allocate_exact_size(egui::vec2(base_size, base_size), Sense::click());
-                    let hov_t = ui.ctx().animate_bool_with_time(ui.scope_id().with(("inst_hov", idx)), resp.hovered(), 0.14);
-
-                    // Плавное увеличение до 1.05x при наведении
-                    let scale = 1.0 + 0.05 * hov_t;
-                    let rect = egui::Rect::from_center_size(slot_rect.center(), slot_rect.size() * scale);
-
-                    let bg = if hov_t > 0.01 || is_sel {
-                        Color32::from_rgba_unmultiplied(
-                            (18.0 + ac.r() as f32 * 0.08 * hov_t) as u8,
-                            (23.0 + ac.g() as f32 * 0.08 * hov_t) as u8,
-                            (33.0 + ac.b() as f32 * 0.08 * hov_t) as u8,
-                            245,
-                        )
-                    } else {
-                        Color32::from_rgb(17, 21, 30)
-                    };
-                    let stroke_col = if hov_t > 0.05 || is_sel {
-                        ac
-                    } else {
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 22)
-                    };
-
-                    if hov_t > 0.05 {
-                        ui.painter().rect_filled(rect.expand(3.0), CornerRadius::same(16), Color32::from_rgba_unmultiplied(ac.r(), ac.g(), ac.b(), (32.0 * hov_t) as u8));
-                    }
-                    ui.painter().rect_filled(rect, CornerRadius::same(14), bg);
-                    ui.painter().rect_stroke(rect, CornerRadius::same(14), Stroke::new(if is_sel || hov_t > 0.2 { 1.8 } else { 1.1 }, stroke_col), egui::StrokeKind::Inside);
-
-                    // Квадратная иконка сборки по центру
-                    let icon_sz = 76.0 * scale;
-                    let icon_rect = egui::Rect::from_center_size(egui::pos2(rect.center().x, rect.top() + 56.0 * scale), egui::vec2(icon_sz, icon_sz));
-                    if let Some((src, _)) = icon_info {
-                        egui::Image::new(src).corner_radius(12.0).paint_at(ui, icon_rect);
-                    } else {
-                        ui.painter().rect_filled(icon_rect, 12.0, Color32::from_rgb(28, 35, 48));
-                        let ch = inst.name.chars().next().unwrap_or('M').to_uppercase().to_string();
-                        ui.painter().text(icon_rect.center(), egui::Align2::CENTER_CENTER, ch, egui::FontId::proportional(34.0 * scale), ac);
-                    }
-
-                    // Название сборки и версия под иконкой
-                    let short_name: String = inst.name.chars().take(16).collect();
-                    ui.painter().text(egui::pos2(rect.center().x, rect.bottom() - 46.0 * scale), egui::Align2::CENTER_TOP, short_name, egui::FontId::proportional(14.0 * scale), Color32::WHITE);
-                    ui.painter().text(egui::pos2(rect.center().x, rect.bottom() - 25.0 * scale), egui::Align2::CENTER_TOP, format!("{} • {}", inst.loader_name, inst.mc_version), egui::FontId::proportional(11.0 * scale), if hov_t > 0.2 { ac } else { Color32::from_rgb(150, 165, 185) });
-
-                    if resp.clicked() {
-                        app.selected_instance = idx;
-                        app.editing_instance = Some(idx);
-                    }
-                    ui.add_space(gap);
-                }
-            });
-            ui.add_space(gap);
-        }
-    });
-}
-
-
-============================================================
-=== FILE: src/jar_icon.rs ===
-============================================================
-use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions};
-use std::fs::File;
-use std::io::Read;
-use std::path::Path;
-use zip::ZipArchive;
-
-pub fn load_jar_texture(ctx: &egui::Context, jar_path: &Path, mod_id: &str) -> Option<TextureHandle> {
-    let mut zip = ZipArchive::new(File::open(jar_path).ok()?).ok()?;
-    let mut target = None::<String>;
-
-    if let Ok(mut f) = zip.by_name("fabric.mod.json") {
-        let mut raw = String::new();
-        if f.read_to_string(&mut raw).is_ok() {
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
-                if let Some(p) = v.get("icon").and_then(|x| x.as_str()) {
-                    target = Some(p.trim_start_matches('/').to_owned());
-                }
-            }
-        }
-    }
-
-    if target.is_none() {
-        for i in 0..zip.len() {
-            if let Ok(entry) = zip.by_index(i) {
-                if let Ok(raw_name) = entry.name() {
-                    let low = raw_name.to_ascii_lowercase();
-                    if low.ends_with(".png") && (low == "icon.png" || low == "logo.png" || low.ends_with("/icon.png") || low.ends_with("/logo.png")) {
-                        target = Some(raw_name.into_owned());
-                        break;
-                    }
-                }
-            }
-        }
-    }
-
-    let mut entry = zip.by_name(&target?).ok()?;
-    let mut buf = Vec::new();
-    entry.read_to_end(&mut buf).ok()?;
-    let img = image::load_from_memory(&buf).ok()?.to_rgba8();
-    let cimg = ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw());
-    Some(ctx.load_texture(format!("jar_icon_{}", mod_id), cimg, TextureOptions::LINEAR))
-}
-
-
-============================================================
-=== FILE: src/java_installer.rs ===
-============================================================
-use crate::api::{base_dir, client};
-use std::fs::{self, File};
-use std::io::{Cursor, Read};
-use std::path::PathBuf;
-use std::process::Command;
-use std::sync::{Arc, Mutex};
-use std::thread;
-use zip::ZipArchive;
-
-#[derive(Default)]
-pub struct JavaInstallState {
-    pub busy: bool,
-    pub status: Option<String>,
-    pub installed_path: Option<String>,
-}
-
-pub fn find_portable_java(major: u32) -> Option<PathBuf> {
-    let dir = base_dir().join("jvm").join(format!("temurin-{}", major));
-    let bin_name = if cfg!(windows) { "java.exe" } else { "java" };
-    let direct = dir.join("bin").join(bin_name);
-    if direct.is_file() {
-        return Some(direct);
-    }
-    if let Ok(entries) = fs::read_dir(&dir) {
-        for e in entries.flatten() {
-            let sub = e.path().join("bin").join(bin_name);
-            if sub.is_file() {
-                return Some(sub);
-            }
-        }
-    }
-    None
-}
-
-pub fn spawn_install_temurin(state: Arc<Mutex<JavaInstallState>>, major: u32, proxy_url: String) {
-    if let Ok(mut st) = state.lock() {
-        st.busy = true;
-        st.status = Some(format!("Скачивание Adoptium Temurin Java {}...", major));
-    }
-    thread::spawn(move || {
-        let res = install_temurin_blocking(major, &proxy_url);
-        if let Ok(mut st) = state.lock() {
-            st.busy = false;
-            match res {
-                Ok(p) => {
-                    let s = p.to_string_lossy().into_owned();
-                    st.installed_path = Some(s.clone());
-                    st.status = Some(format!("Java {} установлена: {}", major, s));
-                }
-                Err(e) => st.status = Some(format!("Ошибка установки Java {}: {}", major, e)),
-            }
-        }
-    });
-}
-
-fn install_temurin_blocking(major: u32, proxy_url: &str) -> Result<PathBuf, String> {
-    if let Some(existing) = find_portable_java(major) {
-        return Ok(existing);
-    }
-    let os = if cfg!(target_os = "windows") { "windows" } else if cfg!(target_os = "macos") { "mac" } else { "linux" };
-    let arch = if cfg!(target_arch = "aarch64") { "aarch64" } else { "x64" };
-    let api_host = "api".to_owned() + ".adoptium" + ".net";
-    let url = format!(
-        "https://{}/v3/binary/latest/{}/ga/{}/{}/jdk/hotspot/normal/eclipse?project=jdk",
-        api_host, major, os, arch
-    );
-
-    let http = client(proxy_url)?;
-    let resp = http.get(&url).send().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
-    if !resp.status().is_success() {
-        return Err(format!("Adoptium API вернул HTTP {}", resp.status()));
-    }
-    let bytes = resp.bytes().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
-
-    let target_root = base_dir().join("jvm").join(format!("temurin-{}", major));
-    let _ = fs::remove_dir_all(&target_root);
-    fs::create_dir_all(&target_root).map_err(|e| e.to_string())?;
-
-    if cfg!(target_os = "windows") {
-        let mut archive = ZipArchive::new(Cursor::new(bytes)).map_err(|e| e.to_string())?;
-        for i in 0..archive.len() {
-            let mut file = archive.by_index(i).map_err(|e| e.to_string())?;
-            let Some(rel) = file.enclosed_name() else { continue; };
-            let out_p = target_root.join(rel);
-            if file.is_dir() {
-                let _ = fs::create_dir_all(&out_p);
-            } else {
-                if let Some(p) = out_p.parent() { let _ = fs::create_dir_all(p); }
-                let mut out_f = File::create(&out_p).map_err(|e| e.to_string())?;
-                let mut buf = Vec::new();
-                file.read_to_end(&mut buf).map_err(|e| e.to_string())?;
-                std::io::Write::write_all(&mut out_f, &buf).map_err(|e| e.to_string())?;
-            }
-        }
-    } else {
-        let tgz = target_root.join("jdk.tar.gz");
-        fs::write(&tgz, &bytes).map_err(|e| e.to_string())?;
-        let st = Command::new("tar")
-            .args(["-xzf", tgz.to_str().unwrap_or("jdk.tar.gz"), "-C", target_root.to_str().unwrap_or(".")])
-            .status()
-            .map_err(|e| format!("Не удалось запустить tar: {}", e))?;
-        let _ = fs::remove_file(&tgz);
-        if !st.success() {
-            return Err("Ошибка распаковки архива Temurin JDK".to_owned());
-        }
-    }
-
-    find_portable_java(major).ok_or_else(|| "Не найден исполняемый файл java после распаковки".to_owned())
-}
-
-
-============================================================
-=== FILE: src/java_panel.rs ===
-============================================================
-use crate::java_installer::{find_portable_java, spawn_install_temurin, JavaInstallState};
-use eframe::egui::{self, Color32};
-use std::sync::{Arc, Mutex};
-
-pub fn render_java_sidebar(ui: &mut egui::Ui, java_path: &mut String, inst: &Arc<Mutex<JavaInstallState>>, proxy: &str, status: &mut String, ac: Color32) {
-    let (busy, done) = { let mut s = inst.lock().unwrap_or_else(|e| e.into_inner()); if let Some(m) = s.status.take() { *status = m; } (s.busy, s.installed_path.take()) };
-    if busy { ui.ctx().request_repaint(); }
-    if let Some(p) = done { *java_path = p; }
-    egui::Frame::group(ui.style()).corner_radius(10.0).show(ui, |ui| {
-        ui.heading("☕ Среда Java (JDK)");
-        ui.horizontal(|ui| {
-            ui.add(egui::TextEdit::singleline(java_path).hint_text("Авто (под MC)").desired_width(155.0));
-            if !java_path.is_empty() && ui.small_button("Авто").clicked() { java_path.clear(); }
-        });
-        for (v, d) in [(25, "MC 26+"), (21, "MC 1.21"), (17, "MC 1.17-20"), (8, "MC <=1.16")] {
-            ui.horizontal(|ui| {
-                ui.strong(format!("Java {}", v)); ui.label(egui::RichText::new(d).small().weak());
-                if let Some(p) = find_portable_java(v) {
-                    let act = *java_path == p.to_string_lossy();
-                    if ui.add(egui::Button::new(if act { "✓ Активна" } else { "Выбрать" }).small().fill(if act { ac } else { Color32::from_rgb(32, 38, 50) })).clicked() { *java_path = p.to_string_lossy().into_owned(); }
-                } else if ui.add_enabled(!busy, egui::Button::new("⬇ Скачать").small()).clicked() { spawn_install_temurin(Arc::clone(inst), v, proxy.to_owned()); }
-            });
-        }
-    });
-}
-
-
-============================================================
-=== FILE: src/lan_coop.rs ===
-============================================================
-use eframe::egui::{self, Color32, CornerRadius, Rect, Vec2};
-
-#[derive(Default)]
-pub struct LanCoopState {
-    pub open: bool,
-    pub invite_addr: String,
-    pub status: String,
-}
-
-impl LanCoopState {
-    pub fn generate_invite(&mut self) {
-        let local_ip = std::net::UdpSocket::bind("0.0.0.0:0")
-            .and_then(|s| { s.connect("8.8.8.8:80")?; s.local_addr() })
-            .map(|a| a.ip().to_string())
-            .unwrap_or_else(|_| "127.0.0.1".to_owned());
-        self.invite_addr = format!("{}:25565", local_ip);
-        self.status = "Адрес LAN готов! Для игры через интернет запусти playit.gg или ngrok tcp 25565".to_owned();
-    }
-
-    pub fn render_modal(&mut self, ctx: &egui::Context, ac: Color32) {
-        if !self.open { return; }
-        if self.invite_addr.is_empty() { self.generate_invite(); }
-        let mut keep = true;
-        egui::Window::new("🤝 Кооперативный запуск (Позвать друга)")
-            .open(&mut keep)
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-            .show(ctx, |ui| {
-                ui.label("1. Открой мир для сети в Minecraft (ESC → Открыть для сети).");
-                ui.label("2. Отправь другу адрес ниже или покажи QR-код:");
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ui.add(egui::TextEdit::singleline(&mut self.invite_addr).desired_width(210.0));
-                    if ui.add(egui::Button::new(egui::RichText::new("📋 Копировать").strong().color(Color32::from_rgb(12, 16, 20))).fill(ac)).clicked() {
-                        ctx.copy_text(self.invite_addr.clone());
-                        self.status = "Адрес скопирован в буфер!".to_owned();
-                    }
-                });
-                ui.add_space(8.0);
-                // Процедурный матричный QR-код на основе адреса приглашения
-                let (qr_rect, _) = ui.allocate_exact_size(Vec2::splat(112.0), egui::Sense::hover());
-                ui.painter().rect_filled(qr_rect, CornerRadius::same(8), Color32::WHITE);
-                let bytes = self.invite_addr.as_bytes();
-                let cell = 6.0;
-                for r in 0..16 {
-                    for c in 0..16 {
-                        let finder = (r < 4 && c < 4) || (r < 4 && c > 11) || (r > 11 && c < 4);
-                        let b = bytes[(r * 16 + c) % bytes.len().max(1)];
-                        let bit = finder || (((b.wrapping_mul(31).wrapping_add((r * 7 + c * 13) as u8)) & 1) == 1);
-                        if bit {
-                            let p = qr_rect.min + Vec2::new(8.0 + c as f32 * cell, 8.0 + r as f32 * cell);
-                            ui.painter().rect_filled(Rect::from_min_size(p, Vec2::splat(cell - 0.5)), 0.0, Color32::from_rgb(14, 18, 24));
-                        }
-                    }
-                }
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    if ui.button("🌐 Открыть playit.gg (туннель без портов)").clicked() {
-                        let _ = open::that("https://playit.gg");
-                    }
-                });
-                ui.label(egui::RichText::new(&self.status).small().weak());
-            });
-        if !keep { self.open = false; }
-    }
-}
-
-
-============================================================
-=== FILE: src/local_server.rs ===
-============================================================
+// ==================== FILE: src/local_server.rs ====================
 use crate::api::{base_dir, client, fetch_versions};
 use serde_json::Value;
 use std::fs;
@@ -487,9 +108,7 @@ fn prepare_and_spawn(state: &Arc<Mutex<LocalServerState>>, mc_ver: &str, ram_gb:
 }
 
 
-============================================================
-=== FILE: src/logs.rs ===
-============================================================
+// ==================== FILE: src/logs.rs ====================
 use eframe::egui;
 use std::collections::VecDeque;
 use std::fs::{self, File};
@@ -644,9 +263,9 @@ pub fn render_logs_tab(ui: &mut egui::Ui, logs: &SharedLogs, status: &mut String
                 if !filter_text.is_empty() && ui.small_button("✕").clicked() { filter_text.clear(); }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("🗑 Очистить").clicked() { do_clear = true; }
-                    if ui.small_button("📋 Копировать").clicked() { do_copy = true; }
-                    if ui.small_button("📂 Папка").clicked() { let _ = open::that(crate::api::base_dir().join("logs")); }
+                    if ui.small_button("Очистить").clicked() { do_clear = true; }
+                    if ui.small_button("Копировать").clicked() { do_copy = true; }
+                    if ui.small_button("Папка").clicked() { let _ = open::that(crate::api::base_dir().join("logs")); }
                     crate::ios_toggle(ui, &mut auto_scroll, "Автоскролл");
                 });
             });
@@ -680,7 +299,7 @@ pub fn render_logs_tab(ui: &mut egui::Ui, logs: &SharedLogs, status: &mut String
         .show(ui, |ui| {
             if visible.is_empty() {
                 ui.centered_and_justified(|ui| {
-                    ui.label(egui::RichText::new("Записей по текущему фильтру пока нет").weak());
+                    ui.label(egui::RichText::new("Логов пока нет. Запусти игру — они появятся здесь").weak());
                 });
                 return;
             }
@@ -707,19 +326,20 @@ pub fn render_logs_tab(ui: &mut egui::Ui, logs: &SharedLogs, status: &mut String
 }
 
 
-============================================================
-=== FILE: src/main.rs ===
-============================================================
+// ==================== FILE: src/main.rs ====================
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 #![allow(dead_code)]
+mod onboarding;
 
 mod audio;
 mod cursor_fx;
-mod icicles;
 mod java_panel;
 mod side_player;
 mod vinyl_player;
 mod bytecode_patcher;
+mod core_patcher;
+mod horizon_patcher;
+mod profiler;
 mod local_server;
 mod schematic_viewer;
 mod discord_rpc;
@@ -741,7 +361,10 @@ mod dna_generator;
 mod friends_panel;
 mod lan_coop;
 mod seasonal;
+mod tater_pet;
+mod theme_palettes;
 mod pet_and_extras;
+mod pixel_sunset;
 mod ui_skins;
 mod weather;
 mod conflict_solver;
@@ -780,9 +403,9 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 #[derive(PartialEq, Clone, Copy)]
+#[derive(Eq, Hash)]
 pub enum Tab {
-    UnofficialPorts,
-    QuickLaunch,
+QuickLaunch,
     Instances,
     Play,
     Mods,
@@ -791,8 +414,7 @@ pub enum Tab {
     Shaders,
     InstMods,
     Graph,
-    Tools,
-    Logs,
+Logs,
     Settings,
 }
 
@@ -871,6 +493,9 @@ pub struct MadnessLauncher {
     pub dep_graph: graph_ui::DependencyGraphState,
     pub local_srv: Arc<Mutex<local_server::LocalServerState>>,
     pub schem_view: schematic_viewer::SchematicViewerState,
+    pub saved_selected_instance_id: String,
+    pub last_auto_save: Option<std::time::Instant>,
+    pub onboarding: onboarding::OnboardingTour,
 }
 
 fn apply_madness_theme(ctx: &egui::Context) {
@@ -946,13 +571,34 @@ impl Default for MadnessLauncher {
                 let mut v = vfx::VfxEngine::default();
                 let all = vfx::MadnessThemeId::ALL;
                 v.theme_id = all[cfg.theme_idx % all.len()];
+                v.theme_mode = cfg.theme_mode;
+                v.mono_theme_idx = cfg.mono_theme_idx;
+                let [r, g, b, a] = cfg.custom_mono_color;
+                v.custom_mono_color = egui::Color32::from_rgba_unmultiplied(r, g, b, a);
+                for i in 0..5 {
+                    let [cr, cg, cb, ca] = cfg.custom_multi_colors[i];
+                    v.custom_multi_colors[i] = egui::Color32::from_rgba_unmultiplied(cr, cg, cb, ca);
+                }
+                v.multi_palette_idx = cfg.multi_palette_idx;
+                v.weather.target = weather::WeatherType::from_idx(cfg.weather_idx);
+                let skins = ui_skins::UiSkin::ALL;
+                v.ui_skin = skins[cfg.ui_skin_idx % skins.len()];
+                let seasons = seasonal::SeasonEvent::ALL;
+                v.season = seasons[cfg.season_idx % seasons.len()];
+                v.wallpaper_path = cfg.wallpaper_path.clone();
                 v.show_orbs = cfg.show_orbs;
                 v.show_grid = cfg.show_grid;
                 v.show_particles = cfg.show_particles;
                 v.orb_speed = cfg.orb_speed.clamp(0.2, 2.5);
+                v.snow.active = cfg.snow_active;
+                v.snow.intensity = cfg.snow_intensity.clamp(10, 300);
                 v
             },
-            audio: audio::AudioEngine::default(),
+            audio: {
+                let au = audio::AudioEngine::default();
+                if let Ok(mut st) = au.state.lock() { st.volume = cfg.music_vol.clamp(0.0, 1.0); }
+                au
+            },
             discord: discord_rpc::DiscordRpc::default(),
             github_token: cfg.github_token,
             share_code_input: String::new(),
@@ -960,6 +606,9 @@ impl Default for MadnessLauncher {
             dep_graph: graph_ui::DependencyGraphState::default(),
             local_srv: Arc::new(Mutex::new(local_server::LocalServerState::new())),
             schem_view: schematic_viewer::SchematicViewerState::default(),
+            saved_selected_instance_id: cfg.selected_instance_id,
+            last_auto_save: None,
+            onboarding: onboarding::OnboardingTour::default(),
             boot_state: Arc::new(Mutex::new(AsyncBootState::default())),
             cas_saved_label: {
                 let (cnt, b) = cas::cas_dedup_stats();
@@ -1011,7 +660,14 @@ impl MadnessLauncher {
     }
     fn poll_boot_state(&mut self, ctx: &egui::Context) {
         let mut boot = self.boot_state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(insts) = boot.instances.take() { self.instances = insts; }
+        if let Some(insts) = boot.instances.take() {
+            if !self.saved_selected_instance_id.is_empty() {
+                if let Some(pos) = insts.iter().position(|x| x.id == self.saved_selected_instance_id) {
+                    self.selected_instance = pos;
+                }
+            }
+            self.instances = insts;
+        }
         if let Some(vers) = boot.versions.take() { self.selected_idx = 0; self.mc_versions = vers; }
         if let Some(fab) = boot.fabric.take() { self.fabric_loaders = fab; self.fabric_idx = 0; }
         if let Some(msg) = boot.status.take() { self.status = msg; }
@@ -1036,6 +692,21 @@ impl eframe::App for MadnessLauncher {
         }
         if self.vfx.sfx_enabled && ui.input(|i| i.pointer.any_click()) { self.audio.play(audio::SfxEvent::Click); }
         self.poll_boot_state(ui.ctx());
+        if let Some(cur_id) = self.active_instance().map(|i| i.id) {
+            if !cur_id.is_empty() && cur_id != self.saved_selected_instance_id {
+                self.saved_selected_instance_id = cur_id;
+                self.vfx.settings_dirty = true;
+            }
+        }
+        if self.vfx.settings_dirty {
+            let ready = self.last_auto_save.map(|t| t.elapsed() > std::time::Duration::from_millis(800)).unwrap_or(true);
+            if ready && !ui.input(|i| i.pointer.any_down()) {
+                if self.save_all_settings().is_ok() {
+                    self.vfx.settings_dirty = false;
+                }
+                self.last_auto_save = Some(std::time::Instant::now());
+            }
+        }
         if self.scheduler.enabled {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
             if self.scheduler.poll_should_launch() {
@@ -1056,10 +727,16 @@ impl eframe::App for MadnessLauncher {
             self.auth_flow.lock().unwrap_or_else(|e| e.into_inner()).result_account = None;
         }
 
+        let active_skin = self.vfx.ui_skin;
         egui::Panel::top("top").show(ui, |ui| {
+            active_skin.decorate_card(ui, ui.max_rect(), theme_accent);
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                if ui.add(egui::Button::new(egui::RichText::new("☰").size(16.0))).clicked() {
+                let (b_rect, b_resp) = ui.allocate_exact_size(egui::vec2(30.0, 28.0), egui::Sense::click());
+                let open_t = crate::ui_style::anim_t(ui.ctx(), ui.make_persistent_id("burger_anim"), self.menu_open);
+                if b_resp.hovered() { ui.painter().rect_filled(b_rect, 6.0, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 16)); }
+                crate::icons::draw_burger_icon(ui.painter(), b_rect.center(), theme_accent, open_t);
+                if b_resp.clicked() {
                     self.menu_open = !self.menu_open;
                 }
                 ui.heading(egui::RichText::new("MADNESS LAUNCHER").color(theme_accent));
@@ -1077,24 +754,40 @@ impl eframe::App for MadnessLauncher {
             ui.add_space(6.0);
         });
 
-        if self.menu_open {
-            let compact_nav = ui.ctx().viewport_rect().width() < 900.0;
-            let side_w = if compact_nav { 58.0 } else { 184.0 };
-            egui::Panel::left("burger_menu").resizable(false).exact_size(side_w).show(ui, |ui| {
+        {
+            let nav_open_t = crate::ui_style::anim_t(ui.ctx(), ui.make_persistent_id("side_nav_w"), self.menu_open);
+            let side_w = egui::lerp(54.0..=186.0, nav_open_t);
+            let compact_nav = side_w < 118.0;
+            let glass_panel = egui::Frame::NONE
+                .fill(egui::Color32::from_rgba_unmultiplied(14, 18, 26, 132))
+                .stroke(egui::Stroke::NONE)
+                .inner_margin(egui::Margin::symmetric(5, 6));
+            egui::Panel::left("burger_menu").resizable(false).exact_size(side_w).frame(glass_panel).show(ui, |ui| {
+                active_skin.decorate_card(ui, ui.max_rect(), theme_accent);
+                let sr = ui.max_rect();
+                let x = sr.right() - 1.0;
+                let (y0, y1, ym1, ym2) = (sr.top() + 14.0, sr.bottom() - 14.0, sr.top() + 56.0, sr.bottom() - 56.0);
+                let mut div_mesh = egui::Mesh::default();
+                let c_end = egui::Color32::TRANSPARENT;
+                let c_mid = egui::Color32::from_rgba_unmultiplied(255, 255, 255, 30);
+                for (yy, cc) in [(y0, c_end), (ym1, c_mid), (ym2, c_mid), (y1, c_end)] {
+                    div_mesh.colored_vertex(egui::pos2(x, yy), cc);
+                    div_mesh.colored_vertex(egui::pos2(x + 1.0, yy), cc);
+                }
+                for seg in 0..3u32 {
+                    let b = seg * 2;
+                    div_mesh.add_triangle(b, b + 1, b + 2);
+                    div_mesh.add_triangle(b + 1, b + 3, b + 2);
+                }
+                ui.painter().add(egui::Shape::mesh(div_mesh));
                 egui::Panel::bottom("burger_profile_footer")
                     .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(4, 6)))
                     .show(ui, |ui| {
                         let bw = ui.available_width();
                         if let Some(act_inst) = self.active_instance() {
                             let is_busy_play = self.progress.lock().unwrap_or_else(|e| e.into_inner()).active;
-                            let play_lbl = if compact_nav { "▶".to_owned() } else { "▶  ИГРАТЬ".to_owned() };
-                            let side_play = egui::Button::new(
-                                egui::RichText::new(play_lbl).size(14.0).strong().color(egui::Color32::from_rgb(12, 16, 20))
-                            )
-                            .min_size(egui::vec2(bw, 36.0))
-                            .corner_radius(egui::CornerRadius::same(9))
-                            .fill(theme_accent);
-                            if ui.add_enabled(!is_busy_play, side_play)
+                            let play_lbl = if compact_nav { "GO".to_owned() } else { "ИГРАТЬ".to_owned() };
+                            if ui.add_enabled_ui(!is_busy_play, |ui| crate::ui_style::glass_btn(ui, &play_lbl, theme_accent, bw)).inner
                                 .on_hover_text(format!("Запустить «{}» ({})", act_inst.name, act_inst.mc_version))
                                 .clicked()
                             {
@@ -1130,15 +823,19 @@ impl eframe::App for MadnessLauncher {
                             });
                         }
                     });
-                egui::CentralPanel::default()
+                if ui.ctx().input(|i| i.modifiers.alt && i.key_pressed(egui::Key::Num1)) { self.tab = Tab::QuickLaunch; }
+        if ui.ctx().input(|i| i.modifiers.alt && i.key_pressed(egui::Key::Num2)) { self.tab = Tab::Instances; }
+        if ui.ctx().input(|i| i.modifiers.alt && i.key_pressed(egui::Key::Num3)) { self.tab = Tab::Mods; }
+        if ui.ctx().input(|i| i.modifiers.alt && i.key_pressed(egui::Key::Num4)) { self.tab = Tab::Logs; }
+        if ui.ctx().input(|i| i.modifiers.alt && i.key_pressed(egui::Key::Num5)) { self.tab = Tab::Settings; }
+        egui::CentralPanel::default()
                     .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(4, 6)))
                     .show(ui, |ui| {
                         egui::ScrollArea::vertical().id_salt("side_nav_scroll").auto_shrink([false, false]).show(ui, |ui| {
                             let game_items = [(Tab::QuickLaunch, "▶", "Играть"), (Tab::Instances, "📦", "Сборки")];
-                            let content_items = [(Tab::Mods, "🧩", "Моды"), (Tab::Modpacks, "🗂", "Модпаки"), (Tab::ResourcePacks, "🎨", "Ресурспаки"), (Tab::Shaders, "✨", "Шейдеры"), (Tab::InstMods, "🔧", "Моды сборки")];
+                            let content_items = [(Tab::Mods, "", "Каталог"), (Tab::InstMods, "", "Моды сборки")];
                             let mut sys_items = vec![(Tab::Graph, "🕸", "Граф")];
-                            if self.allow_unofficial_ports { sys_items.push((Tab::UnofficialPorts, "🔌", "Порты (Риск)")); }
-                            sys_items.push((Tab::Logs, "📜", "Логи"));
+sys_items.push((Tab::Logs, "📜", "Логи"));
                             sys_items.push((Tab::Settings, "⚙", "Настройки"));
 
                             let groups: [(&str, &[(Tab, &str, &str)]); 3] = [("ИГРА", &game_items), ("КОНТЕНТ", &content_items), ("СИСТЕМА", &sys_items)];
@@ -1153,14 +850,25 @@ impl eframe::App for MadnessLauncher {
                                     ui.add_space(2.0);
                                 }
                                 for &(t, icon, title) in *list {
-                                    let selected = self.tab == t;
+                                    let selected = self.tab == t || (t == Tab::Mods && matches!(self.tab, Tab::Modpacks | Tab::ResourcePacks | Tab::Shaders));
                                     let (rect, resp) = ui.allocate_exact_size(egui::vec2(btn_w, 30.0), egui::Sense::click());
                                     if selected { target_y = Some(rect.min.y); }
-                                    if resp.hovered() && !selected {
-                                        ui.painter().rect_filled(rect, 7.0, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 14));
-                                    }
-                                    let label = if compact_nav { icon.to_owned() } else { format!("{} {}", icon, title) };
-                                    item_rects.push((rect, label, selected));
+                                    let hov_t = crate::ui_style::anim_t(ui.ctx(), resp.id.with("aglass"), resp.hovered() || selected);
+                                    let g_fill = if selected {
+                                        egui::Color32::from_rgba_unmultiplied(theme_accent.r(), theme_accent.g(), theme_accent.b(), 34)
+                                    } else {
+                                        egui::Color32::from_rgba_unmultiplied(255, 255, 255, (10.0 + hov_t * 14.0) as u8)
+                                    };
+                                    let g_stroke = if selected {
+                                        egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(theme_accent.r(), theme_accent.g(), theme_accent.b(), 150))
+                                    } else {
+                                        egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(255, 255, 255, (22.0 + hov_t * 32.0) as u8))
+                                    };
+                                    ui.painter().rect(rect, 8.0, g_fill, g_stroke, egui::StrokeKind::Inside);
+                                    ui.painter().line_segment([rect.left_top() + egui::vec2(6.0, 1.0), rect.right_top() + egui::vec2(-6.0, 1.0)], egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(255, 255, 255, (24.0 + hov_t * 30.0) as u8)));
+                                    let _ = icon; let label = title.to_owned();
+                                    self.onboarding.nav_rects.insert(t, rect);
+                                    item_rects.push((rect, label, selected, t));
                                     self.vfx.snow.add_ledge(rect);
                             let resp = if compact_nav { resp.on_hover_text(title) } else { resp };
                                     if resp.clicked() { self.tab = t; }
@@ -1169,21 +877,22 @@ impl eframe::App for MadnessLauncher {
                             }
 
                             if let Some(ty) = target_y {
-                                if self.nav_pill_y <= 1.0 { self.nav_pill_y = ty; }
+                                if self.nav_pill_y <= 1.0 || crate::ui_style::prefers_reduced_motion() { self.nav_pill_y = ty; }
                                 else if (ty - self.nav_pill_y).abs() > 0.5 { self.nav_pill_y += (ty - self.nav_pill_y) * 0.25; ui.ctx().request_repaint(); }
                                 else { self.nav_pill_y = ty; }
-                                if let Some((first_rect, _, _)) = item_rects.first() {
+                                if let Some((first_rect, _, _, _)) = item_rects.first() {
                                     let pill_rect = egui::Rect::from_min_size(egui::pos2(first_rect.min.x, self.nav_pill_y), egui::vec2(btn_w, 30.0));
                                     ui.painter().rect_filled(pill_rect, 7.0, egui::Color32::from_rgba_unmultiplied(theme_accent.r(), theme_accent.g(), theme_accent.b(), 38));
                                     ui.painter().rect_stroke(pill_rect, 7.0, egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(theme_accent.r(), theme_accent.g(), theme_accent.b(), 145)), egui::StrokeKind::Inside);
                                 }
                             }
 
-                            for (rect, label, selected) in item_rects {
+                            for (rect, label, selected, t) in item_rects {
                                 let txt_color = if selected { theme_accent } else { egui::Color32::from_rgb(210, 218, 232) };
                                 let align = if compact_nav { egui::Align2::CENTER_CENTER } else { egui::Align2::LEFT_CENTER };
-                                let pos = if compact_nav { rect.center() } else { egui::pos2(rect.min.x + 10.0, rect.center().y) };
-                                ui.painter().text(pos, align, label, egui::FontId::proportional(13.0), txt_color);
+                                let ic_pos = if compact_nav { rect.center() } else { egui::pos2(rect.min.x + 15.0, rect.center().y) };
+                                crate::icons::draw_nav_icon(ui.painter(), t, ic_pos, txt_color);
+                                if !compact_nav { ui.painter().text(egui::pos2(rect.min.x + 28.0, rect.center().y), align, label, egui::FontId::proportional(13.0), txt_color); }
                             }
                         });
                     });
@@ -1227,30 +936,60 @@ impl eframe::App for MadnessLauncher {
             Tab::Shaders => self.render_catalog(ui, "shader"),
             Tab::InstMods => self.render_inst_mods(ui),
             Tab::Graph => self.render_graph(ui),
-            Tab::Tools => self.render_tools(ui),
             Tab::Logs => self.render_logs_screen(ui),
-            Tab::UnofficialPorts => self.render_unofficial_ports(ui),
             Tab::Settings => self.render_settings(ui),
         });
         hud::render_hud_overlay(ui.ctx(), &self.hw_metrics, self.vfx.show_hw_hud, theme_accent, self.vfx.hw_hud_top);
+        let cur_season = self.vfx.season.resolve();
+        seasonal::paint_seasonal_garland(ui.ctx(), cur_season);
+        self.vfx.pet.react_to_status(&self.status, &mut self.vfx.diary);
+        self.vfx.pet.render(ui.ctx(), &self.audio, &self.vfx.snow.ledges, cur_season, &mut self.vfx.diary);
+        self.vfx.tater.on_status(&self.status);
+        self.vfx.tater.render(ui.ctx(), &self.audio, &self.vfx.snow.ledges, self.vfx.pet.pos);
+        self.vfx.coop.render_modal(ui.ctx(), theme_accent);
         if self.vfx.konami.check(ui.ctx()) {
-            self.vfx.weather.set_weather(weather::WeatherType::Rainbow);
+            self.vfx.weather.set_weather(weather::WeatherType::MeteorShower);
             self.vfx.orb_speed = 2.4;
         }
-        self.vfx.weather.update_and_paint(ui.ctx());
-        let cur_season = self.vfx.season.resolve(); seasonal::paint_seasonal_garland(ui.ctx(), cur_season); self.vfx.pet.react_to_status(&self.status, &mut self.vfx.diary); self.vfx.pet.render(ui.ctx(), &self.audio, &self.vfx.snow.ledges, cur_season, &mut self.vfx.diary); self.vfx.coop.render_modal(ui.ctx(), theme_accent);
-        self.vfx.paint_foreground_fx(ui.ctx());
+                        self.vfx.paint_foreground_fx(ui.ctx());
         side_player::render_side_player(ui.ctx(), &self.audio, &mut self.vfx.player_expanded, &mut self.vfx.vinyl, theme_accent);
-        let ac_i = self.vfx.accent();
-        self.vfx.icicles.update_and_paint(ui.ctx(), ac_i, &mut self.vfx.particles, &self.audio);
+        let _ac_i = self.vfx.accent();
+        self.onboarding.render(ui.ctx(), &mut self.tab);
         if self.vfx.custom_cursor { cursor_fx::paint_cursor(ui.ctx(), self.vfx.cursor_style, theme_accent, &mut self.vfx.cursor_trail); }
     }
 }
 
 pub fn build_lightning_icon() -> egui::IconData {
-    let size = 32usize;
+    let size = 64usize;
     let mut rgba = vec![0u8; size * size * 4];
-    for idx in (0..rgba.len()).step_by(4) { rgba[idx] = 24; rgba[idx + 1] = 28; rgba[idx + 2] = 36; rgba[idx + 3] = 255; }
+    let dist_seg = |px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32| -> f32 {
+        let (vx, vy, wx, wy) = (bx - ax, by - ay, px - ax, py - ay);
+        let t = ((wx * vx + wy * vy) / (vx * vx + vy * vy).max(1e-4)).clamp(0.0, 1.0);
+        (px - (ax + t * vx)).hypot(py - (ay + t * vy))
+    };
+    for y in 0..size {
+        for x in 0..size {
+            let (px, py) = (x as f32, y as f32);
+            let dx = (px - 31.5).abs() - 20.5;
+            let dy = (py - 31.5).abs() - 20.5;
+            let box_d = dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - 9.5;
+            if box_d > 0.6 { continue; }
+            let aa = (0.6 - box_d).clamp(0.0, 1.0);
+            let mut lum = 20.0 + (1.0 - py / 63.0) * 24.0;
+            if box_d > -1.4 { lum = 128.0 + (1.0 - py / 63.0) * 45.0; }
+            let d1 = dist_seg(px, py, 19.0, 45.0, 19.0, 19.0);
+            let d2 = dist_seg(px, py, 19.0, 19.0, 31.5, 33.0);
+            let d3 = dist_seg(px, py, 31.5, 33.0, 44.0, 19.0);
+            let d4 = dist_seg(px, py, 44.0, 19.0, 44.0, 45.0);
+            let d_base = dist_seg(px, py, 19.0, 45.0, 44.0, 45.0);
+            let md = d1.min(d2).min(d3).min(d4);
+            if d_base < 1.3 { lum = lum.max(115.0); }
+            if md < 2.1 { lum = 236.0 - (md / 2.1) * 35.0; }
+            let c = lum.clamp(0.0, 255.0) as u8;
+            let idx = (y * size + x) * 4;
+            rgba[idx] = c; rgba[idx + 1] = c; rgba[idx + 2] = c.saturating_add(3); rgba[idx + 3] = (aa * 255.0) as u8;
+        }
+    }
     egui::IconData { rgba, width: size as u32, height: size as u32 }
 }
 
@@ -1270,20 +1009,83 @@ pub fn ios_toggle(ui: &mut egui::Ui, on: &mut bool, label: impl Into<egui::Widge
 
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([960.0, 620.0]).with_icon(std::sync::Arc::new(build_lightning_icon())),
+        viewport: egui::ViewportBuilder::default()
+            .with_app_id("madness-launcher")
+            .with_inner_size([1440.0, 900.0])
+            .with_min_inner_size([1100.0, 700.0])
+            .with_resizable(true)
+            .with_icon(std::sync::Arc::new(build_lightning_icon())),
+        persist_window: true,
         ..Default::default()
     };
     eframe::run_native("Madness Launcher v2.1", options, Box::new(|cc| {
         egui_extras::install_image_loaders(&cc.egui_ctx);
+        let mut fonts = egui::FontDefinitions::default();
+        fonts.font_data.insert(
+            "jetbrains_mono".to_owned(),
+            std::sync::Arc::new(egui::FontData::from_static(include_bytes!("../assets/JetBrainsMono-Regular.ttf"))),
+        );
+        if let Some(fam) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
+            fam.insert(0, "jetbrains_mono".to_owned());
+        }
+        cc.egui_ctx.set_fonts(fonts);
         apply_madness_theme(&cc.egui_ctx);
         Ok(Box::new(MadnessLauncher::default()))
     }))
 }
 
+impl MadnessLauncher {
+    pub fn save_all_settings(&self) -> Result<(), String> {
+        let mvol = self.audio.state.lock().map(|s| s.volume).unwrap_or(0.45);
+        let cm = self.vfx.custom_mono_color;
+        let mut c_multi = [[0u8; 4]; 5];
+        for i in 0..5 {
+            let c = self.vfx.custom_multi_colors[i];
+            c_multi[i] = [c.r(), c.g(), c.b(), c.a()];
+        }
+        let sel_id = self.active_instance().map(|i| i.id).unwrap_or_else(|| self.saved_selected_instance_id.clone());
+        let cfg = config::LauncherConfig {
+            allow_unofficial_ports: self.allow_unofficial_ports,
+            ram_gb: self.ram_gb,
+            nvidia_offload: self.nvidia_offload,
+            java_path: self.java_path.clone(),
+            jvm_dir: self.jvm_dir.clone(),
+            proxy_url: self.proxy_url.clone(),
+            ms_client_id: self.ms_client_id.clone(),
+            default_offline_nick: self.offline_input.clone(),
+            api_host: self.api_host.clone(),
+            github_token: self.github_token.clone(),
+            selected_instance_id: sel_id,
+            theme_idx: vfx::MadnessThemeId::ALL.iter().position(|&x| x == self.vfx.theme_id).unwrap_or(0),
+            theme_mode: self.vfx.theme_mode,
+            mono_theme_idx: self.vfx.mono_theme_idx,
+            custom_mono_color: [cm.r(), cm.g(), cm.b(), cm.a()],
+            custom_multi_colors: c_multi,
+            multi_palette_idx: self.vfx.multi_palette_idx,
+            weather_idx: self.vfx.weather.target.to_idx(),
+            ui_skin_idx: ui_skins::UiSkin::ALL.iter().position(|&x| x == self.vfx.ui_skin).unwrap_or(0),
+            season_idx: seasonal::SeasonEvent::ALL.iter().position(|&x| x == self.vfx.season).unwrap_or(0),
+            wallpaper_path: self.vfx.wallpaper_path.clone(),
+            music_vol: mvol,
+            show_orbs: self.vfx.show_orbs,
+            show_grid: self.vfx.show_grid,
+            show_particles: self.vfx.show_particles,
+            orb_speed: self.vfx.orb_speed,
+            snow_active: self.vfx.snow.active,
+            snow_intensity: self.vfx.snow.intensity,
+        };
+        cfg.save()
+    }
+}
 
-============================================================
-=== FILE: src/mod_updater.rs ===
-============================================================
+impl Drop for MadnessLauncher {
+    fn drop(&mut self) {
+        let _ = self.save_all_settings();
+    }
+}
+
+
+// ==================== FILE: src/mod_updater.rs ====================
 use crate::api::client;
 use crate::instances::Instance;
 use crate::mod_versions::{load_manifest, save_manifest, InstalledModMeta, RemoteModVersion};
@@ -1465,9 +1267,7 @@ pub fn spawn_apply_all_updates(
 }
 
 
-============================================================
-=== FILE: src/mod_versions.rs ===
-============================================================
+// ==================== FILE: src/mod_versions.rs ====================
 use crate::api::{client, ModLoader};
 use crate::instances::Instance;
 use serde::{Deserialize, Serialize};
@@ -1628,9 +1428,7 @@ pub fn install_specific_version(
 }
 
 
-============================================================
-=== FILE: src/mrpack.rs ===
-============================================================
+// ==================== FILE: src/mrpack.rs ====================
 static PACK_INSTALL_LOCK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 use crate::api::{client, download_client_by_id, install_fabric_profile, ModLoader, ModProject};
@@ -1784,6 +1582,9 @@ fn run_install(
         fabric_version: fab_req.clone(),
         ram_gb: None,
         jvm_args: String::new(),
+        gc_mode: Default::default(),
+        use_patched_core: false,
+        enable_profiler: false,
     };
     inst.save()?;
     let inst_dir = inst.dir();
@@ -1928,9 +1729,7 @@ fn run_install(
 }
 
 
-============================================================
-=== FILE: src/mrpack_export.rs ===
-============================================================
+// ==================== FILE: src/mrpack_export.rs ====================
 use crate::api::base_dir;
 use crate::instances::Instance;
 use crate::mod_versions::load_manifest;
@@ -2071,9 +1870,7 @@ fn add_dir_to_zip(zip: &mut ZipWriter<File>, dir: &Path, prefix: &str, opts: Sim
 }
 
 
-============================================================
-=== FILE: src/neoforge.rs ===
-============================================================
+// ==================== FILE: src/neoforge.rs ====================
 use crate::api::{base_dir, client};
 use serde::Deserialize;
 use serde_json::Value;

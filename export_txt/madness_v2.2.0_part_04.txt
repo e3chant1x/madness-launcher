@@ -1,0 +1,1382 @@
+
+// ==================== FILE: src/onboarding.rs ====================
+use crate::Tab;
+use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+pub struct OnboardingTour {
+    pub active: bool,
+    pub welcome: bool,
+    pub step: usize,
+    pub step_started: f64,
+    pub skip_typing: bool,
+    pub nav_rects: HashMap<Tab, Rect>,
+}
+
+impl Default for OnboardingTour {
+    fn default() -> Self {
+        let done = Self::marker_path().exists();
+        Self { active: !done, welcome: true, step: 0, step_started: 0.0, skip_typing: false, nav_rects: HashMap::new() }
+    }
+}
+
+impl OnboardingTour {
+    fn marker_path() -> PathBuf {
+        PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into())).join(".config/madness-launcher/.onboarded")
+    }
+
+    fn finish(&mut self) {
+        self.active = false;
+        let p = Self::marker_path();
+        if let Some(par) = p.parent() { let _ = std::fs::create_dir_all(par); }
+        let _ = std::fs::write(p, "1");
+    }
+
+    pub fn render(&mut self, ctx: &egui::Context, current_tab: &mut Tab) {
+        if !self.active { return; }
+        let scr = ctx.input(|i| i.viewport_rect());
+        let now = ctx.input(|i| i.time);
+        let veil = Color32::from_rgba_unmultiplied(232, 236, 244, 148);
+        let card_bg = Color32::from_rgba_unmultiplied(246, 248, 252, 250);
+        let dark = Color32::from_rgb(18, 21, 27);
+        let body_col = Color32::from_rgb(42, 47, 58);
+        let muted = Color32::from_rgb(112, 120, 136);
+
+        let steps: [(Tab, &str, &str); 4] = [
+            (Tab::QuickLaunch, "Вкладка «Играть»", "Здесь ты запускаешь игру: выбираешь мир или сервер и жмёшь «Играть». Кнопки подстраиваются под выбранную тему."),
+            (Tab::Instances, "Вкладка «Сборки»", "Твои сборки. Можно создать новую, выбрать загрузчик и версию Minecraft, а потом настроить моды."),
+            (Tab::Mods, "Каталог модов", "Здесь ищешь моды и ресурспаки для выбранной сборки. Совместимость по версии и загрузчику проверяется автоматически."),
+            (Tab::Settings, "Настройки", "Темы, звук, граф зависимостей и прочее. Всё можно поменять под себя."),
+        ];
+
+        egui::Area::new(egui::Id::unique("onboarding_tour_overlay"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(scr.min)
+            .show(ctx, |ui| {
+                let p = ui.painter();
+                if self.welcome {
+                    p.rect_filled(scr, 0.0, veil);
+                    let w_rect = Rect::from_center_size(scr.center(), Vec2::new(430.0, 195.0));
+                    p.rect(w_rect, CornerRadius::same(20), card_bg, Stroke::new(1.0, Color32::WHITE), StrokeKind::Inside);
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(w_rect.shrink(24.0)), |ui| {
+                        ui.label(egui::RichText::new("Добро пожаловать в Madness Launcher").size(18.0).strong().color(dark));
+                        ui.add_space(10.0);
+                        ui.label(egui::RichText::new("Короткий тур по основным разделам: запуск игры, сборки, каталог модов и настройки. Займёт меньше минуты.").size(13.0).color(body_col));
+                        ui.add_space(18.0);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let start_b = egui::Button::new(egui::RichText::new("Начать").strong().size(12.0).color(Color32::WHITE))
+                                .fill(dark).corner_radius(CornerRadius::same(255)).min_size(Vec2::new(92.0, 30.0));
+                            if ui.add(start_b).clicked() {
+                                self.welcome = false;
+                                self.step = 0;
+                                self.step_started = now;
+                                self.skip_typing = false;
+                                *current_tab = steps[0].0;
+                            }
+                            let skip_b = egui::Button::new(egui::RichText::new("Пропустить").size(12.0).color(muted))
+                                .fill(Color32::TRANSPARENT).stroke(Stroke::NONE).min_size(Vec2::new(88.0, 30.0));
+                            if ui.add(skip_b).clicked() { self.finish(); }
+                        });
+                    });
+                    return;
+                }
+
+                let (t_tab, title, full_text) = steps[self.step];
+                *current_tab = t_tab;
+                let cut = self.nav_rects.get(&t_tab).copied()
+                    .unwrap_or_else(|| Rect::from_min_size(Pos2::new(scr.left() + 10.0, scr.top() + 80.0), Vec2::new(176.0, 30.0)))
+                    .expand(10.0);
+
+                p.rect_filled(Rect::from_min_max(scr.min, Pos2::new(scr.right(), cut.top().max(scr.top()))), 0.0, veil);
+                p.rect_filled(Rect::from_min_max(Pos2::new(scr.left(), cut.bottom().min(scr.bottom())), scr.max), 0.0, veil);
+                p.rect_filled(Rect::from_min_max(Pos2::new(scr.left(), cut.top()), Pos2::new(cut.left().max(scr.left()), cut.bottom())), 0.0, veil);
+                p.rect_filled(Rect::from_min_max(Pos2::new(cut.right().min(scr.right()), cut.top()), Pos2::new(scr.right(), cut.bottom())), 0.0, veil);
+
+                p.rect_stroke(cut.expand(6.0), CornerRadius::same(24), Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 80)), StrokeKind::Outside);
+                p.rect_stroke(cut, CornerRadius::same(18), Stroke::new(1.5, Color32::WHITE), StrokeKind::Inside);
+
+                let c_pos = Pos2::new((cut.right() + 20.0).min(scr.right() - 375.0), cut.top().clamp(scr.top() + 54.0, scr.bottom() - 235.0));
+                let c_rect = Rect::from_min_size(c_pos, Vec2::new(355.0, 215.0));
+                p.rect(c_rect, CornerRadius::same(18), card_bg, Stroke::new(1.0, Color32::WHITE), StrokeKind::Inside);
+
+                let chars_total = full_text.chars().count();
+                let typed = if self.skip_typing || crate::ui_style::prefers_reduced_motion() {
+                    chars_total
+                } else {
+                    (((now - self.step_started).max(0.0) * 55.0) as usize).min(chars_total)
+                };
+                if typed < chars_total { ctx.request_repaint(); }
+                let shown_text: String = full_text.chars().take(typed).collect();
+
+                ui.scope_builder(egui::UiBuilder::new().max_rect(c_rect.shrink(18.0)), |ui| {
+                    ui.label(egui::RichText::new(format!("ШАГ {} ИЗ {}", self.step + 1, steps.len())).size(10.0).monospace().color(muted));
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new(title).size(16.0).strong().color(dark));
+                    ui.add_space(8.0);
+                    ui.allocate_ui(Vec2::new(ui.available_width(), 68.0), |ui| {
+                        ui.label(egui::RichText::new(shown_text).size(12.5).color(body_col));
+                    });
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        for i in 0..steps.len() {
+                            let (dr, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
+                            let col = if i == self.step { dark } else { Color32::from_rgba_unmultiplied(18, 21, 27, 55) };
+                            ui.painter().circle_filled(dr.center(), if i == self.step { 3.5 } else { 2.8 }, col);
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let next_lbl = if self.step + 1 == steps.len() { "Завершить" } else { "Продолжить" };
+                            let nb = egui::Button::new(egui::RichText::new(next_lbl).strong().size(11.5).color(Color32::WHITE))
+                                .fill(dark).corner_radius(CornerRadius::same(255)).min_size(Vec2::new(96.0, 28.0));
+                            if ui.add(nb).clicked() {
+                                if typed < chars_total { self.skip_typing = true; }
+                                else if self.step + 1 < steps.len() {
+                                    self.step += 1; self.step_started = now; self.skip_typing = false;
+                                } else { self.finish(); }
+                            }
+                            let sb = egui::Button::new(egui::RichText::new("Пропустить").size(11.5).color(muted))
+                                .fill(Color32::TRANSPARENT).stroke(Stroke::NONE).min_size(Vec2::new(78.0, 28.0));
+                            if ui.add(sb).clicked() { self.finish(); }
+                            if self.step > 0 {
+                                let bb = egui::Button::new(egui::RichText::new("Назад").size(11.5).color(body_col))
+                                    .fill(Color32::from_rgba_unmultiplied(18, 21, 27, 14)).corner_radius(CornerRadius::same(255)).min_size(Vec2::new(62.0, 28.0));
+                                if ui.add(bb).clicked() { self.step -= 1; self.step_started = now; self.skip_typing = false; }
+                            }
+                        });
+                    });
+                });
+            });
+    }
+}
+
+
+// ==================== FILE: src/panorama.rs ====================
+use crate::icons::IconCache;
+use crate::instances::Instance;
+use crate::vfx::VfxEngine;
+use eframe::egui::{self, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::net::{TcpStream, ToSocketAddrs};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SavedServer {
+    pub name: String,
+    pub ip: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct SavedWorld {
+    pub folder_name: String,
+    pub icon_path: PathBuf,
+}
+
+#[derive(Deserialize)]
+struct MojangNewsFeed {
+    entries: Vec<MojangNewsEntry>,
+}
+
+#[derive(Deserialize, Clone)]
+struct MojangNewsEntry {
+    #[serde(rename = "playPageImage")]
+    play_page_image: Option<MojangNewsImage>,
+    #[serde(rename = "newsPageImage")]
+    news_page_image: Option<MojangNewsImage>,
+}
+
+#[derive(Deserialize, Clone)]
+struct MojangNewsImage {
+    url: String,
+}
+
+pub struct PanoramaState {
+    pub cached_inst_id: String,
+    pub screenshots: Vec<PathBuf>,
+    pub mojang_banners: Arc<Mutex<HashMap<String, PathBuf>>>,
+    pub banners_started: bool,
+    pub servers: Vec<SavedServer>,
+    pub worlds: Vec<SavedWorld>,
+    pub pings: Arc<Mutex<HashMap<String, Result<u128, ()>>>>,
+    pub last_ping_at: Option<Instant>,
+    pub adding_server: bool,
+    pub new_srv_name: String,
+    pub new_srv_ip: String,
+    pub carousel_offset: f32,
+    pub launch_fade: f32,
+    pub last_idx: usize,
+    pub promo_cards: Arc<Mutex<Vec<PathBuf>>>,
+    pub promo_started: bool,
+}
+
+impl Default for PanoramaState {
+    fn default() -> Self {
+        Self {
+            cached_inst_id: String::new(),
+            screenshots: Vec::new(),
+            mojang_banners: Arc::new(Mutex::new(HashMap::new())),
+            banners_started: false,
+            servers: Vec::new(),
+            worlds: Vec::new(),
+            pings: Arc::new(Mutex::new(HashMap::new())),
+            last_ping_at: None,
+            adding_server: false,
+            new_srv_name: String::new(),
+            new_srv_ip: String::new(),
+            carousel_offset: 0.0,
+            launch_fade: 0.0,
+            last_idx: usize::MAX,
+            promo_cards: Arc::new(Mutex::new(Vec::new())),
+            promo_started: false,
+        }
+    }
+}
+fn wiki_slug_for_version(ver: &str) -> &'static str {
+    let v = ver.trim();
+    if v.starts_with("26.4") { "Deep_Freeze" }
+    else if v.starts_with("26.3") { "Wilderness_Bound" }
+    else if v.starts_with("26.2") { "Chaos_Cubed" }
+    else if v.starts_with("26.1") { "Tiny_Takeover" }
+    else if v.starts_with("1.21.11") { "Mounts_of_Mayhem" }
+    else if v.starts_with("1.21.9") || v.starts_with("1.21.10") { "The_Copper_Age" }
+    else if v.starts_with("1.21.6") || v.starts_with("1.21.7") || v.starts_with("1.21.8") { "Chase_the_Skies" }
+    else if v.starts_with("1.21.5") { "Spring_to_Life" }
+    else if v.starts_with("1.21.4") { "The_Garden_Awakens" }
+    else if v.starts_with("1.21.2") || v.starts_with("1.21.3") { "Bundles_of_Bravery" }
+    else if v.starts_with("1.21") { "Tricky_Trials" }
+    else if v.starts_with("1.20") { "Trails_&_Tales" }
+    else if v.starts_with("1.19") { "The_Wild_Update" }
+    else if v.starts_with("1.18") { "Caves_&_Cliffs:_Part_II" }
+    else if v.starts_with("1.17") { "Caves_&_Cliffs:_Part_I" }
+    else if v.starts_with("1.16") { "Nether_Update" }
+    else { "Deep_Freeze" }
+}
+
+fn spawn_fetch_mojang_banners(out: Arc<Mutex<HashMap<String, PathBuf>>>, target_ver: String, proxy_url: String) {
+    static IN_FLIGHT: std::sync::OnceLock<Mutex<std::collections::HashSet<String>>> = std::sync::OnceLock::new();
+    let slug = wiki_slug_for_version(&target_ver).to_owned();
+
+    let lock = IN_FLIGHT.get_or_init(|| Mutex::new(std::collections::HashSet::new()));
+    if let Ok(mut set) = lock.lock() {
+        if !set.insert(slug.clone()) { return; }
+    }
+
+    std::thread::spawn(move || {
+        let _guard = scopeguard_cleanup(&slug, lock);
+        let cache_dir = crate::api::base_dir().join("cache").join("wiki_update_banners");
+        let _ = std::fs::create_dir_all(&cache_dir);
+
+        if let Ok(entries) = std::fs::read_dir(&cache_dir) {
+            let mut map = HashMap::new();
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.is_file() {
+                    if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                        map.insert(stem.to_owned(), p);
+                    }
+                }
+            }
+            if !map.is_empty() {
+                if let Ok(mut g) = out.lock() { g.extend(map); }
+            }
+        }
+
+        let safe_stem = slug.replace(':', "_");
+        if out.lock().map(|g| g.contains_key(&safe_stem)).unwrap_or(false) {
+            return;
+        }
+
+        let Ok(client) = crate::api::client(&proxy_url) else { return };
+        let enc_title = slug.replace('&', "%26").replace(':', "%3A");
+        let req_url = format!(
+            concat!("https://", "minecraft", ".wiki/api.php?action=query&titles={}&prop=pageimages&piprop=original&format=json"),
+            enc_title
+        );
+        let Ok(resp) = client.get(&req_url)
+            .header("User-Agent", "MadnessLauncher/2.2 (contact: local)")
+            .send()
+        else { return };
+        let Ok(val) = resp.json::<serde_json::Value>() else { return };
+
+        let img_url = val["query"]["pages"]
+            .as_object()
+            .and_then(|pages| pages.values().next())
+            .and_then(|page| page["original"]["source"].as_str())
+            .map(str::to_owned);
+
+        if let Some(url) = img_url {
+            let ext = url.split('?').next().unwrap_or(&url).rsplit('.').next().filter(|e| e.len() <= 4).unwrap_or("jpg");
+            let dest = cache_dir.join(format!("{}.{}", safe_stem, ext));
+            if let Ok(img_resp) = client.get(&url).header("User-Agent", "MadnessLauncher/2.2 (contact: local)").send() {
+                if let Ok(bytes) = img_resp.bytes() {
+                    if std::fs::write(&dest, &bytes).is_ok() {
+                        if let Ok(mut g) = out.lock() { g.insert(safe_stem, dest); }
+                    }
+                }
+            }
+        }
+    });
+}
+
+struct FlightGuard<'a>(&'a Mutex<std::collections::HashSet<String>>, String);
+impl Drop for FlightGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut set) = self.0.lock() { set.remove(&self.1); }
+    }
+}
+fn scopeguard_cleanup<'a>(slug: &str, lock: &'a Mutex<std::collections::HashSet<String>>) -> FlightGuard<'a> {
+    FlightGuard(lock, slug.to_owned())
+}
+
+fn parse_nbt_servers(data: &[u8]) -> Vec<SavedServer> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i + 6 < data.len() {
+        if data[i] == 0x08 && i + 3 < data.len() {
+            let nlen = u16::from_be_bytes([data[i + 1], data[i + 2]]) as usize;
+            if i + 3 + nlen + 2 <= data.len() {
+                let key = &data[i + 3..i + 3 + nlen];
+                let vlen = u16::from_be_bytes([data[i + 3 + nlen], data[i + 4 + nlen]]) as usize;
+                let vstart = i + 5 + nlen;
+                if vstart + vlen <= data.len() {
+                    let val = String::from_utf8_lossy(&data[vstart..vstart + vlen]).into_owned();
+                    if key == b"ip" {
+                        out.push(SavedServer { name: val.clone(), ip: val });
+                    } else if key == b"name" {
+                        if let Some(last) = out.last_mut() {
+                            if last.name == last.ip { last.name = val; }
+                        }
+                    }
+                    i = vstart + vlen;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+impl PanoramaState {
+    pub fn ensure_data(&mut self, inst: &Instance, proxy_url: &str) {
+        if !self.promo_started {
+            self.promo_started = true;
+            spawn_fetch_wiki_promo_cards(Arc::clone(&self.promo_cards), proxy_url.to_owned());
+        }
+        if !self.banners_started || self.cached_inst_id != inst.id {
+            self.banners_started = true;
+            spawn_fetch_mojang_banners(Arc::clone(&self.mojang_banners), inst.mc_version.clone(), proxy_url.to_owned());
+        }
+        if self.cached_inst_id != inst.id {
+            self.cached_inst_id = inst.id.clone();
+            self.screenshots.clear();
+            self.servers.clear();
+            self.worlds.clear();
+            self.last_ping_at = None;
+
+            if let Ok(entries) = std::fs::read_dir(inst.dir().join("screenshots")) {
+                let mut files: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| {
+                    p.extension().and_then(|s| s.to_str())
+                        .map(|ext| matches!(ext.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg"))
+                        .unwrap_or(false)
+                }).collect();
+                files.sort();
+                self.screenshots = files.into_iter().rev().take(3).collect();
+            }
+
+            if let Ok(bytes) = std::fs::read(inst.dir().join("servers.dat")) {
+                self.servers.extend(parse_nbt_servers(&bytes));
+            }
+            if let Ok(raw) = std::fs::read_to_string(inst.dir().join("madness_servers.json")) {
+                if let Ok(list) = serde_json::from_str::<Vec<SavedServer>>(&raw) {
+                    for s in list {
+                        if !self.servers.iter().any(|x| x.ip == s.ip) { self.servers.push(s); }
+                    }
+                }
+            }
+
+            if let Ok(entries) = std::fs::read_dir(inst.dir().join("saves")) {
+                for e in entries.flatten() {
+                    let p = e.path();
+                    if p.is_dir() && p.join("level.dat").is_file() {
+                        let folder_name = e.file_name().to_string_lossy().into_owned();
+                        self.worlds.push(SavedWorld { icon_path: p.join("icon.png"), folder_name });
+                    }
+                }
+            }
+        }
+
+        let need_ping = self.last_ping_at.map(|t| t.elapsed() > Duration::from_secs(12)).unwrap_or(true);
+        if need_ping && !self.servers.is_empty() {
+            self.last_ping_at = Some(Instant::now());
+            let ips: Vec<String> = self.servers.iter().map(|s| s.ip.clone()).collect();
+            let pings_arc = Arc::clone(&self.pings);
+            std::thread::spawn(move || {
+                for ip in ips {
+                    let addr_str = if ip.contains(':') { ip.clone() } else { format!("{}:25565", ip) };
+                    let res = if let Ok(mut addrs) = addr_str.to_socket_addrs() {
+                        if let Some(sa) = addrs.next() {
+                            let t0 = Instant::now();
+                            match TcpStream::connect_timeout(&sa, Duration::from_millis(1200)) {
+                                Ok(_) => Ok(t0.elapsed().as_millis().max(1)),
+                                Err(_) => Err(()),
+                            }
+                        } else { Err(()) }
+                    } else { Err(()) };
+                    if let Ok(mut map) = pings_arc.lock() { map.insert(ip, res); }
+                }
+            });
+        }
+    }
+
+    pub fn save_custom_servers(&self, inst_dir: &Path) {
+        let _ = std::fs::create_dir_all(inst_dir);
+        if let Ok(json) = serde_json::to_string_pretty(&self.servers) {
+            let _ = std::fs::write(inst_dir.join("madness_servers.json"), json);
+        }
+    }
+}
+
+pub enum PanoramaAction {
+    None,
+    Launch,
+    LaunchServer(String),
+    PrevInstance,
+    NextInstance,
+    OpenEditor,
+    CreateNew,
+    ToggleCorePatch,
+    ToggleProfiler,
+}
+
+/// Глобальный фикс затемнения: цвет зависит от текущей темы (не жесткий BLACK), без треугольников, с идеальным Rounding
+fn get_themed_panorama_tex(ctx: &egui::Context, path: &Path, accent: Color32) -> Option<egui::TextureHandle> {
+    let key = format!("themed_pano:{}:{:02x}{:02x}{:02x}", path.display(), accent.r(), accent.g(), accent.b());
+    let id = egui::Id::unique(&key);
+    if let Some(tex) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(id)) {
+        return Some(tex);
+    }
+    let img = image::open(path).ok()?.to_rgba8();
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    let max_c = accent.r().max(accent.g()).max(accent.b()) as f32;
+    let min_c = accent.r().min(accent.g()).min(accent.b()) as f32;
+    let sat = if max_c > 1.0 { (max_c - min_c) / max_c } else { 0.0 };
+    let tint_mix = (sat * 0.65).clamp(0.0, 0.60);
+    let (ar, ag, ab) = (accent.r() as f32 / 255.0, accent.g() as f32 / 255.0, accent.b() as f32 / 255.0);
+
+    let mut rgba = Vec::with_capacity(w * h * 4);
+    for px in img.pixels() {
+        let l = (0.299 * px[0] as f32 + 0.587 * px[1] as f32 + 0.114 * px[2] as f32) / 255.0;
+        let c_l = (l * l * (3.0 - 2.0 * l)).clamp(0.0, 1.0);
+        rgba.push(((c_l * (1.0 - tint_mix) + c_l * (0.18 + 0.82 * ar) * tint_mix) * 255.0) as u8);
+        rgba.push(((c_l * (1.0 - tint_mix) + c_l * (0.18 + 0.82 * ag) * tint_mix) * 255.0) as u8);
+        rgba.push(((c_l * (1.0 - tint_mix) + c_l * (0.18 + 0.82 * ab) * tint_mix) * 255.0) as u8);
+        rgba.push(px[3]);
+    }
+    let color_img = egui::ColorImage::from_rgba_unmultiplied([w, h], &rgba);
+    let tex = ctx.load_texture(key, color_img, egui::TextureOptions::LINEAR);
+    ctx.data_mut(|d| d.insert_temp(id, tex.clone()));
+    Some(tex)
+}
+
+fn draw_themed_banner_dim(ui: &mut egui::Ui, area: Rect, banner_path: Option<&Path>, _icons: &IconCache, accent: Color32) {
+    let theme_bg = ui.visuals().panel_fill;
+    let is_light = (theme_bg.r() as u16 + theme_bg.g() as u16 + theme_bg.b() as u16) > 380;
+    let dim_base = if is_light {
+        Color32::from_rgb(235, 239, 246)
+    } else {
+        Color32::from_rgb(theme_bg.r().max(13), theme_bg.g().max(16), theme_bg.b().max(24))
+    };
+
+    let banner_rect = area.shrink(6.0);
+    let radius = CornerRadius::same(18);
+
+    if let Some(path) = banner_path {
+        if let Some(tex) = get_themed_panorama_tex(ui.ctx(), path, accent) {
+            let ts = tex.resolution_vec2();
+            let img_aspect = ts.x / ts.y.max(1.0);
+            let box_aspect = banner_rect.width() / banner_rect.height().max(1.0);
+            let uv = if img_aspect > box_aspect {
+                let w = box_aspect / img_aspect;
+                let pad = (1.0 - w) * 0.5;
+                Rect::from_min_max(Pos2::new(pad, 0.0), Pos2::new(1.0 - pad, 1.0))
+            } else {
+                let h = img_aspect / box_aspect;
+                let pad = (1.0 - h) * 0.5;
+                Rect::from_min_max(Pos2::new(0.0, pad), Pos2::new(1.0, 1.0 - pad))
+            };
+            egui::Image::new(&tex)
+                .uv(uv)
+                .corner_radius(radius)
+                .tint(Color32::from_rgba_unmultiplied(255, 255, 255, if is_light { 195 } else { 235 }))
+                .paint_at(ui, banner_rect);
+        }
+    } else {
+        ui.painter().rect_filled(banner_rect, radius, Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 20));
+    }
+
+    let p = ui.painter();
+    let base_alpha = if is_light { 45.0 } else { 52.0 };
+    let max_alpha = 255.0_f32;
+
+    let top_h = (banner_rect.height() * 0.14).clamp(36.0, 80.0);
+    let bot_h = (banner_rect.height() * 0.85).clamp(340.0, 620.0);
+    let side_w = (banner_rect.width() * 0.12).clamp(48.0, 120.0);
+
+    // Непересекающиеся 2px-полосы без наложения на стыках -> абсолютно гладкий переход без полос
+    let step_px = 2.0_f32;
+    let rows = (banner_rect.height() / step_px).ceil() as usize;
+    for r_idx in 0..rows {
+        let y0 = banner_rect.top() + (r_idx as f32) * step_px;
+        let y1 = (y0 + step_px).min(banner_rect.bottom());
+        if y1 <= y0 { break; }
+        let yc = (y0 + y1) * 0.5;
+
+        let d_top = yc - banner_rect.top();
+        let d_bot = banner_rect.bottom() - yc;
+
+        let a_top = if d_top < top_h { (1.0 - d_top / top_h).powf(1.8) } else { 0.0 };
+        let a_bot = if d_bot < bot_h { (1.0 - d_bot / bot_h).powf(1.65) } else { 0.0 };
+        let v_factor = a_top.max(a_bot);
+        let alpha = (base_alpha + (max_alpha - base_alpha) * v_factor).round() as u8;
+
+        let strip = Rect::from_min_max(Pos2::new(banner_rect.left(), y0), Pos2::new(banner_rect.right(), y1));
+        p.rect_filled(strip, CornerRadius::ZERO, Color32::from_rgba_unmultiplied(dim_base.r(), dim_base.g(), dim_base.b(), alpha));
+    }
+
+    // Плавные 2px-полосы по левому и правому краям
+    let side_cols = (side_w / step_px).ceil() as usize;
+    for c_idx in 0..side_cols {
+        let x_off = (c_idx as f32) * step_px;
+        let t = 1.0 - ((x_off + step_px * 0.5) / side_w).clamp(0.0, 1.0);
+        let alpha = (235.0 * t.powf(1.8)).round() as u8;
+        if alpha == 0 { continue; }
+        let col = Color32::from_rgba_unmultiplied(dim_base.r(), dim_base.g(), dim_base.b(), alpha);
+        let left_s = Rect::from_min_max(Pos2::new(banner_rect.left() + x_off, banner_rect.top()), Pos2::new((banner_rect.left() + x_off + step_px).min(banner_rect.right()), banner_rect.bottom()));
+        let right_s = Rect::from_min_max(Pos2::new((banner_rect.right() - x_off - step_px).max(banner_rect.left()), banner_rect.top()), Pos2::new(banner_rect.right() - x_off, banner_rect.bottom()));
+        p.rect_filled(left_s, CornerRadius::ZERO, col);
+        p.rect_filled(right_s, CornerRadius::ZERO, col);
+    }
+
+    // Аккуратное скругление внешнего контура под цвет фона (убирает острые углы стрипов)
+    p.rect_stroke(
+        banner_rect.expand(4.0),
+        CornerRadius::same(22),
+        Stroke::new(10.0, dim_base),
+        StrokeKind::Inside,
+    );
+}
+
+fn ios_glass_panel(ui: &mut egui::Ui, ac: Color32, add_contents: impl FnOnce(&mut egui::Ui)) {
+    let skin = crate::ui_skins::UiSkin::from_ctx(ui.ctx());
+    let (fill, stroke) = skin.card_fill_and_stroke(ac, false);
+    let cr = CornerRadius::same(skin.card_radius());
+    egui::Frame::NONE
+        .fill(fill)
+        .stroke(stroke)
+        .corner_radius(cr)
+        .inner_margin(egui::Margin::same(14))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let r = ui.max_rect().expand(14.0);
+            skin.decorate_card(ui, r, ac);
+            add_contents(ui);
+        });
+}
+
+fn draw_quick_card_bg(ui: &mut egui::Ui, rect: Rect, hov_t: f32, ac: Color32) {
+    let bg = if hov_t > 0.01 {
+        crate::ui_style::themed_glass_fill(ac, 142, 0.11 + 0.07 * hov_t)
+    } else {
+        crate::ui_style::themed_glass_fill(ac, 102, 0.10)
+    };
+    let stroke_col = if hov_t > 0.05 {
+        Color32::from_rgba_unmultiplied(ac.r(), ac.g(), ac.b(), 190)
+    } else {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 30)
+    };
+    ui.painter().rect_filled(rect, CornerRadius::same(13), bg);
+    ui.painter().rect_stroke(rect, CornerRadius::same(13), Stroke::new(if hov_t > 0.2 { 1.4 } else { 1.0 }, stroke_col), StrokeKind::Inside);
+}
+
+
+fn spawn_fetch_wiki_promo_cards(out: Arc<Mutex<Vec<PathBuf>>>, proxy_url: String) {
+    std::thread::spawn(move || {
+        let cache_dir = crate::api::base_dir().join("cache").join("wiki_promo_cards");
+        let _ = std::fs::create_dir_all(&cache_dir);
+        let mut cached: Vec<PathBuf> = std::fs::read_dir(&cache_dir).into_iter().flatten().flatten()
+            .map(|e| e.path()).filter(|p| p.is_file()).collect();
+        cached.sort();
+        if !cached.is_empty() {
+            if let Ok(mut g) = out.lock() { *g = cached; }
+        }
+
+        let Ok(client) = crate::api::client(&proxy_url) else { return };
+        let req_url = concat!(
+            "https://", "minecraft", ".wiki/api.php",
+            "?action=query&generator=categorymembers&gcmtitle=Category:World_promo_art",
+            "&gcmtype=file&gcmlimit=18&prop=imageinfo&iiprop=url&format=json"
+        );
+        let Ok(resp) = client.get(req_url).header("User-Agent", "MadnessLauncher/2.2 (contact: local)").send() else { return };
+        let Ok(val) = resp.json::<serde_json::Value>() else { return };
+
+        let mut urls: Vec<String> = Vec::new();
+        if let Some(pages) = val["query"]["pages"].as_object() {
+            for page in pages.values() {
+                if let Some(u) = page["imageinfo"][0]["url"].as_str() {
+                    let low = u.to_lowercase();
+                    if low.ends_with(".jpg") || low.ends_with(".jpeg") || low.ends_with(".png") {
+                        urls.push(u.to_owned());
+                    }
+                }
+            }
+        }
+        urls.sort();
+
+        let mut fresh = Vec::new();
+        for (idx, url) in urls.into_iter().take(9).enumerate() {
+            let ext = url.split('?').next().unwrap_or(&url).rsplit('.').next().filter(|e| e.len() <= 4).unwrap_or("jpg");
+            let dest = cache_dir.join(format!("promo_{:02}.{}", idx, ext));
+            if !dest.exists() {
+                if let Ok(r) = client.get(&url).header("User-Agent", "MadnessLauncher/2.2 (contact: local)").send() {
+                    if let Ok(bytes) = r.bytes() {
+                        if bytes.len() > 4096 { let _ = std::fs::write(&dest, &bytes); }
+                    }
+                }
+            }
+            if dest.is_file() { fresh.push(dest); }
+        }
+        if !fresh.is_empty() {
+            if let Ok(mut g) = out.lock() { *g = fresh; }
+        }
+    });
+}
+
+pub fn render_panorama(
+    ui: &mut egui::Ui,
+    state: &mut PanoramaState,
+    instances: &[Instance],
+    selected_idx: usize,
+    is_busy: bool,
+    icons: &IconCache,
+    vfx: &mut VfxEngine,
+    proxy_url: &str,
+) -> PanoramaAction {
+    let mut action = PanoramaAction::None;
+    let accent = vfx.accent();
+    let green_play = accent;
+    let dt = ui.input(|i| i.stable_dt).clamp(0.001, 0.05);
+    let time = ui.input(|i| i.time) as f32;
+
+    if instances.is_empty() {
+        ui.centered_and_justified(|ui| {
+            crate::ui_style::card(ui, accent, |ui| {
+                ui.add_space(16.0);
+                ui.heading("Добро пожаловать в Madness Launcher");
+                ui.add_space(6.0);
+                ui.label("Создайте свою первую сборку, чтобы открыть интерактивную панораму.");
+                ui.add_space(12.0);
+                if crate::ui_style::accent_btn(ui, "+ Создать сборку", accent).clicked() { action = PanoramaAction::CreateNew; }
+                ui.add_space(16.0);
+            });
+        });
+        return action;
+    }
+
+    let idx = selected_idx.min(instances.len() - 1);
+    if state.last_idx != idx {
+        if state.last_idx != usize::MAX { state.carousel_offset = if idx > state.last_idx { 120.0 } else { -120.0 }; }
+        state.last_idx = idx;
+    }
+    state.carousel_offset *= (1.0 - dt * 11.0).max(0.0);
+    let target_fade = if is_busy { 1.0 } else { 0.0 };
+    state.launch_fade += (target_fade - state.launch_fade) * (dt * 7.0).min(1.0);
+    if state.carousel_offset.abs() > 0.4 || (state.launch_fade - target_fade).abs() > 0.01 || is_busy { ui.ctx().request_repaint(); }
+
+    let inst = &instances[idx];
+    state.ensure_data(inst, proxy_url);
+    let area = ui.available_rect_before_wrap();
+
+    let want_slug = wiki_slug_for_version(&inst.mc_version).replace(':', "_");
+    let banner_pick = state.mojang_banners.lock().ok().and_then(|g| g.get(&want_slug).cloned());
+    if banner_pick.is_none() { ui.ctx().request_repaint_after(Duration::from_millis(250)); }
+    draw_themed_banner_dim(ui, area, banner_pick.as_deref(), icons, accent);
+
+    let float_w = (area.width() - 48.0).clamp(480.0, 740.0);
+    let float_h = 104.0;
+    let float_rect = Rect::from_center_size(Pos2::new(area.center().x + state.carousel_offset * 0.45, area.bottom() - float_h * 0.5 - 18.0), Vec2::new(float_w, float_h));
+    let card_alpha = ((1.0 - state.launch_fade * 0.85) * 255.0) as u8;
+    let card_w = (float_w * 0.33).clamp(150.0, 220.0);
+    let card_h = (card_w * 0.56).clamp(84.0, 122.0);
+    let fan_top_y = float_rect.top() - card_h - 26.0;
+
+    for i in 0..3usize {
+        let rel = i as f32 - 1.0;
+        let arch_y = if i == 1 { -12.0 } else { 6.0 };
+        let base_center = Pos2::new(float_rect.center().x + rel * (card_w * 0.86) + state.carousel_offset, float_rect.top() - card_h * 0.5 - 12.0 + arch_y);
+        let hit_rect = Rect::from_center_size(base_center, Vec2::new(card_w, card_h));
+        let resp = ui.interact(hit_rect, ui.scope_id().with(("pano_card", i)), Sense::click());
+        let hov_t = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.14);
+        let draw_rect = Rect::from_center_size(base_center + Vec2::new(0.0, -8.0 * hov_t), Vec2::new(card_w, card_h) * (1.0 + 0.06 * hov_t));
+        vfx.snow.add_ledge(draw_rect);
+        let p = ui.painter();
+        let glass_a = ((card_alpha as f32) * 0.44) as u8;
+        p.rect_filled(draw_rect, 13.0, crate::ui_style::themed_glass_fill(accent, glass_a, 0.10));
+        if let Some(shot_path) = state.screenshots.get(i) {
+            if let Some((src, _)) = icons.local_icon_and_color(ui.ctx(), shot_path) {
+                egui::Image::new(src).corner_radius(11.0).tint(Color32::from_white_alpha(card_alpha)).paint_at(ui, draw_rect.shrink(2.0));
+            }
+        } else if let Some(promo_path) = state.promo_cards.lock().ok().and_then(|g| if g.is_empty() { None } else { Some(g[(i + state.last_idx.wrapping_add(0)) % g.len()].clone()) }) {
+            if let Some((src, _)) = icons.local_icon_and_color(ui.ctx(), &promo_path) {
+                egui::Image::new(src).corner_radius(11.0).tint(Color32::from_white_alpha(card_alpha)).paint_at(ui, draw_rect.shrink(2.0));
+            }
+            if resp.clicked() {
+                if let Ok(mut g) = state.promo_cards.lock() { if g.len() > 1 { g.rotate_left(1); } }
+            }
+        } else {
+            let titles = ["МИР СБОРКИ", "Шейдеры & VFX", "Скриншоты (F2)"];
+            p.text(draw_rect.center() - Vec2::new(0.0, 8.0), egui::Align2::CENTER_CENTER, titles[i], FontId::proportional(12.0), Color32::from_rgba_unmultiplied(215, 225, 240, card_alpha));
+            p.text(draw_rect.center() + Vec2::new(0.0, 10.0), egui::Align2::CENTER_CENTER, format!("MC {} • {}", inst.mc_version, inst.loader_name), FontId::monospace(10.0), Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), card_alpha));
+        }
+        let st_col = if hov_t > 0.05 { Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), card_alpha) } else { Color32::from_rgba_unmultiplied(255, 255, 255, ((card_alpha as f32) * 0.16) as u8) };
+        p.rect_stroke(draw_rect, 13.0, Stroke::new(1.1 + hov_t * 0.6, st_col), StrokeKind::Inside);
+    }
+    let split_w = (area.width() - 48.0).clamp(520.0, 960.0);
+    let split_h = (fan_top_y - area.top() - 24.0).clamp(130.0, 290.0);
+    let split_rect = Rect::from_min_size(Pos2::new(area.center().x - split_w * 0.5, area.top() + 14.0), Vec2::new(split_w, split_h));
+    let pings_snap = state.pings.lock().map(|g| g.clone()).unwrap_or_default();
+
+    ui.scope_builder(egui::UiBuilder::new().max_rect(split_rect), |ui| {
+        ui.columns(2, |cols| {
+            ios_glass_panel(&mut cols[0], accent, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("🌐 Сервера").size(15.0).strong());
+                    crate::ui_style::badge(ui, &format!("{}", state.servers.len()), accent);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if crate::ui_style::glass_btn(ui, if state.adding_server { "✖" } else { "+ IP" }, accent, 54.0).clicked() { state.adding_server = !state.adding_server; }
+                    });
+                });
+                if state.adding_server {
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.add_sized([110.0, 26.0], egui::TextEdit::singleline(&mut state.new_srv_name).hint_text("Имя"));
+                        ui.add_sized([145.0, 26.0], egui::TextEdit::singleline(&mut state.new_srv_ip).hint_text("ip:25565"));
+                        if crate::ui_style::accent_btn(ui, "OK", accent).clicked() && !state.new_srv_ip.trim().is_empty() {
+                            let ip = state.new_srv_ip.trim().to_owned();
+                            let name = if state.new_srv_name.trim().is_empty() { ip.clone() } else { state.new_srv_name.trim().to_owned() };
+                            state.servers.push(SavedServer { name, ip }); state.save_custom_servers(&inst.dir());
+                            state.new_srv_name.clear(); state.new_srv_ip.clear(); state.adding_server = false;
+                        }
+                    });
+                }
+                ui.add_space(8.0);
+                egui::ScrollArea::vertical().id_salt("play_servers_scroll").max_height((split_h - 62.0).max(60.0)).show(ui, |ui| {
+                    if state.servers.is_empty() { ui.label(egui::RichText::new("Нет сохранённых серверов").small().weak()); }
+                    for (si, srv) in state.servers.iter().enumerate() {
+                        let (card_r, card_resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 54.0), Sense::hover());
+                        let hov_t = ui.ctx().animate_bool_with_time(ui.scope_id().with(("srv_c", si)), card_resp.hovered(), 0.14);
+                        draw_quick_card_bg(ui, card_r, hov_t, accent);
+                        ui.scope_builder(egui::UiBuilder::new().max_rect(card_r.shrink2(Vec2::new(10.0, 7.0))), |ui| {
+                            ui.horizontal_centered(|ui| {
+                                let (ic_r, _) = ui.allocate_exact_size(Vec2::splat(38.0), Sense::hover());
+                                ui.painter().rect_filled(ic_r, 9.0, Color32::from_rgb(28, 35, 48));
+                                let ch = srv.name.chars().next().unwrap_or('S').to_uppercase().to_string();
+                                ui.painter().text(ic_r.center(), egui::Align2::CENTER_CENTER, ch, FontId::proportional(18.0), accent);
+                                ui.add_space(8.0);
+                                ui.vertical(|ui| {
+                                    ui.label(egui::RichText::new(&srv.name).strong().size(13.5).color(Color32::WHITE));
+                                    match pings_snap.get(&srv.ip) {
+                                        Some(Ok(ms)) => ui.colored_label(green_play, egui::RichText::new(format!("Пинг: {}ms", ms)).small()),
+                                        Some(Err(_)) => ui.colored_label(Color32::from_rgb(245, 95, 95), egui::RichText::new("Ошибка подключения").small()),
+                                        None => ui.label(egui::RichText::new("Проверка пинга...").small().weak()),
+                                    };
+                                });
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if ui.add_enabled_ui(!is_busy, |ui| crate::ui_style::accent_pill_btn(ui, "Играть", accent, Vec2::new(86.0, 30.0))).inner.clicked() { action = PanoramaAction::LaunchServer(srv.ip.clone()); }
+                                });
+                            });
+                        });
+                        ui.add_space(6.0);
+                    }
+                });
+            });
+            ios_glass_panel(&mut cols[1], accent, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Одиночные миры").size(15.0).strong());
+                    crate::ui_style::badge(ui, &format!("{}", state.worlds.len()), accent);
+                });
+                ui.add_space(8.0);
+                egui::ScrollArea::vertical().id_salt("play_worlds_scroll").max_height((split_h - 62.0).max(60.0)).show(ui, |ui| {
+                    if state.worlds.is_empty() { ui.label(egui::RichText::new("В этой сборке пока нет миров (saves/)").small().weak()); }
+                    for (wi, w) in state.worlds.iter().enumerate() {
+                        let (card_r, card_resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 54.0), Sense::hover());
+                        let hov_t = ui.ctx().animate_bool_with_time(ui.scope_id().with(("wld_c", wi)), card_resp.hovered(), 0.14);
+                        draw_quick_card_bg(ui, card_r, hov_t, accent);
+                        ui.scope_builder(egui::UiBuilder::new().max_rect(card_r.shrink2(Vec2::new(10.0, 7.0))), |ui| {
+                            ui.horizontal_centered(|ui| {
+                                let (ic_r, _) = ui.allocate_exact_size(Vec2::splat(38.0), Sense::hover());
+                                if let Some((src, _)) = icons.local_icon_and_color(ui.ctx(), &w.icon_path) {
+                                    egui::Image::new(src).corner_radius(9.0).paint_at(ui, ic_r);
+                                } else {
+                                    ui.painter().rect_filled(ic_r, 9.0, Color32::from_rgb(28, 35, 48));
+                                    let ch = w.folder_name.chars().next().unwrap_or('W').to_uppercase().to_string();
+                                    ui.painter().text(ic_r.center(), egui::Align2::CENTER_CENTER, ch, FontId::proportional(18.0), accent);
+                                }
+                                ui.add_space(8.0);
+                                ui.label(egui::RichText::new(&w.folder_name).strong().size(13.5).color(Color32::WHITE));
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if ui.add_enabled_ui(!is_busy, |ui| crate::ui_style::accent_pill_btn(ui, "Играть", accent, Vec2::new(86.0, 30.0))).inner.clicked() { action = PanoramaAction::LaunchServer(format!("world:{}", w.folder_name)); }
+                                });
+                            });
+                        });
+                        ui.add_space(6.0);
+                    }
+                });
+            });
+        });
+    });
+    vfx.snow.add_ledge(float_rect);
+    let pulse = if is_busy { 0.5 + 0.5 * (time * 5.0).sin() } else { 0.0 };
+    let p = ui.painter();
+    if is_busy {
+        p.rect_filled(float_rect.expand(4.0 + pulse * 4.0), 24.0, Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), (26.0 + pulse * 42.0) as u8));
+    }
+    p.rect_filled(float_rect, 22.0, crate::ui_style::themed_glass_fill(accent, 146, 0.11));
+    p.rect_stroke(float_rect, 22.0, Stroke::new(1.2, Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 85)), StrokeKind::Inside);
+    p.line_segment(
+        [Pos2::new(float_rect.left() + 20.0, float_rect.top() + 1.0), Pos2::new(float_rect.right() - 20.0, float_rect.top() + 1.0)],
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 58)),
+    );
+
+    let inner = float_rect.shrink2(Vec2::new(16.0, 12.0));
+    ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
+        ui.horizontal_centered(|ui| {
+            let icon_info = icons.local_icon_and_color(ui.ctx(), &inst.icon_path());
+            let dom_col = icon_info.as_ref().and_then(|(_, c)| *c).or(Some(accent));
+            let ch = inst.name.chars().next().unwrap_or('M').to_uppercase().to_string();
+            crate::vfx::glowing_icon(ui, vfx, icon_info.map(|(s, _)| s), &ch, 58.0, dom_col);
+            ui.add_space(10.0);
+            ui.vertical(|ui| {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if instances.len() > 1 {
+                        if crate::ui_style::glass_btn(ui, "◀", accent, 26.0).clicked() { action = PanoramaAction::PrevInstance; }
+                        if crate::ui_style::glass_btn(ui, "▶", accent, 26.0).clicked() { action = PanoramaAction::NextInstance; }
+                    }
+                    ui.label(egui::RichText::new(&inst.name).size(17.5).strong().color(Color32::WHITE));
+                });
+                let mods_cnt = crate::mod_versions::load_manifest(&inst.dir()).len();
+                ui.label(egui::RichText::new(format!("Minecraft {} • {} • Модов: {}", inst.mc_version, inst.loader_name, mods_cnt)).size(12.0).color(Color32::from_rgb(165, 180, 205)));
+                ui.horizontal(|ui| {
+                    if crate::ui_style::glass_btn(ui, "⚙ Настроить", accent, 94.0).clicked() { action = PanoramaAction::OpenEditor; }
+                    if crate::ui_style::glass_btn(ui, "+ Новая", accent, 76.0).clicked() { action = PanoramaAction::CreateNew; }
+                    let p_lbl = if inst.use_patched_core { "⚡ Патч: ВКЛ" } else { "📦 Патч: ВЫКЛ" };
+                    if crate::ui_style::glass_btn(ui, p_lbl, accent, 108.0).clicked() { action = PanoramaAction::ToggleCorePatch; }
+                    let j_lbl = if inst.enable_profiler { "🔬 JFR: ВКЛ" } else { "🔬 JFR: ВЫКЛ" };
+                    if crate::ui_style::glass_btn(ui, j_lbl, accent, 96.0).clicked() { action = PanoramaAction::ToggleProfiler; }
+                });
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let play_btn = egui::Button::new(egui::RichText::new(if is_busy { "ЗАПУСК..." } else { "▶  ИГРАТЬ" }).size(15.5).strong().color(Color32::from_rgb(10, 14, 20)))
+                    .min_size(Vec2::new(146.0, 48.0)).corner_radius(CornerRadius::same(16)).fill(accent);
+                if ui.add_enabled(!is_busy, play_btn).clicked() { action = PanoramaAction::Launch; }
+            });
+        });
+    });
+
+    action
+}
+
+
+// ==================== FILE: src/pet_and_extras.rs ====================
+use crate::audio::{AudioEngine, SfxEvent};
+use eframe::egui::{self, Color32, ColorImage, Key, Pos2, Rect, Sense, Stroke, TextureHandle, TextureOptions, Vec2};
+use std::path::Path;
+
+pub struct MascotPet {
+    pub pos: Pos2, pub vel: Vec2, pub dir: f32, pub walk_phase: f32,
+    pub happiness: f32, pub dragging: bool, pub hiss_timer: f32,
+    pub fuse_flash: f32, pub initialized: bool, pub fed_count: u32,
+}
+
+impl Default for MascotPet {
+    fn default() -> Self {
+        Self { pos: Pos2::new(280.0, 500.0), vel: Vec2::ZERO, dir: 1.0, walk_phase: 0.0, happiness: 0.85, dragging: false, hiss_timer: 0.0, fuse_flash: 0.0, initialized: false, fed_count: 0 }
+    }
+}
+
+impl MascotPet {
+    pub fn on_game_launched(&mut self) { self.happiness = (self.happiness + 0.35).min(1.0); self.vel.y = -320.0; }
+
+    pub fn render(&mut self, ctx: &egui::Context, audio: &AudioEngine, ledges: &[Rect]) {
+        let (dt, scr) = (ctx.input(|i| i.stable_dt).clamp(0.001, 0.05), ctx.input(|i| i.viewport_rect()));
+        let floor_y = scr.max.y - 32.0;
+        if !self.initialized && scr.width() > 300.0 { self.pos = Pos2::new(280.0, floor_y); self.initialized = true; }
+        self.happiness = (self.happiness - dt * 0.0012).max(0.2);
+
+        let hit = Rect::from_center_size(self.pos - Vec2::new(0.0, 48.0), Vec2::new(72.0, 96.0));
+        let resp = egui::Area::new(egui::Id::unique("creeper_2x")).fixed_pos(hit.min).show(ctx, |ui| ui.allocate_exact_size(hit.size(), Sense::click_and_drag())).inner.1;
+
+        if resp.dragged() {
+            self.dragging = true; self.pos += resp.drag_delta(); self.vel = resp.drag_delta() * 14.0;
+            self.fuse_flash = (self.fuse_flash + dt * 14.0).sin().abs(); self.hiss_timer -= dt;
+            if self.hiss_timer <= 0.0 { audio.play(SfxEvent::CreeperHiss); self.hiss_timer = 0.32; }
+            ctx.request_repaint();
+        } else {
+            if self.dragging { self.dragging = false; self.fuse_flash = 0.0; }
+            if resp.clicked() { self.happiness = (self.happiness + 0.25).min(1.0); self.vel.y = -300.0; self.fed_count += 1; audio.play(SfxEvent::CreeperHiss); }
+            let prev_y = self.pos.y; self.vel.y += 780.0 * dt; self.pos += self.vel * dt;
+            if self.pos.x < 215.0 { self.pos.x = 215.0; self.dir = 1.0; }
+            if self.pos.x > scr.max.x - 85.0 { self.pos.x = scr.max.x - 85.0; self.dir = -1.0; }
+
+            let mut on_ground = false;
+            if self.vel.y >= 0.0 {
+                for l in ledges {
+                    if l.width() >= 45.0 && self.pos.x >= l.left() + 8.0 && self.pos.x <= l.right() - 8.0 && prev_y <= l.top() + 6.0 && self.pos.y >= l.top() {
+                        self.pos.y = l.top(); self.vel.y = 0.0; on_ground = true; break;
+                    }
+                }
+            }
+            if !on_ground && self.pos.y >= floor_y { self.pos.y = floor_y; self.vel.y = 0.0; on_ground = true; }
+            if on_ground {
+                let spd = if self.happiness > 0.65 { 38.0 } else { 15.0 };
+                self.pos.x += self.dir * spd * dt; self.walk_phase += dt * spd * 0.25;
+                if self.happiness > 0.65 && ((ctx.input(|i| i.time) * 1.3).sin() > 0.994) { self.vel.y = -290.0; }
+            }
+            ctx.request_repaint();
+        }
+
+        let fg = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("creeper_draw")));
+        let c_main = if self.dragging { Color32::from_rgb((56.0 + 199.0 * self.fuse_flash) as u8, (181.0 + 74.0 * self.fuse_flash) as u8, (73.0 + 182.0 * self.fuse_flash) as u8) } else { Color32::from_rgb(56, 181, 73) };
+        let (c_dark, c_light, outline) = (Color32::from_rgb(38, 138, 52), Color32::from_rgb(86, 212, 102), Stroke::new(1.6, Color32::from_rgb(14, 22, 16)));
+        let (cx, by, swing) = (self.pos.x, self.pos.y, self.walk_phase.sin() * 7.5);
+
+        for (lx, sw, col) in [(cx - 16.0 + swing, -swing * 0.3, c_dark), (cx + 3.0 - swing, swing * 0.3, c_dark), (cx - 12.0 - swing, swing * 0.3, c_main), (cx + 6.0 + swing, -swing * 0.3, c_main)] {
+            let lr = Rect::from_min_size(Pos2::new(lx, by - 18.0 + sw.min(0.0)), Vec2::new(12.0, 18.0));
+            fg.rect_filled(lr, 2.0, col); fg.rect_stroke(lr, 2.0, outline, egui::StrokeKind::Inside);
+        }
+        let body_r = Rect::from_min_size(Pos2::new(cx - 14.0, by - 56.0), Vec2::new(28.0, 40.0));
+        fg.rect_filled(body_r, 3.0, c_main); fg.rect_filled(Rect::from_min_size(body_r.min + Vec2::new(4.0, 6.0), Vec2::new(8.0, 10.0)), 0.0, c_light); fg.rect_stroke(body_r, 3.0, outline, egui::StrokeKind::Inside);
+
+        let head_r = Rect::from_min_size(Pos2::new(cx - 21.0 + self.dir * 4.5, by - 94.0), Vec2::new(42.0, 40.0));
+        fg.rect_filled(head_r, 4.0, c_main); fg.rect_filled(Rect::from_min_size(head_r.min + Vec2::new(4.0, 4.0), Vec2::new(10.0, 8.0)), 0.0, c_light); fg.rect_stroke(head_r, 4.0, outline, egui::StrokeKind::Inside);
+
+        let (is_sad, is_happy) = (self.happiness <= 0.45 && !self.dragging, self.happiness > 0.7 && !self.dragging);
+        let eye_bounce = if is_happy { (self.walk_phase * 2.0).sin().abs() * -3.0 } else if is_sad { 3.0 } else { 0.0 };
+        let (face_x, eye_y, black, eye_h) = (head_r.left() + if self.dir > 0.0 { 9.0 } else { 4.0 }, head_r.top() + 9.0 + eye_bounce, Color32::from_rgb(14, 18, 15), if self.dragging || is_sad { 6.0 } else { 9.0 });
+        fg.rect_filled(Rect::from_min_size(Pos2::new(face_x, eye_y), Vec2::new(9.0, eye_h)), 0.0, black);
+        fg.rect_filled(Rect::from_min_size(Pos2::new(face_x + 19.0, eye_y), Vec2::new(9.0, eye_h)), 0.0, black);
+        if is_happy { fg.rect_filled(Rect::from_min_size(Pos2::new(face_x + 2.0, eye_y + 2.0), Vec2::new(3.0, 3.0)), 0.0, Color32::WHITE); fg.rect_filled(Rect::from_min_size(Pos2::new(face_x + 21.0, eye_y + 2.0), Vec2::new(3.0, 3.0)), 0.0, Color32::WHITE); }
+
+        let mouth_y = head_r.top() + 20.0;
+        fg.rect_filled(Rect::from_min_size(Pos2::new(face_x + 8.0, mouth_y), Vec2::new(12.0, 7.0)), 0.0, black);
+        fg.rect_filled(Rect::from_min_size(Pos2::new(face_x + 4.0, mouth_y + 5.0), Vec2::new(5.0, 10.0)), 0.0, black);
+        fg.rect_filled(Rect::from_min_size(Pos2::new(face_x + 19.0, mouth_y + 5.0), Vec2::new(5.0, 10.0)), 0.0, black);
+
+        if self.dragging { fg.text(Pos2::new(cx, head_r.top() - 10.0), egui::Align2::CENTER_BOTTOM, "💢 С-с-с! Отпусти!", egui::FontId::proportional(13.0), Color32::from_rgb(255, 95, 95)); }
+        else if is_sad { fg.text(Pos2::new(cx, head_r.top() - 8.0), egui::Align2::CENTER_BOTTOM, "😢 Хочу в катку...", egui::FontId::proportional(11.5), Color32::from_rgb(150, 210, 255)); }
+        else if resp.hovered() { fg.text(Pos2::new(cx, head_r.top() - 8.0), egui::Align2::CENTER_BOTTOM, "💚 Кликни покормить!", egui::FontId::proportional(11.5), Color32::from_rgb(120, 255, 140)); }
+    }
+}
+
+#[derive(Default)]
+pub struct KonamiDetector { seq: Vec<Key>, pub god_mode: bool }
+impl KonamiDetector {
+    pub fn check(&mut self, ctx: &egui::Context) -> bool {
+        let code = [Key::ArrowUp, Key::ArrowUp, Key::ArrowDown, Key::ArrowDown, Key::ArrowLeft, Key::ArrowRight, Key::ArrowLeft, Key::ArrowRight, Key::B, Key::A];
+        ctx.input(|i| { for ev in &i.events { if let egui::Event::Key { key, pressed: true, .. } = ev { self.seq.push(*key); if self.seq.len() > 10 { self.seq.remove(0); } if self.seq == code { self.god_mode = !self.god_mode; self.seq.clear(); } } } });
+        self.god_mode
+    }
+}
+
+#[derive(Default)]
+pub struct ParallaxWallpaper { pub tex: Option<TextureHandle>, pub loaded_path: String }
+impl ParallaxWallpaper {
+    pub fn load_if_needed(&mut self, ctx: &egui::Context, path_str: &str) {
+        let t = path_str.trim().trim_matches('"');
+        if t.is_empty() { self.tex = None; self.loaded_path.clear(); return; }
+        if self.loaded_path == t && self.tex.is_some() { return; }
+        self.loaded_path = t.to_owned();
+        if let Ok(img) = image::open(Path::new(t)) {
+            let r = img.resize(1920, 1080, image::imageops::FilterType::Triangle).to_rgba8();
+            self.tex = Some(ctx.load_texture("custom_bg_wallpaper", ColorImage::from_rgba_unmultiplied([r.width() as usize, r.height() as usize], r.as_raw()), TextureOptions::LINEAR));
+        }
+    }
+    pub fn paint(&self, ctx: &egui::Context, mouse_offset: Vec2) {
+        let Some(ref tex) = self.tex else { return; };
+        let scr = ctx.input(|i| i.viewport_rect());
+        let bg = ctx.layer_painter(egui::LayerId::background());
+        let shift = mouse_offset * 1.8;
+        bg.image(tex.id(), Rect::from_min_max(scr.min - Vec2::splat(18.0) + shift, scr.max + Vec2::splat(18.0) + shift), Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::from_rgba_unmultiplied(255, 255, 255, 115));
+    }
+}
+
+
+// ==================== FILE: src/pixel_sunset.rs ====================
+use eframe::egui::{self, Vec2};
+#[derive(Default)]
+pub struct PixelSunsetBg { pub enabled: bool }
+impl PixelSunsetBg {
+    pub fn update_and_paint(&mut self, _: &egui::Context, _: Vec2) {}
+}
+
+
+// ==================== FILE: src/profiler.rs ====================
+use eframe::egui::{self, Color32, CornerRadius};
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum GcMode {
+    #[default]
+    G1GC,
+    ZGC,
+    Shenandoah,
+}
+
+impl GcMode {
+    pub const ALL: [Self; 3] = [Self::G1GC, Self::ZGC, Self::Shenandoah];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::G1GC => "G1GC (Standard)",
+            Self::ZGC => "ZGC (Low Latency)",
+            Self::Shenandoah => "Shenandoah GC",
+        }
+    }
+
+    pub fn jvm_flags(self) -> &'static [&'static str] {
+        match self {
+            Self::G1GC => &[
+                "-XX:+UseG1GC",
+                "-XX:+UnlockExperimentalVMOptions",
+                "-XX:G1NewSizePercent=20",
+                "-XX:G1ReservePercent=20",
+                "-XX:MaxGCPauseMillis=50",
+                "-XX:G1HeapRegionSize=32M",
+            ],
+            Self::ZGC => &["-XX:+UseZGC", "-XX:+AlwaysPreTouch"],
+            Self::Shenandoah => &["-XX:+UseShenandoahGC", "-XX:+AlwaysPreTouch"],
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct BenchmarkRecord {
+    pub id: String,
+    pub timestamp: u64,
+    pub label: String,
+    pub patched: bool,
+    pub patched_classes: usize,
+    pub gc_mode: String,
+    pub gc_count: usize,
+    pub avg_pause_ms: f64,
+    pub p99_pause_ms: f64,
+    pub max_pause_ms: f64,
+    pub total_pause_ms: f64,
+    pub jfr_file: Option<String>,
+}
+
+pub fn load_benchmarks(inst_dir: &Path) -> Vec<BenchmarkRecord> {
+    fs::read_to_string(inst_dir.join("benchmarks.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_benchmarks(inst_dir: &Path, list: &[BenchmarkRecord]) {
+    if let Ok(json) = serde_json::to_string_pretty(list) {
+        let _ = fs::write(inst_dir.join("benchmarks.json"), json);
+    }
+}
+
+pub struct ActiveProfileSession {
+    pub run_id: String,
+    pub label: String,
+    pub patched: bool,
+    pub patched_classes: usize,
+    pub gc_mode: String,
+    pub gc_log_path: PathBuf,
+    pub jfr_path: PathBuf,
+}
+
+pub fn prepare_profile_session(
+    inst_dir: &Path,
+    label: &str,
+    patched: bool,
+    patched_classes: usize,
+    gc_mode: GcMode,
+) -> (ActiveProfileSession, Vec<String>) {
+    let prof_dir = inst_dir.join("profiles");
+    let _ = fs::create_dir_all(&prof_dir);
+    let ts = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let run_id = format!("run_{}", ts);
+    let gc_log_path = prof_dir.join(format!("{}_gc.log", run_id));
+    let jfr_path = prof_dir.join(format!("{}.jfr", run_id));
+    let flags = vec![
+        format!("-Xlog:gc*:file={}:time,uptime,level,tags", gc_log_path.display()),
+        format!("-XX:StartFlightRecording=filename={},settings=profile,dumponexit=true", jfr_path.display()),
+    ];
+    (ActiveProfileSession { run_id, label: label.to_owned(), patched, patched_classes, gc_mode: gc_mode.label().to_owned(), gc_log_path, jfr_path }, flags)
+}
+
+pub fn parse_gc_pauses_ms(gc_log_text: &str) -> Vec<f64> {
+    let mut pauses = Vec::new();
+    for line in gc_log_text.lines() {
+        if !line.contains("Pause") && !line.contains("pause") { continue; }
+        if let Some(last_tok) = line.split_whitespace().last() {
+            if let Some(num_str) = last_tok.strip_suffix("ms") {
+                if let Ok(val) = num_str.replace(',', ".").parse::<f64>() {
+                    if (0.0..60_000.0).contains(&val) {
+                        pauses.push(val);
+                    }
+                }
+            }
+        }
+    }
+    pauses
+}
+
+pub fn finalize_profile_session(inst_dir: &Path, session: &ActiveProfileSession) -> Option<BenchmarkRecord> {
+    let raw_gc = fs::read_to_string(&session.gc_log_path).ok()?;
+    let mut pauses = parse_gc_pauses_ms(&raw_gc);
+    pauses.sort_by(|a, b| a.total_cmp(b));
+
+    let count = pauses.len();
+    let total: f64 = pauses.iter().sum();
+    let avg = if count > 0 { total / count as f64 } else { 0.0 };
+    let max = pauses.last().copied().unwrap_or(0.0);
+    let p99 = if count > 0 {
+        let idx = (((count as f64) * 0.99).ceil() as usize).saturating_sub(1).min(count - 1);
+        pauses[idx]
+    } else {
+        0.0
+    };
+
+    let ts = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let rec = BenchmarkRecord {
+        id: session.run_id.clone(),
+        timestamp: ts,
+        label: session.label.clone(),
+        patched: session.patched,
+        patched_classes: session.patched_classes,
+        gc_mode: session.gc_mode.clone(),
+        gc_count: count,
+        avg_pause_ms: avg,
+        p99_pause_ms: p99,
+        max_pause_ms: max,
+        total_pause_ms: total,
+        jfr_file: session.jfr_path.is_file().then(|| session.jfr_path.to_string_lossy().into_owned()),
+    };
+
+    let mut all = load_benchmarks(inst_dir);
+    all.insert(0, rec.clone());
+    all.truncate(30);
+    save_benchmarks(inst_dir, &all);
+    Some(rec)
+}
+
+pub fn render_benchmark_panel(ui: &mut egui::Ui, inst_dir: Option<&Path>, ac: Color32, status_out: &mut String) {
+    egui::Frame::group(ui.style()).corner_radius(CornerRadius::same(10)).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.strong(egui::RichText::new("🔬 A/B Бенчмарк ядра и GC (JFR + -Xlog:gc*)").color(ac));
+            if let Some(dir) = inst_dir {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("📂 core_patch/classes").clicked() {
+                        let d = dir.join("core_patch").join("classes");
+                        let _ = fs::create_dir_all(&d);
+                        let _ = open::that(d);
+                    }
+                    if ui.small_button("🗑 Сброс").clicked() {
+                        let _ = fs::remove_file(dir.join("benchmarks.json"));
+                        *status_out = "История замеров очищена.".to_owned();
+                    }
+                });
+            }
+        });
+
+        let Some(dir) = inst_dir else {
+            ui.label(egui::RichText::new("Выберите активную сборку во вкладке «Играть».").weak());
+            return;
+        };
+        let records = load_benchmarks(dir);
+        if records.is_empty() {
+            ui.label(egui::RichText::new("Замеров нет. Включите «JFR + GC профилирование» в настройках сборки и запустите игру.").small().weak());
+            return;
+        }
+        ui.add_space(4.0);
+        egui::ScrollArea::vertical().max_height(155.0).show(ui, |ui| {
+            for r in &records {
+                egui::Frame::NONE.fill(Color32::from_rgba_unmultiplied(20, 25, 36, 220)).corner_radius(CornerRadius::same(7)).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let tag = if r.patched {
+                            egui::RichText::new(format!("⚡ PATCH ({} cl)", r.patched_classes)).strong().color(ac)
+                        } else {
+                            egui::RichText::new("📦 VANILLA").strong().color(Color32::from_rgb(175, 190, 210))
+                        };
+                        ui.label(tag);
+                        ui.separator();
+                        ui.label(egui::RichText::new(&r.gc_mode).monospace().small());
+                        ui.separator();
+                        ui.label(egui::RichText::new(format!("GC: {} | Avg: {:.2}ms | P99: {:.2}ms | Max: {:.2}ms", r.gc_count, r.avg_pause_ms, r.p99_pause_ms, r.max_pause_ms)).monospace().small().color(if r.max_pause_ms > 25.0 { Color32::from_rgb(255, 110, 110) } else { Color32::from_rgb(130, 245, 175) }));
+                        if let Some(ref jfr) = r.jfr_file {
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.small_button("📊 JFR Summary").clicked() {
+                                    if let Ok(out) = Command::new("jfr").args(["summary", jfr]).output() {
+                                        let summary_path = Path::new(jfr).with_extension("summary.txt");
+                                        let _ = fs::write(&summary_path, &out.stdout);
+                                        let _ = open::that(&summary_path);
+                                        *status_out = format!("Сводка JFR: {}", summary_path.display());
+                                    } else {
+                                        *status_out = "Утилита jfr не найдена в PATH".to_owned();
+                                    }
+                                }
+                            });
+                        }
+                    });
+                });
+                ui.add_space(3.0);
+            }
+        });
+    });
+}
+
+
+// ==================== FILE: src/qol.rs ====================
+use crate::api::{base_dir, ModLoader};
+use crate::instances::Instance;
+use eframe::egui;
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::PathBuf;
+use zip::write::SimpleFileOptions;
+use zip::ZipWriter;
+
+pub fn fuzzy_score(query: &str, target: &str) -> Option<i32> {
+    let q: Vec<char> = query.trim().to_lowercase().chars().filter(|c| !c.is_whitespace()).collect();
+    if q.is_empty() { return Some(0); }
+    let t: Vec<char> = target.to_lowercase().chars().collect();
+    let (mut qi, mut score, mut streak) = (0, 0i32, 0i32);
+
+    for (ti, &tc) in t.iter().enumerate() {
+        if qi < q.len() && tc == q[qi] {
+            qi += 1;
+            streak += 1;
+            score += 10 + streak * 5;
+            if ti == 0 || !t[ti - 1].is_alphanumeric() { score += 15; }
+        } else {
+            streak = 0;
+        }
+    }
+    if qi == q.len() { Some(score - (t.len() as i32)) } else { None }
+}
+
+pub fn handle_dropped_jars(ctx: &egui::Context, inst: Option<&Instance>, api_host: &str, proxy: &str) -> Option<String> {
+    let dropped = ctx.input(|i| i.raw.dropped_files.clone());
+    if dropped.is_empty() { return None; }
+    let Some(inst) = inst else { return Some("Сначала выберите сборку, чтобы перетащить в неё моды!".to_owned()); };
+
+    let mods_dir = inst.dir().join("mods");
+    let _ = fs::create_dir_all(&mods_dir);
+    let mut added = Vec::new();
+
+    for file in dropped {
+        let path = file.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("jar") { continue; }
+        let fname = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        if fs::copy(&path, mods_dir.join(&fname)).is_ok() { added.push(fname); }
+    }
+    if added.is_empty() { return None; }
+
+    let conflicts = crate::conflict_solver::analyze_instance_mods(&inst.dir(), &inst.mc_version);
+    let missing_ids: Vec<String> = conflicts.into_iter()
+        .filter(|c| c.kind == crate::conflict_solver::ConflictKind::MissingDependency)
+        .map(|c| c.target_mod_id)
+        .collect();
+
+    if !missing_ids.is_empty() && inst.mod_loader() != ModLoader::Vanilla {
+        let (host, px, gv, ld, dir) = (api_host.to_owned(), proxy.to_owned(), inst.mc_version.clone(), inst.mod_loader(), mods_dir);
+        std::thread::spawn(move || {
+            for dep_slug in missing_ids {
+                if let Ok((hits, _)) = crate::api::search_projects(&host, &dep_slug, "mod", Some(&gv), ld, 0, "downloads", &px) {
+                    if let Some(proj) = hits.into_iter().next() {
+                        let _ = crate::api::install_mod(&host, &proj, Some(&gv), ld, &px, dir.clone());
+                    }
+                }
+            }
+        });
+    }
+    Some(format!("Установлено через Drag & Drop: {} (проверка зависимостей запущена)", added.join(", ")))
+}
+
+pub fn export_crash_bundle(inst: Option<&Instance>, ram_gb: u32, java_path: &str) -> Result<PathBuf, String> {
+    let out_dir = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).map(|h| PathBuf::from(h).join("Downloads")).ok().filter(|d| d.is_dir()).unwrap_or_else(|| base_dir().join("exports"));
+    fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
+    let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let zip_path = out_dir.join(format!("madness-crash-{}.zip", ts));
+
+    let mut zip = ZipWriter::new(File::create(&zip_path).map_err(|e| e.to_string())?);
+    let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+
+    if let Ok(b) = fs::read(base_dir().join("logs").join("latest.log")) {
+        let _ = zip.start_file("latest.log", opts);
+        let _ = zip.write_all(&b);
+    }
+    if let Some(inst) = inst {
+        if let Ok(entries) = fs::read_dir(inst.dir().join("crash-reports")) {
+            if let Some(newest) = entries.flatten().max_by_key(|e| e.metadata().and_then(|m| m.modified()).ok()) {
+                if let Ok(b) = fs::read(newest.path()) {
+                    let _ = zip.start_file(newest.file_name().to_string_lossy(), opts);
+                    let _ = zip.write_all(&b);
+                }
+            }
+        }
+        if let Ok(b) = fs::read(inst.dir().join("mods_manifest.json")) {
+            let _ = zip.start_file("mods_manifest.json", opts);
+            let _ = zip.write_all(&b);
+        }
+    }
+
+    let mut sys = sysinfo::System::new();
+    sys.refresh_memory();
+    let sys_txt = format!(
+        "OS: {}\nRAM Total: {:.1} GB | Allocated: {} GB\nJava: {}\nInstance: {}\n",
+        std::env::consts::OS,
+        sys.total_memory() as f64 / 1_073_741_824.0,
+        ram_gb,
+        if java_path.is_empty() { "Auto" } else { java_path },
+        inst.map(|i| format!("{} ({} {})", i.name, i.mc_version, i.loader_name)).unwrap_or_else(|| "None".into())
+    );
+    let _ = zip.start_file("system_info.txt", opts);
+    let _ = zip.write_all(sys_txt.as_bytes());
+    zip.finish().map_err(|e| e.to_string())?;
+    Ok(zip_path)
+}
+
+pub fn apply_turbo_preset(ram_gb: &mut u32, inst: Option<&mut Instance>) -> String {
+    let mut sys = sysinfo::System::new();
+    sys.refresh_memory();
+    let optimal = (((sys.total_memory() / 1_073_741_824) as u32 * 3) / 4).clamp(4, 16);
+    *ram_gb = optimal;
+    if let Some(i) = inst {
+        i.ram_gb = Some(optimal);
+        i.jvm_args = "-XX:+UseG1GC -XX:+ParallelRefProcEnabled -XX:MaxGCPauseMillis=35 -XX:+AlwaysPreTouch".to_owned();
+        let _ = i.save();
+    }
+    format!("Турбо-режим: выделено {} ГБ ОЗУ + агрессивные флаги G1GC.", optimal)
+}
+
+pub fn apply_eco_preset(ram_gb: &mut u32, inst: Option<&mut Instance>) -> String {
+    *ram_gb = 3;
+    if let Some(i) = inst {
+        i.ram_gb = Some(3);
+        i.jvm_args = "-XX:+UseSerialGC -XX:MinHeapFreeRatio=10 -XX:MaxHeapFreeRatio=20".to_owned();
+        let _ = i.save();
+    }
+    "Эконом-режим: 3 ГБ ОЗУ и минимальное потребление фона.".to_owned()
+}
+

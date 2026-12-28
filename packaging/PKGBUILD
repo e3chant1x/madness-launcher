@@ -1,0 +1,23 @@
+pkgname=madness-launcher
+pkgver=2.2.0
+pkgrel=1
+pkgdesc="Custom high-speed Minecraft & modpack launcher with kinetic glass UI"
+arch=('x86_64')
+license=('MIT')
+depends=('gtk3' 'libxkbcommon' 'wayland' 'mesa' 'alsa-lib')
+
+package() {
+    install -Dm755 "/home/madness/.cargo/shared-target/release/madness-launcher" "$pkgdir/usr/bin/madness-launcher"
+    install -Dm644 "$HOME/.local/share/icons/hicolor/128x128/apps/madness-launcher.png" "$pkgdir/usr/share/icons/hicolor/128x128/apps/madness-launcher.png"
+    install -Dm644 /dev/stdin "$pkgdir/usr/share/applications/madness-launcher.desktop" << 'DESK'
+[Desktop Entry]
+Type=Application
+Name=Madness Launcher
+Comment=Kinetic Glass Launcher
+Exec=/usr/bin/madness-launcher
+Icon=madness-launcher
+Terminal=false
+Categories=Game;
+StartupWMClass=madness-launcher
+DESK
+}
