@@ -1,4 +1,333 @@
 
+// ==================== FILE: src/social_sync.rs ====================
+use crate::api::{client, download_client_by_id, install_fabric_profile};
+use crate::instances::{slugify, Instance};
+use crate::mod_versions::{load_manifest, record_installed_mod, InstalledModMeta, RemoteModVersion};
+use crate::runner::LaunchProgress;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::collections::HashMap;
+use std::fs;
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct SharedModRef { pub pid: String, pub vid: String, pub title: String, pub fname: String }
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct SharedPackSnapshot {
+    pub name: String, pub mc: String, pub loader: String, pub fabric: Option<String>,
+    pub mods: Vec<SharedModRef>,
+    #[serde(default)] pub configs: HashMap<String, String>,
+}
+
+pub fn encode_share_code(inst: &Instance) -> Result<String, String> {
+    let mods = load_manifest(&inst.dir()).into_values()
+        .filter(|m| !m.project_id.is_empty() && !m.version_id.is_empty())
+        .map(|m| SharedModRef { pid: m.project_id, vid: m.version_id, title: m.title, fname: m.filename }).collect();
+    let snap = SharedPackSnapshot { name: inst.name.clone(), mc: inst.mc_version.clone(), loader: inst.loader_name.clone(), fabric: inst.fabric_version.clone(), mods, configs: HashMap::new() };
+    let hex: String = serde_json::to_vec(&snap).map_err(|e| e.to_string())?.iter().map(|b| format!("{:02x}", b)).collect();
+    Ok(format!("MDNS2:{}", hex))
+}
+
+pub fn decode_share_code(code: &str) -> Result<SharedPackSnapshot, String> {
+    let clean = code.trim().strip_prefix("MDNS2:").ok_or("Ожидается префикс MDNS2:")?;
+    if clean.len() % 2 != 0 { return Err("Повреждённый код".to_owned()); }
+    let mut bytes = Vec::with_capacity(clean.len() / 2);
+    for i in (0..clean.len()).step_by(2) { bytes.push(u8::from_str_radix(&clean[i..i + 2], 16).map_err(|_| "Некорректный hex".to_owned())?); }
+    serde_json::from_slice(&bytes).map_err(|e| e.to_string())
+}
+
+pub fn spawn_import_from_snapshot(snap: SharedPackSnapshot, api_host: String, proxy_url: String, prog: Arc<Mutex<LaunchProgress>>) {
+    thread::spawn(move || {
+        let res = import_snapshot_blocking(&snap, &api_host, &proxy_url, &prog);
+        if let Ok(mut p) = prog.lock() { p.active = false; p.message = res.unwrap_or_else(|e| format!("Ошибка импорта: {}", e)); }
+    });
+}
+
+fn import_snapshot_blocking(snap: &SharedPackSnapshot, api_host: &str, proxy_url: &str, prog: &Arc<Mutex<LaunchProgress>>) -> Result<String, String> {
+    let inst = Instance { id: slugify(&snap.name), name: snap.name.clone(), mc_version: snap.mc.clone(), loader_name: snap.loader.clone(), fabric_version: snap.fabric.clone(), ram_gb: None, jvm_args: String::new(), gc_mode: Default::default(), use_patched_core: false, enable_profiler: false };
+    inst.save()?;
+    let (inst_dir, mods_dir) = (inst.dir(), inst.dir().join("mods"));
+    for (rel_cfg, content) in &snap.configs {
+        if !rel_cfg.contains("..") {
+            let target = inst_dir.join("config").join(rel_cfg);
+            if let Some(p) = target.parent() { let _ = fs::create_dir_all(p); }
+            let _ = fs::write(target, content);
+        }
+    }
+    let _ = download_client_by_id(&snap.mc, proxy_url);
+    if let Some(ref fl) = snap.fabric { let _ = install_fabric_profile(&snap.mc, fl, proxy_url); }
+    let base = format!("https://{}", api_host.trim().trim_start_matches("https://").trim_end_matches('/'));
+    let http = client(proxy_url)?;
+    let mut linked_cnt = 0usize;
+    for (idx, m) in snap.mods.iter().enumerate() {
+        if let Ok(mut p) = prog.lock() { p.done = idx + 1; p.message = format!("CAS: {} ({}/{})", m.title, idx + 1, snap.mods.len()); }
+        let Ok(resp) = http.get(format!("{}/v2/version/{}", base, m.vid)).send() else { continue; };
+        let Ok(ver) = resp.json::<RemoteModVersion>() else { continue; };
+        let Some(file) = ver.files.iter().find(|f| f.primary).or(ver.files.first()) else { continue; };
+        if let Ok((_, linked)) = crate::cas::install_mod_via_cas(&file.url, &file.filename, file.hashes.get("sha512").map(String::as_str), file.hashes.get("sha1").map(String::as_str), proxy_url, &mods_dir) {
+            if linked { linked_cnt += 1; }
+            record_installed_mod(&inst_dir, InstalledModMeta { project_id: m.pid.clone(), title: m.title.clone(), version_id: ver.id, version_number: ver.version_number, filename: file.filename.clone() });
+        }
+    }
+    Ok(format!("Сборка «{}» развёрнута ({} модов, {} из CAS)!", snap.name, snap.mods.len(), linked_cnt))
+}
+
+pub fn cloud_push_github_gist(token: &str, proxy_url: &str, instances: &[Instance]) -> Result<String, String> {
+    let tok = token.trim();
+    if tok.is_empty() { return Err("Укажите GitHub Token (право gist).".to_owned()); }
+    let mut snaps = Vec::new();
+    for inst in instances {
+        let mods = load_manifest(&inst.dir()).into_values().filter(|m| !m.project_id.is_empty()).map(|m| SharedModRef { pid: m.project_id, vid: m.version_id, title: m.title, fname: m.filename }).collect();
+        let mut configs = HashMap::new();
+        if let Ok(entries) = fs::read_dir(inst.dir().join("config")) {
+            for e in entries.flatten().take(30) {
+                let p = e.path();
+                if p.is_file() && p.metadata().map(|m| m.len() < 65_536).unwrap_or(false) {
+                    if let Ok(txt) = fs::read_to_string(&p) { configs.insert(e.file_name().to_string_lossy().into_owned(), txt); }
+                }
+            }
+        }
+        snaps.push(SharedPackSnapshot { name: inst.name.clone(), mc: inst.mc_version.clone(), loader: inst.loader_name.clone(), fabric: inst.fabric_version.clone(), mods, configs });
+    }
+    let http = client(proxy_url)?;
+    let gh_api = "https://github.com";
+    let list: serde_json::Value = http.get(gh_api).bearer_auth(tok).header("Accept", "application/vnd.github+json").send().map_err(|e| e.to_string())?.json().map_err(|e| e.to_string())?;
+    let existing = list.as_array().and_then(|arr| arr.iter().find_map(|g| g["files"].get("madness-launcher-sync.json").and(g["id"].as_str())));
+    let body = json!({ "description": "Madness Launcher v2.0 Cloud Sync", "public": false, "files": { "madness-launcher-sync.json": { "content": serde_json::to_string_pretty(&snaps).map_err(|e| e.to_string())? } } });
+    let req = if let Some(gid) = existing { http.patch(format!("{}/{}", gh_api, gid)) } else { http.post(gh_api) };
+    let resp = req.bearer_auth(tok).header("Accept", "application/vnd.github+json").json(&body).send().map_err(|e| e.to_string())?;
+    if !resp.status().is_success() { return Err(format!("GitHub HTTP {}", resp.status())); }
+    Ok(format!("Выгружено {} сборок в GitHub Gist.", snaps.len()))
+}
+
+pub fn cloud_pull_github_gist(token: &str, proxy_url: &str) -> Result<Vec<SharedPackSnapshot>, String> {
+    let tok = token.trim();
+    if tok.is_empty() { return Err("Укажите GitHub Token.".to_owned()); }
+    let http = client(proxy_url)?;
+    let gh_api = "https://github.com";
+    let list: serde_json::Value = http.get(gh_api).bearer_auth(tok).header("Accept", "application/vnd.github+json").send().map_err(|e| e.to_string())?.json().map_err(|e| e.to_string())?;
+    let gid = list.as_array().and_then(|arr| arr.iter().find_map(|g| g["files"].get("madness-launcher-sync.json").and(g["id"].as_str()))).ok_or("Gist не найден")?;
+    let detail: serde_json::Value = http.get(format!("{}/{}", gh_api, gid)).bearer_auth(tok).header("Accept", "application/vnd.github+json").send().map_err(|e| e.to_string())?.json().map_err(|e| e.to_string())?;
+    let content = detail["files"]["madness-launcher-sync.json"]["content"].as_str().ok_or("Пустой Gist")?;
+    serde_json::from_str(content).map_err(|e| e.to_string())
+}
+
+
+// ==================== FILE: src/tater_pet.rs ====================
+use crate::audio::AudioEngine;
+use eframe::egui::{self, Pos2, Rect};
+#[derive(Default)]
+pub struct TaterPet { pub pos: Pos2 }
+impl TaterPet {
+    pub fn on_status(&mut self, _: &str) {}
+    pub fn render(&mut self, _: &egui::Context, _: &AudioEngine, _: &[Rect], _: Pos2) {}
+}
+
+
+// ==================== FILE: src/theme_palettes.rs ====================
+use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, Sense, Stroke, Vec2};
+use std::sync::LazyLock;
+
+#[derive(Clone, Debug)]
+pub struct MonoTheme {
+    pub tag: &'static str,
+    pub primary: (u8, u8, u8),
+    pub secondary: (u8, u8, u8),
+}
+
+#[derive(Clone, Debug)]
+pub struct MultiPalette {
+    pub name: &'static str,
+    pub colors: [Color32; 5],
+}
+
+pub const MONO_18: [MonoTheme; 18] = [
+    MonoTheme { tag: "EMERALD", primary: (27, 217, 106), secondary: (16, 145, 78) },
+    MonoTheme { tag: "SAPPHIRE", primary: (59, 130, 246), secondary: (37, 99, 235) },
+    MonoTheme { tag: "CYAN", primary: (34, 211, 238), secondary: (14, 155, 185) },
+    MonoTheme { tag: "MYTHIC", primary: (168, 85, 247), secondary: (126, 34, 206) },
+    MonoTheme { tag: "LEGENDARY", primary: (244, 63, 94), secondary: (190, 18, 60) },
+    MonoTheme { tag: "AMBER", primary: (245, 158, 11), secondary: (180, 83, 9) },
+    MonoTheme { tag: "COSMETIC", primary: (244, 114, 182), secondary: (190, 24, 93) },
+    MonoTheme { tag: "MATRIX", primary: (0, 255, 65), secondary: (0, 140, 38) },
+    MonoTheme { tag: "ARCTIC", primary: (140, 225, 255), secondary: (56, 189, 248) },
+    MonoTheme { tag: "ROYAL", primary: (251, 191, 36), secondary: (180, 120, 15) },
+    MonoTheme { tag: "TOXIC", primary: (163, 230, 53), secondary: (77, 124, 15) },
+    MonoTheme { tag: "CRIMSON", primary: (220, 38, 38), secondary: (127, 29, 29) },
+    MonoTheme { tag: "INDIGO", primary: (99, 102, 241), secondary: (55, 48, 163) },
+    MonoTheme { tag: "MINT", primary: (45, 212, 191), secondary: (15, 118, 110) },
+    MonoTheme { tag: "CORAL", primary: (251, 113, 133), secondary: (159, 18, 57) },
+    MonoTheme { tag: "SOLAR", primary: (250, 204, 21), secondary: (161, 98, 7) },
+    MonoTheme { tag: "PLASMA", primary: (217, 70, 239), secondary: (134, 25, 143) },
+    MonoTheme { tag: "SILVER", primary: (186, 198, 214), secondary: (100, 116, 139) },
+];
+
+pub static MULTI_18: LazyLock<Vec<MultiPalette>> = LazyLock::new(|| {
+    vec![
+        MultiPalette { name: "MAGMA", colors: [Color32::from_rgb(24, 10, 26), Color32::from_rgb(56, 20, 44), Color32::from_rgb(138, 42, 54), Color32::from_rgb(232, 114, 46), Color32::from_rgb(255, 218, 92)] },
+        MultiPalette { name: "MUSHROOM", colors: [Color32::from_rgb(18, 16, 42), Color32::from_rgb(32, 34, 78), Color32::from_rgb(54, 72, 134), Color32::from_rgb(86, 168, 224), Color32::from_rgb(162, 236, 255)] },
+        MultiPalette { name: "MOSS", colors: [Color32::from_rgb(14, 24, 34), Color32::from_rgb(22, 46, 54), Color32::from_rgb(38, 86, 72), Color32::from_rgb(76, 158, 84), Color32::from_rgb(164, 228, 96)] },
+        MultiPalette { name: "MANGROVE", colors: [Color32::from_rgb(16, 14, 38), Color32::from_rgb(34, 28, 72), Color32::from_rgb(68, 56, 118), Color32::from_rgb(122, 134, 178), Color32::from_rgb(218, 228, 206)] },
+        MultiPalette { name: "MOONLIGHT", colors: [Color32::from_rgb(16, 14, 30), Color32::from_rgb(34, 30, 56), Color32::from_rgb(66, 58, 94), Color32::from_rgb(146, 128, 164), Color32::from_rgb(242, 232, 212)] },
+        MultiPalette { name: "DEEP SPACE", colors: [Color32::from_rgb(13, 6, 48), Color32::from_rgb(24, 49, 79), Color32::from_rgb(48, 96, 118), Color32::from_rgb(139, 190, 178), Color32::from_rgb(202, 172, 75)] },
+        MultiPalette { name: "MALACHITE", colors: [Color32::from_rgb(20, 32, 32), Color32::from_rgb(53, 76, 74), Color32::from_rgb(57, 136, 127), Color32::from_rgb(79, 229, 102), Color32::from_rgb(174, 245, 229)] },
+        MultiPalette { name: "HYPER VELVET", colors: [Color32::from_rgb(10, 8, 16), Color32::from_rgb(45, 22, 54), Color32::from_rgb(91, 42, 98), Color32::from_rgb(191, 64, 250), Color32::from_rgb(227, 217, 252)] },
+        MultiPalette { name: "GOLDEN SAND", colors: [Color32::from_rgb(12, 18, 16), Color32::from_rgb(34, 21, 60), Color32::from_rgb(14, 80, 71), Color32::from_rgb(215, 46, 46), Color32::from_rgb(227, 212, 115)] },
+        MultiPalette { name: "NETHER LAVA", colors: [Color32::from_rgb(22, 10, 28), Color32::from_rgb(64, 22, 58), Color32::from_rgb(136, 44, 92), Color32::from_rgb(235, 92, 42), Color32::from_rgb(255, 198, 68)] },
+        MultiPalette { name: "SCULK DEPTH", colors: [Color32::from_rgb(8, 16, 24), Color32::from_rgb(14, 34, 48), Color32::from_rgb(18, 68, 86), Color32::from_rgb(24, 154, 172), Color32::from_rgb(112, 248, 236)] },
+        MultiPalette { name: "CHERRY GROVE", colors: [Color32::from_rgb(28, 16, 26), Color32::from_rgb(56, 30, 48), Color32::from_rgb(112, 56, 86), Color32::from_rgb(218, 124, 166), Color32::from_rgb(255, 206, 228)] },
+        MultiPalette { name: "END VOID", colors: [Color32::from_rgb(12, 10, 22), Color32::from_rgb(28, 22, 48), Color32::from_rgb(58, 44, 96), Color32::from_rgb(154, 118, 212), Color32::from_rgb(236, 226, 174)] },
+        MultiPalette { name: "ICE SPIKES", colors: [Color32::from_rgb(10, 20, 34), Color32::from_rgb(20, 42, 68), Color32::from_rgb(42, 86, 132), Color32::from_rgb(104, 178, 232), Color32::from_rgb(210, 244, 255)] },
+        MultiPalette { name: "MESA CANYON", colors: [Color32::from_rgb(26, 14, 12), Color32::from_rgb(58, 28, 22), Color32::from_rgb(128, 58, 36), Color32::from_rgb(208, 118, 58), Color32::from_rgb(248, 196, 112)] },
+        MultiPalette { name: "AURORA NIGHT", colors: [Color32::from_rgb(10, 18, 26), Color32::from_rgb(18, 38, 46), Color32::from_rgb(28, 84, 78), Color32::from_rgb(52, 212, 146), Color32::from_rgb(174, 132, 255)] },
+        MultiPalette { name: "CYBER GRID", colors: [Color32::from_rgb(12, 10, 24), Color32::from_rgb(26, 20, 52), Color32::from_rgb(58, 34, 108), Color32::from_rgb(255, 42, 148), Color32::from_rgb(34, 236, 255)] },
+        MultiPalette { name: "SUNSET BAY", colors: [Color32::from_rgb(22, 12, 32), Color32::from_rgb(52, 24, 58), Color32::from_rgb(118, 46, 78), Color32::from_rgb(238, 108, 76), Color32::from_rgb(255, 212, 128)] },
+    ]
+});
+
+fn draw_mono_card(ui: &mut egui::Ui, mt: &MonoTheme, is_sel: bool) -> bool {
+    let (r, g, b) = mt.primary;
+    let c_main = Color32::from_rgb(r, g, b);
+    let w = (ui.available_width() - 4.0).max(120.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 34.0), Sense::click());
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same(6), Color32::from_rgba_unmultiplied(r, g, b, if is_sel { 52 } else { 18 }));
+    p.rect_stroke(rect, CornerRadius::same(6), Stroke::new(if is_sel { 2.0 } else { 1.0 }, c_main), egui::StrokeKind::Inside);
+    for cp in [rect.left_top() + Vec2::splat(3.0), rect.right_top() + Vec2::new(-3.0, 3.0), rect.left_bottom() + Vec2::new(3.0, -3.0), rect.right_bottom() - Vec2::splat(3.0)] {
+        p.circle_filled(cp, 1.3, Color32::WHITE);
+    }
+    let tag_r = Rect::from_min_size(rect.min + Vec2::new(6.0, 7.0), Vec2::new(76.0, 20.0));
+    p.rect_filled(tag_r, CornerRadius::same(4), Color32::from_rgb(14, 18, 26));
+    p.rect_stroke(tag_r, CornerRadius::same(4), Stroke::new(1.0, c_main), egui::StrokeKind::Inside);
+    p.text(tag_r.center(), egui::Align2::CENTER_CENTER, mt.tag, egui::FontId::monospace(8.5), Color32::WHITE);
+    let bar_r = Rect::from_min_max(Pos2::new(tag_r.right() + 6.0, rect.top() + 12.0), Pos2::new(rect.right() - 8.0, rect.bottom() - 12.0));
+    p.rect_filled(bar_r, CornerRadius::same(3), c_main);
+    resp.clicked()
+}
+
+pub fn render_mono_block(ui: &mut egui::Ui, vfx: &mut crate::vfx::VfxEngine) {
+    ui.heading("🏷 Монохромные темы (18 стилей + Свой цвет)");
+    ui.add_space(6.0);
+    ui.columns(3, |cols| {
+        for i in 0..9 {
+            let sel = vfx.theme_mode == 0 && vfx.mono_theme_idx == i;
+            if draw_mono_card(&mut cols[0], &MONO_18[i], sel) { vfx.theme_mode = 0; vfx.mono_theme_idx = i; }
+            cols[0].add_space(3.0);
+        }
+        for i in 9..18 {
+            let sel = vfx.theme_mode == 0 && vfx.mono_theme_idx == i;
+            if draw_mono_card(&mut cols[1], &MONO_18[i], sel) { vfx.theme_mode = 0; vfx.mono_theme_idx = i; }
+            cols[1].add_space(3.0);
+        }
+        // 3-й столбец: Пользовательская монохромная тема с цветовым кругом-превью
+        let is_custom = vfx.theme_mode == 2;
+        egui::Frame::NONE.fill(crate::ui_style::themed_glass_fill(vfx.accent(), 132, 0.09))
+            .stroke(Stroke::new(if is_custom { 2.0 } else { 1.0 }, if is_custom { vfx.custom_mono_color } else { Color32::from_rgb(55, 65, 85) }))
+            .corner_radius(CornerRadius::same(10)).inner_margin(10).show(&mut cols[2], |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.strong("🎯 Свой моно-цвет");
+                    ui.add_space(8.0);
+                    let (cr, _) = ui.allocate_exact_size(Vec2::splat(78.0), Sense::hover());
+                    let c = vfx.custom_mono_color;
+                    ui.painter().circle_filled(cr.center(), 36.0, Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 45));
+                    ui.painter().circle_filled(cr.center(), 26.0, c);
+                    ui.painter().circle_stroke(cr.center(), 28.0, Stroke::new(2.0, Color32::WHITE));
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        ui.label("Цвет:");
+                        if ui.color_edit_button_srgba(&mut vfx.custom_mono_color).changed() { vfx.theme_mode = 2; }
+                        ui.monospace(format!("#{:02X}{:02X}{:02X}", c.r(), c.g(), c.b()));
+                    });
+                    ui.add_space(8.0);
+                    if ui.add(egui::Button::new(egui::RichText::new("✨ Применить").strong().color(Color32::from_rgb(12, 16, 20))).fill(c)).clicked() {
+                        vfx.theme_mode = 2;
+                    }
+                });
+            });
+    });
+}
+
+fn draw_multi_card(ui: &mut egui::Ui, idx: usize, pal: &MultiPalette, is_sel: bool) -> bool {
+    let w = (ui.available_width() - 4.0).max(140.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 34.0), Sense::click());
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same(6), Color32::from_rgba_unmultiplied(18, 16, 30, 235));
+    p.rect_stroke(rect, CornerRadius::same(6), Stroke::new(if is_sel { 2.0 } else { 1.0 }, if is_sel { pal.colors[4] } else { pal.colors[2] }), egui::StrokeKind::Inside);
+
+    let art_r = Rect::from_min_size(rect.min + Vec2::new(5.0, 4.0), Vec2::new(44.0, 26.0));
+    p.rect_filled(art_r, 2.0, pal.colors[0]);
+    for ci in 0..4 {
+        let hf = 0.28 + (((idx * 7 + ci * 13) % 5) as f32 * 0.11);
+        let hill = Rect::from_min_max(Pos2::new(art_r.left() + ci as f32 * 11.0, art_r.bottom() - art_r.height() * hf), Pos2::new(art_r.left() + (ci + 1) as f32 * 11.0, art_r.bottom()));
+        p.rect_filled(hill, 0.0, pal.colors[1 + (ci % 3)]);
+    }
+    p.circle_filled(Pos2::new(art_r.left() + 11.0 + (idx % 3) as f32 * 8.0, art_r.top() + 8.0), 3.0, pal.colors[4]);
+
+    p.text(Pos2::new(art_r.right() + 6.0, rect.top() + 9.0), egui::Align2::LEFT_CENTER, pal.name, egui::FontId::monospace(8.5), pal.colors[4]);
+    let bar_r = Rect::from_min_max(Pos2::new(art_r.right() + 6.0, rect.top() + 17.0), Pos2::new(rect.right() - 6.0, rect.bottom() - 4.0));
+    let sw = bar_r.width() / 5.0;
+    for (ci, &c) in pal.colors.iter().enumerate() {
+        p.rect_filled(Rect::from_min_size(Pos2::new(bar_r.left() + ci as f32 * sw, bar_r.top()), Vec2::new(sw, bar_r.height())), 0.0, c);
+    }
+    p.rect_stroke(bar_r, 1.0, Stroke::new(1.0, pal.colors[4]), egui::StrokeKind::Inside);
+    resp.clicked()
+}
+
+pub fn render_multi_block(ui: &mut egui::Ui, vfx: &mut crate::vfx::VfxEngine) {
+    ui.heading("🌈 Многоцветные палитры (18 биомов + Своя 5-цветная)");
+    ui.add_space(6.0);
+    ui.columns(3, |cols| {
+        for i in 0..9 {
+            let sel = vfx.theme_mode == 1 && vfx.multi_palette_idx == Some(i);
+            if draw_multi_card(&mut cols[0], i, &MULTI_18[i], sel) { vfx.theme_mode = 1; vfx.multi_palette_idx = Some(i); }
+            cols[0].add_space(3.0);
+        }
+        for i in 9..18 {
+            let sel = vfx.theme_mode == 1 && vfx.multi_palette_idx == Some(i);
+            if draw_multi_card(&mut cols[1], i, &MULTI_18[i], sel) { vfx.theme_mode = 1; vfx.multi_palette_idx = Some(i); }
+            cols[1].add_space(3.0);
+        }
+        // 3-й столбец: Пользовательская 5-цветная палитра с превью биома и 5 пикерами
+        let is_custom = vfx.theme_mode == 3;
+        let pal = vfx.custom_multi_colors;
+        egui::Frame::NONE.fill(crate::ui_style::themed_glass_fill(pal[4], 132, 0.09))
+            .stroke(Stroke::new(if is_custom { 2.0 } else { 1.0 }, if is_custom { pal[4] } else { Color32::from_rgb(55, 65, 85) }))
+            .corner_radius(CornerRadius::same(10)).inner_margin(10).show(&mut cols[2], |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.strong("🎨 Своя 5-цветная тема");
+                    ui.add_space(6.0);
+                    let (pr, _) = ui.allocate_exact_size(Vec2::new(160.0, 54.0), Sense::hover());
+                    let p = ui.painter();
+                    p.rect_filled(pr, 6.0, pal[0]);
+                    for ci in 0..5 {
+                        let hill = Rect::from_min_max(Pos2::new(pr.left() + ci as f32 * 32.0, pr.bottom() - (16.0 + (ci % 3) as f32 * 7.0)), Pos2::new(pr.left() + (ci + 1) as f32 * 32.0, pr.bottom()));
+                        p.rect_filled(hill, 0.0, pal[1 + (ci % 3)]);
+                    }
+                    p.circle_filled(Pos2::new(pr.center().x + 24.0, pr.top() + 16.0), 8.0, pal[4]);
+                    p.rect_stroke(pr, 6.0, Stroke::new(1.2, pal[3]), egui::StrokeKind::Inside);
+
+                    ui.add_space(6.0);
+                    let labels = ["Фон", "Панель", "Блок", "Втор.", "Акцент"];
+                    ui.horizontal(|ui| {
+                        for idx in 0..5 {
+                            ui.vertical(|ui| {
+                                if ui.color_edit_button_srgba(&mut vfx.custom_multi_colors[idx]).changed() { vfx.theme_mode = 3; }
+                                ui.label(egui::RichText::new(labels[idx]).small());
+                            });
+                        }
+                    });
+                    ui.add_space(6.0);
+                    if ui.add(egui::Button::new(egui::RichText::new("🎨 Применить палитру").strong().color(Color32::from_rgb(12, 16, 20))).fill(pal[4])).clicked() {
+                        vfx.theme_mode = 3;
+                    }
+                });
+            });
+    });
+}
+
+
 // ==================== FILE: src/ui.rs ====================
 use crate::api::{self, download_client_by_id, install_fabric_profile, McVersionEntry, ModLoader};
 
@@ -718,33 +1047,33 @@ impl MadnessLauncher {
  };
  let ac_cat = self.vfx.accent();
 
-        ui.horizontal(|ui| {
-            let tabs = [
-                (crate::Tab::Mods, "МОДЫ"),
-                (crate::Tab::Modpacks, "МОДПАКИ"),
-                (crate::Tab::ResourcePacks, "РЕСУРСПАКИ"),
-                (crate::Tab::Shaders, "ШЕЙДЕРЫ"),
-            ];
-            for (t_item, lbl) in tabs {
-                let is_sel = self.tab == t_item;
-                let fill = if is_sel {
-                    egui::Color32::from_rgba_unmultiplied(ac_cat.r(), ac_cat.g(), ac_cat.b(), 42)
-                } else {
-                    egui::Color32::from_rgba_unmultiplied(255, 255, 255, 10)
-                };
-                let stroke = if is_sel {
-                    egui::Stroke::new(1.2, ac_cat)
-                } else {
-                    egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 24))
-                };
-                let txt = egui::RichText::new(lbl).monospace().size(11.5).strong()
-                    .color(if is_sel { ac_cat } else { egui::Color32::from_rgb(185, 195, 215) });
-                let btn = egui::Button::new(txt).fill(fill).stroke(stroke).corner_radius(255.0);
-                if ui.add_sized([110.0, 26.0], btn).clicked() {
-                    self.tab = t_item;
-                }
-            }
-        });
+        egui::Frame::NONE
+            .fill(egui::Color32::from_rgba_unmultiplied(255, 255, 255, 15))
+            .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 30)))
+            .corner_radius(egui::CornerRadius::same(255))
+            .inner_margin(egui::Margin::same(4))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let tabs = [
+                        (crate::Tab::Mods, "Моды"),
+                        (crate::Tab::Modpacks, "Модпаки"),
+                        (crate::Tab::ResourcePacks, "Ресурспаки"),
+                        (crate::Tab::Shaders, "Шейдеры"),
+                    ];
+                    for (t_item, lbl) in tabs {
+                        let is_sel = self.tab == t_item;
+                        let (r, resp) = ui.allocate_exact_size(egui::vec2(104.0, 28.0), egui::Sense::click());
+                        if is_sel {
+                            crate::ui_style::paint_true_ios_glass(ui.painter(), r, 255, 0.75);
+                        } else if resp.hovered() {
+                            ui.painter().rect_filled(r, egui::CornerRadius::same(255), egui::Color32::from_rgba_unmultiplied(255, 255, 255, 16));
+                        }
+                        let col = if is_sel { egui::Color32::WHITE } else { egui::Color32::from_rgba_unmultiplied(255, 255, 255, 145) };
+                        ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, lbl, egui::FontId::proportional(12.5), col);
+                        if resp.clicked() { self.tab = t_item; }
+                    }
+                });
+            });
         ui.add_space(8.0);
 
  crate::ui_style::card(ui, ac_cat, |ui| {
@@ -1197,330 +1526,5 @@ impl UiSkin {
         style.visuals.widgets.inactive.bg_stroke = stroke;
         ctx.set_style_of(Theme::Dark, style);
     }
-}
-
-
-// ==================== FILE: src/ui_style.rs ====================
-use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
-
-pub const CARD_RADIUS: u8 = 12;
-pub const SUB_CARD_RADIUS: u8 = 9;
-pub const BTN_RADIUS: u8 = 8;
-
-pub const CARD_PADDING: i8 = 16;
-pub const SUB_CARD_PADDING: Vec2 = egui::vec2(12.0, 10.0);
-
-pub const SECTION_GAP: f32 = 14.0;
-pub const ITEM_GAP: f32 = 8.0;
-pub const ROW_HEIGHT: f32 = 30.0;
-pub const CONTROL_WIDTH: f32 = 185.0;
-
-pub fn themed_glass_fill(ac: Color32, alpha: u8, boost: f32) -> Color32 {
-    Color32::from_rgba_unmultiplied(
-        (14.0 + ac.r() as f32 * boost).min(255.0) as u8,
-        (17.0 + ac.g() as f32 * boost).min(255.0) as u8,
-        (25.0 + ac.b() as f32 * boost).min(255.0) as u8,
-        alpha,
-    )
-}
-
-pub fn card(ui: &mut egui::Ui, ac: Color32, add_contents: impl FnOnce(&mut egui::Ui)) {
-    let skin = crate::ui_skins::UiSkin::from_ctx(ui.ctx());
-    let (fill, stroke) = skin.card_fill_and_stroke(ac, false);
-    let cr = CornerRadius::same(skin.card_radius());
-    egui::Frame::NONE
-        .fill(fill)
-        .stroke(stroke)
-        .corner_radius(cr)
-        .inner_margin(egui::Margin::same(CARD_PADDING))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            let r = ui.max_rect().expand(CARD_PADDING as f32);
-            skin.decorate_card(ui, r, ac);
-            add_contents(ui);
-        });
-}
-
-pub fn sub_card(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
-    let ac = ui.visuals().selection.bg_fill;
-    sub_card_themed(ui, ac, add_contents);
-}
-
-pub fn sub_card_themed(ui: &mut egui::Ui, ac: Color32, add_contents: impl FnOnce(&mut egui::Ui)) {
-    let skin = crate::ui_skins::UiSkin::from_ctx(ui.ctx());
-    let (fill, stroke) = skin.card_fill_and_stroke(ac, true);
-    let cr = CornerRadius::same(skin.btn_radius());
-    egui::Frame::NONE
-        .fill(fill)
-        .stroke(stroke)
-        .corner_radius(cr)
-        .inner_margin(egui::Margin::symmetric(SUB_CARD_PADDING.x as i8, SUB_CARD_PADDING.y as i8))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            add_contents(ui);
-        });
-}
-
-pub fn card_header(ui: &mut egui::Ui, title: &str) {
-    ui.label(egui::RichText::new(title).size(15.5).strong());
-    ui.add_space(6.0);
-}
-
-pub fn toggle_row(ui: &mut egui::Ui, val: &mut bool, label: &str, hint: Option<&str>) {
-    ui.allocate_ui_with_layout(
-        egui::vec2(ui.available_width(), ROW_HEIGHT),
-        egui::Layout::left_to_right(egui::Align::Center),
-
-        |ui| {
-            ui.vertical(|ui| {
-                ui.label(egui::RichText::new(label).size(13.5));
-                if let Some(h) = hint { ui.label(egui::RichText::new(h).small().weak()); }
-            });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                crate::ios_toggle(ui, val, "");
-            });
-        },
-    );
-}
-
-pub fn control_row(ui: &mut egui::Ui, label: &str, hint: Option<&str>, add_control: impl FnOnce(&mut egui::Ui, f32)) {
-    ui.allocate_ui_with_layout(
-        egui::vec2(ui.available_width(), ROW_HEIGHT),
-        egui::Layout::left_to_right(egui::Align::Center),
-
-        |ui| {
-            ui.vertical(|ui| {
-                ui.label(egui::RichText::new(label).size(13.5));
-                if let Some(h) = hint { ui.label(egui::RichText::new(h).small().weak()); }
-            });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                add_control(ui, CONTROL_WIDTH);
-            });
-        },
-    );
-}
-/// Кастомный акцентный слайдер в стиле карточек палитр (без серых элементов egui)
-pub fn accent_slider_f32(ui: &mut egui::Ui, val: &mut f32, range: std::ops::RangeInclusive<f32>, width: f32, ac: Color32, fmt: &str) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 26.0), Sense::click_and_drag());
-    let min = *range.start();
-    let max = *range.end();
-    let mut changed = false;
-
-    if resp.is_pointer_button_down_on() {
-        if let Some(pos) = resp.interact_pointer_pos() {
-            let track_left = rect.left() + 6.0;
-            let track_right = rect.right() - 56.0;
-            let t = ((pos.x - track_left) / (track_right - track_left).max(1.0)).clamp(0.0, 1.0);
-            *val = min + t * (max - min);
-            changed = true;
-        }
-    }
-
-    let p = ui.painter();
-    let (r, g, b) = (ac.r(), ac.g(), ac.b());
-    p.rect_filled(rect, CornerRadius::same(6), Color32::from_rgba_unmultiplied(r, g, b, if resp.hovered() { 32 } else { 18 }));
-    p.rect_stroke(rect, CornerRadius::same(6), Stroke::new(1.0, Color32::from_rgba_unmultiplied(r, g, b, 130)), StrokeKind::Inside);
-
-    // Моноширинный бейдж значения справа
-    let val_r = Rect::from_min_max(Pos2::new(rect.right() - 50.0, rect.top() + 3.0), Pos2::new(rect.right() - 3.0, rect.bottom() - 3.0));
-    p.rect_filled(val_r, CornerRadius::same(4), Color32::from_rgb(14, 18, 26));
-    p.rect_stroke(val_r, CornerRadius::same(4), Stroke::new(1.0, Color32::from_rgba_unmultiplied(r, g, b, 160)), StrokeKind::Inside);
-    let txt = fmt.replace("{}", &format!("{:.1}", val));
-    p.text(val_r.center(), egui::Align2::CENTER_CENTER, txt, egui::FontId::monospace(10.0), Color32::WHITE);
-
-    // Полоса прогресса
-    let track = Rect::from_min_max(Pos2::new(rect.left() + 7.0, rect.top() + 9.0), Pos2::new(val_r.left() - 6.0, rect.bottom() - 9.0));
-    p.rect_filled(track, CornerRadius::same(3), Color32::from_rgb(14, 18, 26));
-    let frac = ((*val - min) / (max - min).max(0.0001)).clamp(0.0, 1.0);
-    let fill = Rect::from_min_max(track.min, Pos2::new(track.left() + track.width() * frac, track.bottom()));
-    p.rect_filled(fill, CornerRadius::same(3), ac);
-    changed
-}
-
-pub fn accent_slider_u32(ui: &mut egui::Ui, val: &mut u32, range: std::ops::RangeInclusive<u32>, width: f32, ac: Color32, suffix: &str) -> bool {
-    
-    let min = *range.start() as f32;
-    let max = *range.end() as f32;
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 26.0), Sense::click_and_drag());
-    let mut changed = false;
-    if resp.is_pointer_button_down_on() {
-        if let Some(pos) = resp.interact_pointer_pos() {
-            let track_left = rect.left() + 6.0;
-            let track_right = rect.right() - 56.0;
-            let t = ((pos.x - track_left) / (track_right - track_left).max(1.0)).clamp(0.0, 1.0);
-            let nv = (min + t * (max - min)).round() as u32;
-            if nv != *val { *val = nv; changed = true; }
-        }
-    }
-    let p = ui.painter();
-    let (r, g, b) = (ac.r(), ac.g(), ac.b());
-    p.rect_filled(rect, CornerRadius::same(6), Color32::from_rgba_unmultiplied(r, g, b, if resp.hovered() { 32 } else { 18 }));
-    p.rect_stroke(rect, CornerRadius::same(6), Stroke::new(1.0, Color32::from_rgba_unmultiplied(r, g, b, 130)), StrokeKind::Inside);
-    let val_r = Rect::from_min_max(Pos2::new(rect.right() - 50.0, rect.top() + 3.0), Pos2::new(rect.right() - 3.0, rect.bottom() - 3.0));
-    p.rect_filled(val_r, CornerRadius::same(4), Color32::from_rgb(14, 18, 26));
-    p.rect_stroke(val_r, CornerRadius::same(4), Stroke::new(1.0, Color32::from_rgba_unmultiplied(r, g, b, 160)), StrokeKind::Inside);
-    p.text(val_r.center(), egui::Align2::CENTER_CENTER, format!("{}{}", *val, suffix), egui::FontId::monospace(10.0), Color32::WHITE);
-    let track = Rect::from_min_max(Pos2::new(rect.left() + 7.0, rect.top() + 9.0), Pos2::new(val_r.left() - 6.0, rect.bottom() - 9.0));
-    p.rect_filled(track, CornerRadius::same(3), Color32::from_rgb(14, 18, 26));
-    let frac = ((*val as f32 - min) / (max - min).max(1.0)).clamp(0.0, 1.0);
-    let fill = Rect::from_min_max(track.min, Pos2::new(track.left() + track.width() * frac, track.bottom()));
-    p.rect_filled(fill, CornerRadius::same(3), ac);
-    changed
-}
-
-/// Кастомный счетчик (− [ 12 ] +) взамен серых DragValue
-
-pub fn accent_slider_usize(ui: &mut egui::Ui, val: &mut usize, range: std::ops::RangeInclusive<usize>, width: f32, ac: Color32, suffix: &str) -> bool {
-    let mut v = *val as u32;
-    let changed = accent_slider_u32(ui, &mut v, (*range.start() as u32)..=(*range.end() as u32), width, ac, suffix);
-    if changed { *val = v as usize; }
-    changed
-}
-
-pub fn accent_stepper(ui: &mut egui::Ui, val: &mut u32, range: std::ops::RangeInclusive<u32>, label: &str, ac: Color32) {
-    let (r, g, b) = (ac.r(), ac.g(), ac.b());
-    egui::Frame::NONE
-        .fill(Color32::from_rgba_unmultiplied(r, g, b, 18))
-        .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(r, g, b, 120)))
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(egui::Margin::symmetric(6, 2))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 5.0;
-                ui.label(egui::RichText::new(label).small().weak());
-                if ui.small_button("−").clicked() && *val > *range.start() { *val -= 1; }
-                ui.label(egui::RichText::new(format!("{:02}", *val)).monospace().strong().color(Color32::WHITE));
-                if ui.small_button("+").clicked() && *val < *range.end() { *val += 1; }
-            });
-        });
-}
-
-pub fn subtab_btn(ui: &mut egui::Ui, title: &str, selected: bool, ac: Color32) -> egui::Response {
-    let text_col = if selected { Color32::from_rgb(12, 16, 20) } else { Color32::WHITE };
-    let fill_col = if selected { ac } else { Color32::from_rgb(26, 32, 44) };
-    ui.add(egui::Button::new(egui::RichText::new(title).strong().color(text_col)).fill(fill_col).corner_radius(CornerRadius::same(BTN_RADIUS)).min_size(egui::vec2(0.0, 30.0)))
-}
-
-pub fn badge(ui: &mut egui::Ui, text: &str, col: Color32) {
-    egui::Frame::NONE
-        .fill(Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 28))
-        .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 95)))
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(egui::Margin::symmetric(7, 2))
-        .show(ui, |ui| { ui.label(egui::RichText::new(text).small().strong().color(col)); });
-}
-
-pub fn accent_btn(ui: &mut egui::Ui, text: &str, ac: Color32) -> egui::Response {
-    ui.add(egui::Button::new(egui::RichText::new(text).strong().color(Color32::from_rgb(12, 16, 20))).fill(ac).corner_radius(CornerRadius::same(BTN_RADIUS)).min_size(egui::vec2(0.0, 32.0)))
-}
-
-/// Стильная тёмная кнопка с акцентной подсветкой при наведении (замена серым egui::Button)
-pub fn glass_btn(ui: &mut egui::Ui, text: &str, ac: Color32, min_w: f32) -> egui::Response {
-    let _hovered_stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(ac.r(), ac.g(), ac.b(), 140));
-    ui.add(
-        egui::Button::new(egui::RichText::new(text).size(12.5).color(Color32::from_rgb(225, 232, 242)))
-            .fill(themed_glass_fill(ac, 150, 0.12))
-            .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 24)))
-            .corner_radius(CornerRadius::same(255))
-            .min_size(egui::vec2(min_w, 27.0)),
-    ).on_hover_cursor(egui::CursorIcon::PointingHand)
-}
-
-/// Векторная кнопка удаления (корзина/крест на painter, без кривых эмодзи)
-pub fn danger_icon_btn(ui: &mut egui::Ui, size: f32) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
-    let hov = resp.hovered();
-    let p = ui.painter();
-    let bg = if hov { Color32::from_rgba_unmultiplied(235, 68, 68, 45) } else { Color32::from_rgb(28, 32, 44) };
-    let fg = if hov { Color32::from_rgb(255, 110, 110) } else { Color32::from_rgb(155, 165, 180) };
-    p.rect_filled(rect, CornerRadius::same(7), bg);
-    p.rect_stroke(rect, CornerRadius::same(7), Stroke::new(1.0, if hov { fg } else { Color32::from_rgba_unmultiplied(255, 255, 255, 22) }), StrokeKind::Inside);
-
-    // Рисуем аккуратную векторную корзину
-    let c = rect.center();
-    let st = Stroke::new(1.4, fg);
-    // Крышка
-    p.line_segment([Pos2::new(c.x - 5.5, c.y - 4.0), Pos2::new(c.x + 5.5, c.y - 4.0)], st);
-    p.line_segment([Pos2::new(c.x - 2.0, c.y - 6.0), Pos2::new(c.x + 2.0, c.y - 6.0)], st);
-    // Ведро
-    let body = Rect::from_min_max(Pos2::new(c.x - 4.0, c.y - 2.0), Pos2::new(c.x + 4.0, c.y + 5.5));
-    p.rect_stroke(body, CornerRadius::same(1), st, StrokeKind::Inside);
-    p.line_segment([Pos2::new(c.x - 1.5, c.y - 0.5), Pos2::new(c.x - 1.5, c.y + 3.8)], Stroke::new(1.1, fg));
-    p.line_segment([Pos2::new(c.x + 1.5, c.y - 0.5), Pos2::new(c.x + 1.5, c.y + 3.8)], Stroke::new(1.1, fg));
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-}
-
-
-pub fn prefers_reduced_motion() -> bool {
-    std::env::var("REDUCED_MOTION").map(|v| v == "1" || v.eq_ignore_ascii_case("true")).unwrap_or(false)
-}
-
-pub fn anim_t(ctx: &egui::Context, id: egui::Id, active: bool) -> f32 {
-    if prefers_reduced_motion() {
-        return if active { 1.0 } else { 0.0 };
-    }
-    ctx.animate_bool_with_time(id, active, 0.16)
-}
-
-
-pub fn pill_btn(ui: &mut egui::Ui, text: &str, ac: Color32, primary: bool) -> egui::Response {
-    let fill = if primary {
-        Color32::from_rgba_unmultiplied(ac.r(), ac.g(), ac.b(), 36)
-    } else {
-        Color32::from_rgba_unmultiplied(255, 255, 255, 11)
-    };
-    let stroke = if primary {
-        Stroke::new(1.0, Color32::from_rgba_unmultiplied(ac.r(), ac.g(), ac.b(), 120))
-    } else {
-        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 24))
-    };
-    let txt_col = if primary { Color32::WHITE } else { Color32::from_rgb(195, 205, 220) };
-    ui.add(
-        egui::Button::new(egui::RichText::new(text).size(12.0).color(txt_col))
-            .fill(fill)
-            .stroke(stroke)
-            .corner_radius(CornerRadius::same(255))
-            .min_size(egui::vec2(0.0, 26.0)),
-    ).on_hover_cursor(egui::CursorIcon::PointingHand)
-}
-
-
-// --- ЕДИНЫЕ ТОКЕНЫ ТЕМЫ (П. 1 БРИФА) ---
-pub struct ThemeTokens {
-    pub accent: Color32,
-    pub bg_panel: Color32,
-    pub bg_card: Color32,
-    pub stroke: Color32,
-    pub stroke_strong: Color32,
-    pub text: Color32,
-    pub muted: Color32,
-    pub dim: Color32,
-}
-
-impl ThemeTokens {
-    pub fn from_accent(accent: Color32) -> Self {
-        Self {
-            accent,
-            bg_panel: Color32::from_rgba_unmultiplied(10, 12, 16, 210),
-            bg_card: Color32::from_rgba_unmultiplied(255, 255, 255, 11),
-            stroke: Color32::from_rgba_unmultiplied(255, 255, 255, 23),
-            stroke_strong: Color32::from_rgba_unmultiplied(255, 255, 255, 46),
-            text: Color32::from_rgb(230, 233, 239),
-            muted: Color32::from_rgb(139, 147, 161),
-            dim: Color32::from_rgb(92, 100, 112),
-        }
-    }
-}
-
-pub fn accent_pill_btn(ui: &mut egui::Ui, text: &str, ac: Color32, min_size: Vec2) -> egui::Response {
-    let lum = 0.299 * ac.r() as f32 + 0.587 * ac.g() as f32 + 0.114 * ac.b() as f32;
-    let fg = if lum > 150.0 { Color32::from_rgb(12, 15, 20) } else { Color32::WHITE };
-    ui.add(
-        egui::Button::new(egui::RichText::new(text).strong().size(12.5).color(fg))
-            .fill(ac)
-            .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 45)))
-            .corner_radius(CornerRadius::same(255))
-            .min_size(min_size),
-    ).on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 

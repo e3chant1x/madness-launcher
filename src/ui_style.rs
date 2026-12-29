@@ -320,3 +320,32 @@ pub fn accent_pill_btn(ui: &mut egui::Ui, text: &str, ac: Color32, min_size: Vec
             .min_size(min_size),
     ).on_hover_cursor(egui::CursorIcon::PointingHand)
 }
+
+// --- TRUE iOS GLASS REFERENCE COMPONENTS ---
+pub fn paint_true_ios_glass(p: &egui::Painter, rect: Rect, radius: u8, boost: f32) {
+    let r = CornerRadius::same(radius);
+    p.rect_filled(rect.translate(Vec2::new(0.0, 6.0)).expand(3.0), CornerRadius::same(radius.saturating_add(3)), Color32::from_rgba_unmultiplied(0, 0, 0, 88));
+    p.rect_filled(rect, r, Color32::from_rgba_unmultiplied(14, 18, 26, 145));
+    let glass_a = (20.0 + boost * 24.0).min(75.0) as u8;
+    p.rect_filled(rect, r, Color32::from_rgba_unmultiplied(255, 255, 255, glass_a));
+    let border_a = (46.0 + boost * 40.0).min(130.0) as u8;
+    p.rect_stroke(rect, r, Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, border_a)), StrokeKind::Inside);
+    let pad = (radius as f32 * 0.65).max(8.0);
+    if rect.width() > pad * 2.2 {
+        p.line_segment(
+            [Pos2::new(rect.left() + pad, rect.top() + 1.0), Pos2::new(rect.right() - pad, rect.top() + 1.0)],
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 68)),
+        );
+    }
+}
+
+pub fn ios_glass_pill(ui: &mut egui::Ui, text: &str, min_size: Vec2) -> egui::Response {
+    let desired = Vec2::new(min_size.x.max(text.chars().count() as f32 * 7.8 + 32.0), min_size.y.max(32.0));
+    let (slot, resp) = ui.allocate_exact_size(desired, Sense::click());
+    let hov_t = anim_t(ui.ctx(), resp.id.with("ios_hov"), resp.hovered());
+    let down = resp.is_pointer_button_down_on();
+    let rect = if down { Rect::from_center_size(slot.center(), slot.size() * 0.97) } else { slot };
+    paint_true_ios_glass(ui.painter(), rect, 255, hov_t * 0.8 + if down { 0.3 } else { 0.0 });
+    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, text, egui::FontId::proportional(13.0), Color32::WHITE);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}

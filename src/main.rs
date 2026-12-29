@@ -4,6 +4,8 @@ mod onboarding;
 mod profiles;
 mod afk_timer;
 mod multi_launch;
+mod pheromone_search;
+mod boot_splash;
 
 mod audio;
 mod cursor_fx;
@@ -170,6 +172,7 @@ pub struct MadnessLauncher {
     pub saved_selected_instance_id: String,
     pub last_auto_save: Option<std::time::Instant>,
     pub onboarding: onboarding::OnboardingTour,
+    pub boot_splash: boot_splash::BootSplash,
     pub profile_store: profiles::ProfileStore,
     pub active_profile_id: Option<String>,
     pub prof_edit_id: Option<String>,
@@ -293,6 +296,7 @@ impl Default for MadnessLauncher {
             saved_selected_instance_id: cfg.selected_instance_id,
             last_auto_save: None,
             onboarding: onboarding::OnboardingTour::default(),
+            boot_splash: boot_splash::BootSplash::default(),
             profile_store: profiles::ProfileStore::load(),
             active_profile_id: cfg.active_profile_id.clone(),
             prof_edit_id: None,
@@ -309,6 +313,7 @@ impl Default for MadnessLauncher {
                 format!("CAS: сэкономлено {} ({} дубл.)", cas::format_bytes_human(b), cnt)
             },
         };
+        pheromone_search::spawn_background_scouts();
         let boot_ref = Arc::clone(&app.boot_state);
         let proxy_bg = app.proxy_url.clone();
         std::thread::spawn(move || {
@@ -477,6 +482,7 @@ impl eframe::App for MadnessLauncher {
                 egui::Panel::bottom("burger_profile_footer")
                     .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(4, 6)))
                     .show(ui, |ui| {
+                        self.onboarding.extra_rects.insert("play_footer", ui.max_rect());
                         let bw = ui.available_width();
                         if let Some(act_inst) = self.active_instance() {
                             let is_busy_play = self.progress.lock().unwrap_or_else(|e| e.into_inner()).active;
@@ -648,7 +654,8 @@ sys_items.push((Tab::Logs, "📜", "Логи"));
                         self.vfx.paint_foreground_fx(ui.ctx());
         side_player::render_side_player(ui.ctx(), &self.audio, &mut self.vfx.player_expanded, &mut self.vfx.vinyl, theme_accent);
         let _ac_i = self.vfx.accent();
-        self.onboarding.render(ui.ctx(), &mut self.tab);
+        self.onboarding.render(ui.ctx(), &mut self.tab, theme_accent);
+        self.boot_splash.render(ui.ctx(), theme_accent, self.vfx.secondary());
         if self.vfx.custom_cursor { cursor_fx::paint_cursor(ui.ctx(), self.vfx.cursor_style, theme_accent, &mut self.vfx.cursor_trail); }
     }
 }

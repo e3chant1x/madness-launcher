@@ -41,33 +41,33 @@ impl MadnessLauncher {
  };
  let ac_cat = self.vfx.accent();
 
-        ui.horizontal(|ui| {
-            let tabs = [
-                (crate::Tab::Mods, "МОДЫ"),
-                (crate::Tab::Modpacks, "МОДПАКИ"),
-                (crate::Tab::ResourcePacks, "РЕСУРСПАКИ"),
-                (crate::Tab::Shaders, "ШЕЙДЕРЫ"),
-            ];
-            for (t_item, lbl) in tabs {
-                let is_sel = self.tab == t_item;
-                let fill = if is_sel {
-                    egui::Color32::from_rgba_unmultiplied(ac_cat.r(), ac_cat.g(), ac_cat.b(), 42)
-                } else {
-                    egui::Color32::from_rgba_unmultiplied(255, 255, 255, 10)
-                };
-                let stroke = if is_sel {
-                    egui::Stroke::new(1.2, ac_cat)
-                } else {
-                    egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 24))
-                };
-                let txt = egui::RichText::new(lbl).monospace().size(11.5).strong()
-                    .color(if is_sel { ac_cat } else { egui::Color32::from_rgb(185, 195, 215) });
-                let btn = egui::Button::new(txt).fill(fill).stroke(stroke).corner_radius(255.0);
-                if ui.add_sized([110.0, 26.0], btn).clicked() {
-                    self.tab = t_item;
-                }
-            }
-        });
+        egui::Frame::NONE
+            .fill(egui::Color32::from_rgba_unmultiplied(255, 255, 255, 15))
+            .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 30)))
+            .corner_radius(egui::CornerRadius::same(255))
+            .inner_margin(egui::Margin::same(4))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let tabs = [
+                        (crate::Tab::Mods, "Моды"),
+                        (crate::Tab::Modpacks, "Модпаки"),
+                        (crate::Tab::ResourcePacks, "Ресурспаки"),
+                        (crate::Tab::Shaders, "Шейдеры"),
+                    ];
+                    for (t_item, lbl) in tabs {
+                        let is_sel = self.tab == t_item;
+                        let (r, resp) = ui.allocate_exact_size(egui::vec2(104.0, 28.0), egui::Sense::click());
+                        if is_sel {
+                            crate::ui_style::paint_true_ios_glass(ui.painter(), r, 255, 0.75);
+                        } else if resp.hovered() {
+                            ui.painter().rect_filled(r, egui::CornerRadius::same(255), egui::Color32::from_rgba_unmultiplied(255, 255, 255, 16));
+                        }
+                        let col = if is_sel { egui::Color32::WHITE } else { egui::Color32::from_rgba_unmultiplied(255, 255, 255, 145) };
+                        ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, lbl, egui::FontId::proportional(12.5), col);
+                        if resp.clicked() { self.tab = t_item; }
+                    }
+                });
+            });
         ui.add_space(8.0);
 
  crate::ui_style::card(ui, ac_cat, |ui| {

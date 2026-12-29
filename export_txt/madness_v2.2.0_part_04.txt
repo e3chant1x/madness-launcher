@@ -1,4 +1,639 @@
 
+// ==================== FILE: src/mrpack.rs ====================
+static PACK_INSTALL_LOCK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+use crate::api::{client, download_client_by_id, install_fabric_profile, ModLoader, ModProject};
+use crate::instances::{slugify, Instance};
+use crate::runner::LaunchProgress;
+use serde::Deserialize;
+use std::collections::HashMap;
+use std::fs;
+use std::io::{Cursor, Read};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use zip::ZipArchive;
+
+#[derive(Deserialize)]
+struct PackEnv {
+    client: Option<String>,
+}
+
+use std::path::{Component, Path, PathBuf};
+
+fn safe_join_inside(root: &Path, rel: &str) -> Result<PathBuf, String> {
+    let rel_path = Path::new(rel);
+    let mut clean = PathBuf::new();
+    for comp in rel_path.components() {
+        match comp {
+            Component::Normal(p) => clean.push(p),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(format!("Небезопасный путь в архиве .mrpack (Path Traversal): {}", rel));
+            }
+        }
+    }
+    let joined = root.join(&clean);
+    if !joined.starts_with(root) {
+        return Err(format!("Путь выходит за пределы инстанса: {}", rel));
+    }
+    Ok(joined)
+}
+
+#[derive(Deserialize)]
+struct PackFile {
+    path: String,
+    #[serde(default)]
+    hashes: HashMap<String, String>,
+    downloads: Vec<String>,
+    env: Option<PackEnv>,
+}
+
+#[derive(Deserialize)]
+struct MrpackIndex {
+    name: String,
+    dependencies: HashMap<String, String>,
+    files: Vec<PackFile>,
+}
+
+#[derive(Deserialize)]
+struct VerFile {
+    url: String,
+    primary: bool,
+}
+
+#[derive(Deserialize)]
+struct VerInfo {
+    id: String,
+    files: Vec<VerFile>,
+}
+
+pub fn install_modpack_async(
+    api_host: String,
+    project: ModProject,
+    game_ver: Option<String>,
+    loader: ModLoader,
+    preferred_ver_id: Option<String>,
+    proxy_url: String,
+    prog: Arc<Mutex<LaunchProgress>>,
+) {
+    if PACK_INSTALL_LOCK.swap(true, Ordering::SeqCst) {
+        if let Ok(mut p) = prog.lock() {
+            p.active = false;
+            p.message = "⏳ Другая сборка уже устанавливается. Дождись завершения.".to_owned();
+        }
+        return;
+    }
+    thread::spawn(move || {
+        struct LockGuard;
+        impl Drop for LockGuard { fn drop(&mut self) { PACK_INSTALL_LOCK.store(false, Ordering::SeqCst); } }
+        let _guard = LockGuard;
+        let res = run_install(&api_host, &project, game_ver.as_deref(), loader, preferred_ver_id.as_deref(), &proxy_url, &prog);
+        if let Ok(mut p) = prog.lock() {
+            p.active = false;
+            p.message = match res {
+                Ok(msg) => msg,
+                Err(e) => format!("❌ Ошибка установки модпака: {}", e),
+            };
+        }
+    });
+}
+
+fn run_install(
+    api_host: &str,
+    project: &ModProject,
+    game_ver: Option<&str>,
+    loader: ModLoader,
+    preferred_ver_id: Option<&str>,
+    proxy_url: &str,
+    prog: &Arc<Mutex<LaunchProgress>>,
+) -> Result<String, String> {
+    let base = format!("{}://{}", "https", api_host.trim().trim_start_matches("https://").trim_end_matches('/'));
+    let mut params = Vec::new();
+    if let Some(gv) = game_ver {
+        params.push(format!("game_versions=[\"{}\"]", gv));
+    }
+    if let Some(ld) = loader.slug() {
+        params.push(format!("loaders=[\"{}\"]", ld));
+    }
+    let url = if params.is_empty() {
+        format!("{}/v2/project/{}/version", base, project.project_id)
+    } else {
+        format!("{}/v2/project/{}/version?{}", base, project.project_id, params.join("&"))
+    };
+
+    let http = client(proxy_url)?;
+    let versions: Vec<VerInfo> = http.get(&url).send().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?.json().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+    let target = preferred_ver_id.and_then(|pid| versions.iter().find(|v| v.id == pid)).or_else(|| versions.first()).ok_or("Нет версии сборки под выбранный MC/загрузчик")?;
+    let file = target.files.iter().find(|f| f.primary).or(target.files.first()).ok_or("Нет .mrpack файла")?;
+
+    if let Ok(mut p) = prog.lock() {
+        p.message = format!("Скачивание архива сборки «{}»...", project.title);
+    }
+
+    let zip_bytes = http.get(&file.url).send().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?.bytes().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+    let mut archive = ZipArchive::new(Cursor::new(zip_bytes)).map_err(|e| format!("Ошибка ZIP: {}", e))?;
+
+    let mut index_str = String::new();
+    archive
+        .by_name("modrinth.index.json")
+        .map_err(|_| "В архиве нет modrinth.index.json".to_owned())?
+        .read_to_string(&mut index_str)
+        .map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+
+    let index: MrpackIndex = serde_json::from_str(&index_str).map_err(|e| format!("Ошибка JSON индекса: {}", e))?;
+    let mc_req = index.dependencies.get("minecraft").cloned().ok_or("В сборке не указана версия minecraft")?;
+    let fab_req = index.dependencies.get("fabric-loader").cloned();
+
+    let inst = Instance {
+        id: slugify(&index.name),
+        name: index.name.clone(),
+        mc_version: mc_req.clone(),
+        loader_name: if fab_req.is_some() { "Fabric".to_owned() } else { "Vanilla".to_owned() },
+        fabric_version: fab_req.clone(),
+        ram_gb: None,
+        jvm_args: String::new(),
+        gc_mode: Default::default(),
+        use_patched_core: false,
+        enable_profiler: false,
+    };
+    inst.save()?;
+    let inst_dir = inst.dir();
+
+    if let Ok(mut p) = prog.lock() {
+        p.message = format!("Установка ядра MC {} для «{}»...", mc_req, index.name);
+    }
+    let _ = download_client_by_id(&mc_req, proxy_url);
+    if let Some(ref fl) = fab_req {
+        let _ = install_fabric_profile(&mc_req, fl, proxy_url);
+    }
+
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+        let name = entry.name().map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?.into_owned();
+        if let Some(rel) = name.strip_prefix("overrides/") {
+            if !rel.is_empty() && !name.ends_with('/') {
+                let dest = safe_join_inside(&inst_dir, rel)?;
+                if let Some(parent) = dest.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                let mut buf = Vec::new();
+                if entry.read_to_end(&mut buf).is_ok() {
+                    let _ = fs::write(dest, buf);
+                }
+            }
+        }
+    }
+
+    let tasks: Vec<(String, String, Option<String>)> = index
+        .files
+        .into_iter()
+        .filter(|f| f.env.as_ref().and_then(|e| e.client.as_deref()) != Some("unsupported"))
+        .filter_map(|f| {
+            let sha = f.hashes.get("sha1").cloned();
+            f.downloads.into_iter().next().map(|u| (u, f.path, sha))
+        })
+        .collect();
+
+    let total = tasks.len();
+    if let Ok(mut p) = prog.lock() {
+        p.total = total;
+        p.done = 0;
+        p.message = format!("Установка модов сборки «{}»: 0 / {}", index.name, total);
+    }
+
+    let queue = Arc::new(Mutex::new(tasks));
+    let counter = Arc::new(AtomicUsize::new(0));
+    let mut handles = Vec::new();
+
+    for _ in 0..4 {
+        let q = Arc::clone(&queue);
+        let cnt = Arc::clone(&counter);
+        let pr = Arc::clone(prog);
+        let px = proxy_url.to_owned();
+        let rt = inst_dir.clone();
+        let pack_name = index.name.clone();
+
+        handles.push(thread::spawn(move || {
+            let Ok(hc) = client(&px) else { return };
+            loop {
+                let next = q.lock().unwrap_or_else(|e| e.into_inner()).pop();
+                let Some((dl_url, rel_path, expected_sha1)) = next else { break };
+                if let Ok(dest) = safe_join_inside(&rt, &rel_path) {
+                    let already_valid = dest.is_file() && expected_sha1.as_deref().map(|exp| {
+                        use sha1::{Digest, Sha1};
+                        let Ok(bytes) = fs::read(&dest) else { return false; };
+                        let mut h = Sha1::new();
+                        h.update(&bytes);
+                        let act: String = h.finalize().iter().map(|b| format!("{:02x}", b)).collect();
+                        act.eq_ignore_ascii_case(exp)
+                    }).unwrap_or(true);
+                    if !already_valid {
+                        if let Some(parent) = dest.parent() {
+                            let _ = fs::create_dir_all(parent);
+                        }
+                        if let Ok(resp) = hc.get(&dl_url).send() {
+                            if let Ok(b) = resp.bytes() {
+                                let hash_ok = if let Some(ref exp) = expected_sha1 {
+                                    use sha1::{Digest, Sha1};
+                                    let mut h = Sha1::new();
+                                    h.update(&b);
+                                    let act: String = h.finalize().iter().map(|byte| format!("{:02x}", byte)).collect();
+                                    &act == exp
+                                } else {
+                                    true
+                                };
+                                if hash_ok {
+                                    let _ = fs::write(&dest, &b);
+                                } else {
+                                    eprintln!("[MRPACK SHA1 MISMATCH]: {}", dest.display());
+                                }
+                            }
+                        }
+                    }
+                }
+                let done = cnt.fetch_add(1, Ordering::Relaxed) + 1;
+                if let Ok(mut p) = pr.lock() {
+                    p.done = done;
+                    p.message = format!("Сборка «{}»: {} / {} модов", pack_name, done, total);
+                }
+            }
+        }));
+    }
+
+    for h in handles {
+        let _ = h.join();
+    }
+
+    let mut manifest = crate::mod_versions::load_manifest(&inst_dir);
+    if let Ok(idx_again) = serde_json::from_str::<MrpackIndex>(&index_str) {
+        for pf in idx_again.files {
+            if let Some(dl) = pf.downloads.first() {
+                let parts: Vec<&str> = dl.split('/').collect();
+                if let Some(pos) = parts.iter().position(|&s| s == "data") {
+                    if let (Some(&pid), Some(&vid)) = (parts.get(pos + 1), parts.get(pos + 3)) {
+                        let fname = std::path::Path::new(&pf.path)
+                            .file_name()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        if fname.ends_with(".jar") {
+                            let title = fname.split('-').next().unwrap_or(&fname).to_owned();
+                            manifest.insert(
+                                fname.clone(),
+                                crate::mod_versions::InstalledModMeta {
+                                    project_id: pid.to_owned(),
+                                    title,
+                                    version_id: vid.to_owned(),
+                                    version_number: "из сборки".to_owned(),
+                                    filename: fname,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        let _ = crate::mod_versions::save_manifest(&inst_dir, &manifest);
+    }
+
+    Ok(format!("✅ Сборка «{}» (MC {}) добавлена во вкладку Играть!", index.name, mc_req))
+}
+
+
+// ==================== FILE: src/mrpack_export.rs ====================
+use crate::api::base_dir;
+use crate::instances::Instance;
+use crate::mod_versions::load_manifest;
+use serde::Serialize;
+use sha1::{Digest, Sha1};
+use sha2::Sha512;
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use zip::write::SimpleFileOptions;
+use zip::ZipWriter;
+
+#[derive(Serialize)]
+struct MrpackHashes {
+    sha1: String,
+    sha512: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MrpackIndexFile {
+    path: String,
+    hashes: MrpackHashes,
+    downloads: Vec<String>,
+    file_size: u64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MrpackIndex {
+    format_version: u32,
+    game: &'static str,
+    version_id: String,
+    name: String,
+    summary: String,
+    files: Vec<MrpackIndexFile>,
+    dependencies: HashMap<String, String>,
+}
+
+pub fn export_instance_mrpack(inst: &Instance, pack_ver: &str) -> Result<PathBuf, String> {
+    let out_dir = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).map(|h| PathBuf::from(h).join("Downloads")).ok().filter(|d| d.is_dir()).unwrap_or_else(|| base_dir().join("exports"));
+    fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
+    let clean_ver = if pack_ver.trim().is_empty() { "1.0.0" } else { pack_ver.trim() };
+    let out_path = out_dir.join(format!("{}-{}.mrpack", inst.id, clean_ver));
+
+    let file = File::create(&out_path).map_err(|e| e.to_string())?;
+    let mut zip = ZipWriter::new(file);
+    let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+
+    let manifest = load_manifest(&inst.dir());
+    let mods_dir = inst.dir().join("mods");
+    let mut index_files = Vec::new();
+
+    if let Ok(entries) = fs::read_dir(&mods_dir) {
+        for e in entries.flatten() {
+            let p = e.path();
+            let fname = e.file_name().to_string_lossy().into_owned();
+            if !p.is_file() || !fname.ends_with(".jar") { continue; }
+            let Ok(bytes) = fs::read(&p) else { continue; };
+
+            if let Some(meta) = manifest.get(&fname).filter(|m| !m.project_id.is_empty() && !m.version_id.is_empty()) {
+                let mut h1 = Sha1::new();
+                h1.update(&bytes);
+                let sha1: String = h1.finalize().iter().map(|b| format!("{:02x}", b)).collect();
+
+                let mut h512 = Sha512::new();
+                h512.update(&bytes);
+                let sha512: String = h512.finalize().iter().map(|b| format!("{:02x}", b)).collect();
+
+                let dl_url = format!("https://cdn.modrinth.com/data/{}/versions/{}/{}", meta.project_id, meta.version_id, fname);
+                index_files.push(MrpackIndexFile {
+                    path: format!("mods/{}", fname),
+                    hashes: MrpackHashes { sha1, sha512 },
+                    downloads: vec![dl_url],
+                    file_size: bytes.len() as u64,
+                });
+            } else {
+                zip.start_file(format!("overrides/mods/{}", fname), opts).map_err(|e| e.to_string())?;
+                zip.write_all(&bytes).map_err(|e| e.to_string())?;
+            }
+        }
+    }
+
+    for extra in ["options.txt", "icon.png"] {
+        let ep = inst.dir().join(extra);
+        if ep.is_file() {
+            if let Ok(b) = fs::read(&ep) {
+                zip.start_file(format!("overrides/{}", extra), opts).map_err(|e| e.to_string())?;
+                zip.write_all(&b).map_err(|e| e.to_string())?;
+            }
+        }
+    }
+    let cfg_dir = inst.dir().join("config");
+    if cfg_dir.is_dir() {
+        add_dir_to_zip(&mut zip, &cfg_dir, "overrides/config", opts)?;
+    }
+
+    let mut deps = HashMap::new();
+    deps.insert("minecraft".to_owned(), inst.mc_version.clone());
+    if let Some(ref fl) = inst.fabric_version {
+        deps.insert("fabric-loader".to_owned(), fl.clone());
+    }
+
+    let index = MrpackIndex {
+        format_version: 1,
+        game: "minecraft",
+        version_id: clean_ver.to_owned(),
+        name: inst.name.clone(),
+        summary: format!("Exported from Madness Launcher (MC {})", inst.mc_version),
+        files: index_files,
+        dependencies: deps,
+    };
+
+    let json = serde_json::to_string_pretty(&index).map_err(|e| e.to_string())?;
+    zip.start_file("modrinth.index.json", opts).map_err(|e| e.to_string())?;
+    zip.write_all(json.as_bytes()).map_err(|e| e.to_string())?;
+    zip.finish().map_err(|e| e.to_string())?;
+    Ok(out_path)
+}
+
+fn add_dir_to_zip(zip: &mut ZipWriter<File>, dir: &Path, prefix: &str, opts: SimpleFileOptions) -> Result<(), String> {
+    let Ok(entries) = fs::read_dir(dir) else { return Ok(()); };
+    for e in entries.flatten() {
+        let p = e.path();
+        let name = e.file_name().to_string_lossy().into_owned();
+        let rel = format!("{}/{}", prefix, name);
+        if p.is_dir() {
+            add_dir_to_zip(zip, &p, &rel, opts)?;
+        } else if p.is_file() {
+            if let Ok(b) = fs::read(&p) {
+                zip.start_file(&rel, opts).map_err(|e| e.to_string())?;
+                zip.write_all(&b).map_err(|e| e.to_string())?;
+            }
+        }
+    }
+    Ok(())
+}
+
+
+// ==================== FILE: src/multi_launch.rs ====================
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+#[derive(Clone)]
+pub struct RunningClient {
+    pub pid: u32,
+    pub instance_id: String,
+    pub instance_name: String,
+    pub profile_nick: String,
+    pub started_at: Instant,
+    pub afk_stop: Arc<AtomicBool>,
+}
+
+pub type SharedClients = Arc<Mutex<Vec<RunningClient>>>;
+
+pub fn new_shared_clients() -> SharedClients {
+    Arc::new(Mutex::new(Vec::new()))
+}
+
+pub fn cleanup_dead(clients: &SharedClients) {
+    if let Ok(mut list) = clients.lock() {
+        list.retain(|c| {
+            let alive = crate::afk_timer::is_pid_alive(c.pid);
+            if !alive {
+                c.afk_stop.store(true, Ordering::Relaxed);
+            }
+            alive
+        });
+    }
+}
+
+pub fn register_client(clients: &SharedClients, client: RunningClient) {
+    cleanup_dead(clients);
+    if let Ok(mut list) = clients.lock() {
+        list.push(client);
+    }
+}
+
+pub fn unregister_pid(clients: &SharedClients, pid: u32) {
+    if let Ok(mut list) = clients.lock() {
+        for c in list.iter().filter(|c| c.pid == pid) {
+            c.afk_stop.store(true, Ordering::Relaxed);
+        }
+        list.retain(|c| c.pid != pid);
+    }
+}
+
+
+// ==================== FILE: src/neoforge.rs ====================
+use crate::api::{base_dir, client};
+use serde::Deserialize;
+use serde_json::Value;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+#[derive(Deserialize)]
+struct MavenVersionsResp {
+    versions: Vec<String>,
+}
+
+pub struct NeoForgeProfile {
+    pub main_class: String,
+    pub extra_jvm_args: Vec<String>,
+    pub extra_game_args: Vec<String>,
+    pub lib_jars: Vec<PathBuf>,
+}
+
+pub fn latest_neoforge_for_mc(mc_ver: &str, proxy_url: &str) -> Result<String, String> {
+    let prefix = mc_ver
+        .strip_prefix("1.")
+        .map(|s| format!("{}.", s))
+        .ok_or_else(|| format!("NeoForge не поддерживает версию MC {}", mc_ver))?;
+
+    let host = "maven".to_owned() + ".neoforged" + ".net";
+    let url = format!("https://{}/api/maven/versions/releases/net/neoforged/neoforge", host);
+    let http = client(proxy_url)?;
+    let resp: MavenVersionsResp = http
+        .get(&url)
+        .send()
+        .map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?
+        .json()
+        .map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+
+    resp.versions
+        .into_iter()
+        .rev()
+        .find(|v| v.starts_with(&prefix) && !v.contains("beta"))
+        .or_else(|| None)
+        .ok_or_else(|| format!("Не найдена стабильная версия NeoForge для MC {}", mc_ver))
+}
+
+pub fn ensure_neoforge_profile(mc_ver: &str, java_bin: &str, proxy_url: &str) -> Result<NeoForgeProfile, String> {
+    let root = base_dir();
+    let nf_ver = latest_neoforge_for_mc(mc_ver, proxy_url)?;
+    let version_id = format!("neoforge-{}", nf_ver);
+    let ver_json = root.join("versions").join(&version_id).join(format!("{}.json", version_id));
+
+    if !ver_json.is_file() {
+        let lp = root.join("launcher_profiles.json");
+        if !lp.is_file() {
+            let _ = fs::write(&lp, r#"{"profiles":{}}"#);
+        }
+        let cache_dir = root.join("cache").join("neoforge");
+        fs::create_dir_all(&cache_dir).map_err(|e| e.to_string())?;
+        let installer_jar = cache_dir.join(format!("neoforge-{}-installer.jar", nf_ver));
+
+        if !installer_jar.is_file() {
+            let host = "maven".to_owned() + ".neoforged" + ".net";
+            let url = format!(
+                "https://{}/releases/net/neoforged/neoforge/{}/neoforge-{}-installer.jar",
+                host, nf_ver, nf_ver
+            );
+            let http = client(proxy_url)?;
+            let bytes = http
+                .get(&url)
+                .send()
+                .map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?
+                .bytes()
+                .map_err(|e| crate::errors::LauncherError::from_raw(e.to_string()).to_user_string())?;
+            fs::write(&installer_jar, &bytes).map_err(|e| e.to_string())?;
+        }
+
+        let out = Command::new(java_bin)
+            .arg("-jar")
+            .arg(&installer_jar)
+            .arg("--installClient")
+            .arg(&root)
+            .output()
+            .map_err(|e| format!("Не удалось запустить установщик NeoForge: {}", e))?;
+        if !out.status.success() || !ver_json.is_file() {
+            let err_txt = String::from_utf8_lossy(&out.stderr);
+            return Err(format!("Ошибка установки NeoForge {}: {}", nf_ver, err_txt.chars().take(200).collect::<String>()));
+        }
+    }
+
+    parse_neoforge_json(&ver_json, &root.join("libraries"), &version_id)
+}
+
+fn parse_neoforge_json(ver_json: &Path, libs_dir: &Path, version_id: &str) -> Result<NeoForgeProfile, String> {
+    let raw = fs::read_to_string(ver_json).map_err(|e| e.to_string())?;
+    let val: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+    let main_class = val["mainClass"].as_str().unwrap_or("cpw.mods.bootstraplauncher.BootstrapLauncher").to_owned();
+
+    let cp_sep = if cfg!(windows) { ";" } else { ":" };
+    let libs_str = libs_dir.to_string_lossy();
+    let subst = |s: &str| -> String {
+        s.replace("${library_directory}", &libs_str)
+            .replace("${classpath_separator}", cp_sep)
+            .replace("${version_name}", version_id)
+    };
+
+    let mut extra_jvm_args = Vec::new();
+    if let Some(arr) = val["arguments"]["jvm"].as_array() {
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                extra_jvm_args.push(subst(s));
+            }
+        }
+    }
+
+    let mut extra_game_args = Vec::new();
+    if let Some(arr) = val["arguments"]["game"].as_array() {
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                extra_game_args.push(subst(s));
+            }
+        }
+    }
+
+    let mut lib_jars = Vec::new();
+    if let Some(libs) = val["libraries"].as_array() {
+        for lib in libs {
+            if let Some(rel) = lib["downloads"]["artifact"]["path"].as_str() {
+                let p = libs_dir.join(rel);
+                if p.is_file() {
+                    lib_jars.push(p);
+                }
+            }
+        }
+    }
+
+    Ok(NeoForgeProfile {
+        main_class,
+        extra_jvm_args,
+        extra_game_args,
+        lib_jars,
+    })
+}
+
+
 // ==================== FILE: src/onboarding.rs ====================
 use crate::Tab;
 use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
@@ -12,12 +647,27 @@ pub struct OnboardingTour {
     pub step_started: f64,
     pub skip_typing: bool,
     pub nav_rects: HashMap<Tab, Rect>,
+    pub extra_rects: HashMap<&'static str, Rect>,
+    pub anim_cut: Option<Rect>,
+    pub anim_card: Option<Pos2>,
+    pub pulse_t: f32,
 }
 
 impl Default for OnboardingTour {
     fn default() -> Self {
         let done = Self::marker_path().exists();
-        Self { active: !done, welcome: true, step: 0, step_started: 0.0, skip_typing: false, nav_rects: HashMap::new() }
+        Self {
+            active: !done,
+            welcome: true,
+            step: 0,
+            step_started: 0.0,
+            skip_typing: false,
+            nav_rects: HashMap::new(),
+            extra_rects: HashMap::new(),
+            anim_cut: None,
+            anim_card: None,
+            pulse_t: 0.0,
+        }
     }
 }
 
@@ -33,21 +683,30 @@ impl OnboardingTour {
         let _ = std::fs::write(p, "1");
     }
 
-    pub fn render(&mut self, ctx: &egui::Context, current_tab: &mut Tab) {
+    pub fn render(&mut self, ctx: &egui::Context, current_tab: &mut Tab, accent: Color32) {
         if !self.active { return; }
         let scr = ctx.input(|i| i.viewport_rect());
         let now = ctx.input(|i| i.time);
-        let veil = Color32::from_rgba_unmultiplied(232, 236, 244, 148);
-        let card_bg = Color32::from_rgba_unmultiplied(246, 248, 252, 250);
-        let dark = Color32::from_rgb(18, 21, 27);
-        let body_col = Color32::from_rgb(42, 47, 58);
-        let muted = Color32::from_rgb(112, 120, 136);
+        let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.05);
+        let reduced = crate::ui_style::prefers_reduced_motion();
 
-        let steps: [(Tab, &str, &str); 4] = [
-            (Tab::QuickLaunch, "Вкладка «Играть»", "Здесь ты запускаешь игру: выбираешь мир или сервер и жмёшь «Играть». Кнопки подстраиваются под выбранную тему."),
-            (Tab::Instances, "Вкладка «Сборки»", "Твои сборки. Можно создать новую, выбрать загрузчик и версию Minecraft, а потом настроить моды."),
-            (Tab::Mods, "Каталог модов", "Здесь ищешь моды и ресурспаки для выбранной сборки. Совместимость по версии и загрузчику проверяется автоматически."),
-            (Tab::Settings, "Настройки", "Темы, звук, граф зависимостей и прочее. Всё можно поменять под себя."),
+        if self.pulse_t > 0.001 {
+            self.pulse_t = (self.pulse_t - dt * 3.2).max(0.0);
+            ctx.request_repaint();
+        }
+
+        let veil = Color32::from_rgba_unmultiplied(6, 9, 14, 162);
+        let title_col = Color32::from_rgb(245, 248, 255);
+        let body_col = Color32::from_rgb(195, 205, 222);
+
+        let steps: [(Tab, Option<&'static str>, &str, &str); 7] = [
+            (Tab::QuickLaunch, None, "1. Главный экран «Играть»", "Здесь открывается панорама версии, быстрый вход на любимые сервера с живым пингом и запуск одиночных миров."),
+            (Tab::QuickLaunch, Some("play_footer"), "2. Быстрый старт и профиль", "Внизу меню всегда под рукой кнопка «ИГРАТЬ» для активной сборки и статус вашего аккаунта."),
+            (Tab::Instances, None, "3. Управление сборками", "Создавайте профили на Fabric, NeoForge, Horizon или Vanilla, настраивайте выделение RAM и импортируйте .mrpack."),
+            (Tab::Mods, None, "4. Единый каталог Modrinth", "Моды, модпаки, ресурспаки и шейдеры в одном окне — с автоподбором версий под вашу сборку."),
+            (Tab::InstMods, None, "5. Моды сборки и защита", "Включайте и отключайте моды в один клик, обновляйте их и решайте конфликты зависимостей."),
+            (Tab::Graph, None, "6. Граф зависимостей", "Интерактивная карта связей между модами с поиском циклов и несовместимых библиотек."),
+            (Tab::Settings, None, "7. Настройки, профили и AFK", "Темы оформления, мульти-профили с шифрованием паролей, внешний AFK-таймер и лимит мульти-запуска."),
         ];
 
         egui::Area::new(egui::Id::unique("onboarding_tour_overlay"))
@@ -57,62 +716,83 @@ impl OnboardingTour {
                 let p = ui.painter();
                 if self.welcome {
                     p.rect_filled(scr, 0.0, veil);
-                    let w_rect = Rect::from_center_size(scr.center(), Vec2::new(430.0, 195.0));
-                    p.rect(w_rect, CornerRadius::same(20), card_bg, Stroke::new(1.0, Color32::WHITE), StrokeKind::Inside);
+                    let scale = 1.0 - self.pulse_t * 0.025;
+                    let w_rect = Rect::from_center_size(scr.center(), Vec2::new(450.0, 205.0) * scale);
+                    crate::ui_style::paint_true_ios_glass(p, w_rect, 22, self.pulse_t);
+
                     ui.scope_builder(egui::UiBuilder::new().max_rect(w_rect.shrink(24.0)), |ui| {
-                        ui.label(egui::RichText::new("Добро пожаловать в Madness Launcher").size(18.0).strong().color(dark));
-                        ui.add_space(10.0);
-                        ui.label(egui::RichText::new("Короткий тур по основным разделам: запуск игры, сборки, каталог модов и настройки. Займёт меньше минуты.").size(13.0).color(body_col));
+                        ui.label(egui::RichText::new("MADNESS LAUNCHER").size(10.5).monospace().strong().color(accent));
+                        ui.add_space(4.0);
+                        ui.label(egui::RichText::new("Добро пожаловать").size(20.0).strong().color(title_col));
+                        ui.add_space(8.0);
+                        ui.label(egui::RichText::new("Короткий путеводитель по 7 ключевым точкам: запуск, сборки, каталог Modrinth, граф модов и мульти-профили.").size(13.0).color(body_col));
                         ui.add_space(18.0);
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let start_b = egui::Button::new(egui::RichText::new("Начать").strong().size(12.0).color(Color32::WHITE))
-                                .fill(dark).corner_radius(CornerRadius::same(255)).min_size(Vec2::new(92.0, 30.0));
-                            if ui.add(start_b).clicked() {
-                                self.welcome = false;
-                                self.step = 0;
-                                self.step_started = now;
-                                self.skip_typing = false;
+                            if crate::ui_style::accent_pill_btn(ui, "Начать гид", accent, Vec2::new(108.0, 30.0)).clicked() {
+                                self.pulse_t = 1.0; self.welcome = false; self.step = 0; self.step_started = now; self.skip_typing = false;
                                 *current_tab = steps[0].0;
                             }
-                            let skip_b = egui::Button::new(egui::RichText::new("Пропустить").size(12.0).color(muted))
-                                .fill(Color32::TRANSPARENT).stroke(Stroke::NONE).min_size(Vec2::new(88.0, 30.0));
-                            if ui.add(skip_b).clicked() { self.finish(); }
+                            if crate::ui_style::pill_btn(ui, "Пропустить", accent, false).clicked() { self.finish(); }
                         });
                     });
                     return;
                 }
-
-                let (t_tab, title, full_text) = steps[self.step];
+                let (t_tab, extra_key, title, full_text) = steps[self.step];
                 *current_tab = t_tab;
-                let cut = self.nav_rects.get(&t_tab).copied()
-                    .unwrap_or_else(|| Rect::from_min_size(Pos2::new(scr.left() + 10.0, scr.top() + 80.0), Vec2::new(176.0, 30.0)))
-                    .expand(10.0);
+                let raw_target = extra_key
+                    .and_then(|k| self.extra_rects.get(k).copied())
+                    .or_else(|| self.nav_rects.get(&t_tab).copied())
+                    .unwrap_or_else(|| Rect::from_min_size(Pos2::new(scr.left() + 10.0, scr.top() + 80.0), Vec2::new(176.0, 30.0)));
+                let target_cut = raw_target.expand(8.0);
+
+                let cut = match self.anim_cut {
+                    Some(prev) if !reduced => {
+                        let k = (dt * 13.0).min(1.0);
+                        let next_r = Rect::from_min_max(prev.min.lerp(target_cut.min, k), prev.max.lerp(target_cut.max, k));
+                        if (next_r.min - target_cut.min).length() > 0.4 { ctx.request_repaint(); }
+                        next_r
+                    }
+                    _ => target_cut,
+                };
+                self.anim_cut = Some(cut);
 
                 p.rect_filled(Rect::from_min_max(scr.min, Pos2::new(scr.right(), cut.top().max(scr.top()))), 0.0, veil);
                 p.rect_filled(Rect::from_min_max(Pos2::new(scr.left(), cut.bottom().min(scr.bottom())), scr.max), 0.0, veil);
                 p.rect_filled(Rect::from_min_max(Pos2::new(scr.left(), cut.top()), Pos2::new(cut.left().max(scr.left()), cut.bottom())), 0.0, veil);
                 p.rect_filled(Rect::from_min_max(Pos2::new(cut.right().min(scr.right()), cut.top()), Pos2::new(scr.right(), cut.bottom())), 0.0, veil);
 
-                p.rect_stroke(cut.expand(6.0), CornerRadius::same(24), Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 80)), StrokeKind::Outside);
-                p.rect_stroke(cut, CornerRadius::same(18), Stroke::new(1.5, Color32::WHITE), StrokeKind::Inside);
+                p.rect_stroke(cut.expand(4.0 + self.pulse_t * 3.0), CornerRadius::same(16), Stroke::new(1.0, Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 80)), StrokeKind::Outside);
+                p.rect_stroke(cut, CornerRadius::same(12), Stroke::new(1.5, Color32::from_rgba_unmultiplied(255, 255, 255, 190)), StrokeKind::Inside);
 
-                let c_pos = Pos2::new((cut.right() + 20.0).min(scr.right() - 375.0), cut.top().clamp(scr.top() + 54.0, scr.bottom() - 235.0));
-                let c_rect = Rect::from_min_size(c_pos, Vec2::new(355.0, 215.0));
-                p.rect(c_rect, CornerRadius::same(18), card_bg, Stroke::new(1.0, Color32::WHITE), StrokeKind::Inside);
+                let target_c_pos = Pos2::new(
+                    (cut.right() + 24.0).min(scr.right() - 390.0),
+                    (cut.center().y - 108.0).clamp(scr.top() + 56.0, scr.bottom() - 236.0),
+                );
+                let c_pos = match self.anim_card {
+                    Some(prev) if !reduced => {
+                        let k = (dt * 11.0).min(1.0);
+                        let np = prev.lerp(target_c_pos, k);
+                        if (np - target_c_pos).length() > 0.4 { ctx.request_repaint(); }
+                        np
+                    }
+                    _ => target_c_pos,
+                };
+                self.anim_card = Some(c_pos);
+
+                let pulse_scale = 1.0 - self.pulse_t * 0.022;
+                let base_rect = Rect::from_min_size(c_pos, Vec2::new(370.0, 218.0));
+                let c_rect = Rect::from_center_size(base_rect.center(), base_rect.size() * pulse_scale);
+                crate::ui_style::paint_true_ios_glass(p, c_rect, 20, self.pulse_t);
 
                 let chars_total = full_text.chars().count();
-                let typed = if self.skip_typing || crate::ui_style::prefers_reduced_motion() {
-                    chars_total
-                } else {
-                    (((now - self.step_started).max(0.0) * 55.0) as usize).min(chars_total)
-                };
+                let typed = if self.skip_typing || reduced { chars_total } else { (((now - self.step_started).max(0.0) * 70.0) as usize).min(chars_total) };
                 if typed < chars_total { ctx.request_repaint(); }
                 let shown_text: String = full_text.chars().take(typed).collect();
 
                 ui.scope_builder(egui::UiBuilder::new().max_rect(c_rect.shrink(18.0)), |ui| {
-                    ui.label(egui::RichText::new(format!("ШАГ {} ИЗ {}", self.step + 1, steps.len())).size(10.0).monospace().color(muted));
+                    ui.label(egui::RichText::new(format!("ШАГ {} ИЗ {}", self.step + 1, steps.len())).size(10.0).monospace().strong().color(accent));
                     ui.add_space(4.0);
-                    ui.label(egui::RichText::new(title).size(16.0).strong().color(dark));
+                    ui.label(egui::RichText::new(title).size(16.0).strong().color(title_col));
                     ui.add_space(8.0);
                     ui.allocate_ui(Vec2::new(ui.available_width(), 68.0), |ui| {
                         ui.label(egui::RichText::new(shown_text).size(12.5).color(body_col));
@@ -120,27 +800,24 @@ impl OnboardingTour {
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
                         for i in 0..steps.len() {
-                            let (dr, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
-                            let col = if i == self.step { dark } else { Color32::from_rgba_unmultiplied(18, 21, 27, 55) };
-                            ui.painter().circle_filled(dr.center(), if i == self.step { 3.5 } else { 2.8 }, col);
+                            let (dr, _) = ui.allocate_exact_size(Vec2::new(if i == self.step { 14.0 } else { 7.0 }, 8.0), Sense::hover());
+                            if i == self.step {
+                                ui.painter().rect_filled(Rect::from_center_size(dr.center(), Vec2::new(12.0, 5.0)), CornerRadius::same(255), accent);
+                            } else {
+                                ui.painter().circle_filled(dr.center(), 2.5, Color32::from_rgba_unmultiplied(255, 255, 255, 55));
+                            }
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let next_lbl = if self.step + 1 == steps.len() { "Завершить" } else { "Продолжить" };
-                            let nb = egui::Button::new(egui::RichText::new(next_lbl).strong().size(11.5).color(Color32::WHITE))
-                                .fill(dark).corner_radius(CornerRadius::same(255)).min_size(Vec2::new(96.0, 28.0));
-                            if ui.add(nb).clicked() {
+                            let next_lbl = if self.step + 1 == steps.len() { "Завершить" } else { "Далее" };
+                            if crate::ui_style::accent_pill_btn(ui, next_lbl, accent, Vec2::new(92.0, 28.0)).clicked() {
+                                self.pulse_t = 1.0;
                                 if typed < chars_total { self.skip_typing = true; }
-                                else if self.step + 1 < steps.len() {
-                                    self.step += 1; self.step_started = now; self.skip_typing = false;
-                                } else { self.finish(); }
+                                else if self.step + 1 < steps.len() { self.step += 1; self.step_started = now; self.skip_typing = false; }
+                                else { self.finish(); }
                             }
-                            let sb = egui::Button::new(egui::RichText::new("Пропустить").size(11.5).color(muted))
-                                .fill(Color32::TRANSPARENT).stroke(Stroke::NONE).min_size(Vec2::new(78.0, 28.0));
-                            if ui.add(sb).clicked() { self.finish(); }
-                            if self.step > 0 {
-                                let bb = egui::Button::new(egui::RichText::new("Назад").size(11.5).color(body_col))
-                                    .fill(Color32::from_rgba_unmultiplied(18, 21, 27, 14)).corner_radius(CornerRadius::same(255)).min_size(Vec2::new(62.0, 28.0));
-                                if ui.add(bb).clicked() { self.step -= 1; self.step_started = now; self.skip_typing = false; }
+                            if crate::ui_style::pill_btn(ui, "Пропустить", accent, false).clicked() { self.finish(); }
+                            if self.step > 0 && crate::ui_style::pill_btn(ui, "Назад", accent, false).clicked() {
+                                self.pulse_t = 1.0; self.step -= 1; self.step_started = now; self.skip_typing = false;
                             }
                         });
                     });
@@ -1014,526 +1691,223 @@ impl ParallaxWallpaper {
 }
 
 
-// ==================== FILE: src/pixel_sunset.rs ====================
-use eframe::egui::{self, Vec2};
-#[derive(Default)]
-pub struct PixelSunsetBg { pub enabled: bool }
-impl PixelSunsetBg {
-    pub fn update_and_paint(&mut self, _: &egui::Context, _: Vec2) {}
-}
-
-
-// ==================== FILE: src/profiler.rs ====================
-use eframe::egui::{self, Color32, CornerRadius};
+// ==================== FILE: src/pheromone_search.rs ====================
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum GcMode {
-    #[default]
-    G1GC,
-    ZGC,
-    Shenandoah,
-}
-
-impl GcMode {
-    pub const ALL: [Self; 3] = [Self::G1GC, Self::ZGC, Self::Shenandoah];
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::G1GC => "G1GC (Standard)",
-            Self::ZGC => "ZGC (Low Latency)",
-            Self::Shenandoah => "Shenandoah GC",
-        }
-    }
-
-    pub fn jvm_flags(self) -> &'static [&'static str] {
-        match self {
-            Self::G1GC => &[
-                "-XX:+UseG1GC",
-                "-XX:+UnlockExperimentalVMOptions",
-                "-XX:G1NewSizePercent=20",
-                "-XX:G1ReservePercent=20",
-                "-XX:MaxGCPauseMillis=50",
-                "-XX:G1HeapRegionSize=32M",
-            ],
-            Self::ZGC => &["-XX:+UseZGC", "-XX:+AlwaysPreTouch"],
-            Self::Shenandoah => &["-XX:+UseShenandoahGC", "-XX:+AlwaysPreTouch"],
-        }
-    }
-}
+const MIN_WEIGHT: f64 = 0.15;
+const INITIAL_SCOUT_WEIGHT: f64 = 1.0;
+const REINFORCE_DELTA: f64 = 3.5;
+const EVAPORATION_RATE_PER_DAY: f64 = 0.08;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
-pub struct BenchmarkRecord {
-    pub id: String,
-    pub timestamp: u64,
-    pub label: String,
-    pub patched: bool,
-    pub patched_classes: usize,
-    pub gc_mode: String,
-    pub gc_count: usize,
-    pub avg_pause_ms: f64,
-    pub p99_pause_ms: f64,
-    pub max_pause_ms: f64,
-    pub total_pause_ms: f64,
-    pub jfr_file: Option<String>,
-}
-
-pub fn load_benchmarks(inst_dir: &Path) -> Vec<BenchmarkRecord> {
-    fs::read_to_string(inst_dir.join("benchmarks.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
-}
-
-pub fn save_benchmarks(inst_dir: &Path, list: &[BenchmarkRecord]) {
-    if let Ok(json) = serde_json::to_string_pretty(list) {
-        let _ = fs::write(inst_dir.join("benchmarks.json"), json);
-    }
-}
-
-pub struct ActiveProfileSession {
-    pub run_id: String,
-    pub label: String,
-    pub patched: bool,
-    pub patched_classes: usize,
-    pub gc_mode: String,
-    pub gc_log_path: PathBuf,
-    pub jfr_path: PathBuf,
-}
-
-pub fn prepare_profile_session(
-    inst_dir: &Path,
-    label: &str,
-    patched: bool,
-    patched_classes: usize,
-    gc_mode: GcMode,
-) -> (ActiveProfileSession, Vec<String>) {
-    let prof_dir = inst_dir.join("profiles");
-    let _ = fs::create_dir_all(&prof_dir);
-    let ts = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    let run_id = format!("run_{}", ts);
-    let gc_log_path = prof_dir.join(format!("{}_gc.log", run_id));
-    let jfr_path = prof_dir.join(format!("{}.jfr", run_id));
-    let flags = vec![
-        format!("-Xlog:gc*:file={}:time,uptime,level,tags", gc_log_path.display()),
-        format!("-XX:StartFlightRecording=filename={},settings=profile,dumponexit=true", jfr_path.display()),
-    ];
-    (ActiveProfileSession { run_id, label: label.to_owned(), patched, patched_classes, gc_mode: gc_mode.label().to_owned(), gc_log_path, jfr_path }, flags)
-}
-
-pub fn parse_gc_pauses_ms(gc_log_text: &str) -> Vec<f64> {
-    let mut pauses = Vec::new();
-    for line in gc_log_text.lines() {
-        if !line.contains("Pause") && !line.contains("pause") { continue; }
-        if let Some(last_tok) = line.split_whitespace().last() {
-            if let Some(num_str) = last_tok.strip_suffix("ms") {
-                if let Ok(val) = num_str.replace(',', ".").parse::<f64>() {
-                    if (0.0..60_000.0).contains(&val) {
-                        pauses.push(val);
-                    }
-                }
-            }
-        }
-    }
-    pauses
-}
-
-pub fn finalize_profile_session(inst_dir: &Path, session: &ActiveProfileSession) -> Option<BenchmarkRecord> {
-    let raw_gc = fs::read_to_string(&session.gc_log_path).ok()?;
-    let mut pauses = parse_gc_pauses_ms(&raw_gc);
-    pauses.sort_by(|a, b| a.total_cmp(b));
-
-    let count = pauses.len();
-    let total: f64 = pauses.iter().sum();
-    let avg = if count > 0 { total / count as f64 } else { 0.0 };
-    let max = pauses.last().copied().unwrap_or(0.0);
-    let p99 = if count > 0 {
-        let idx = (((count as f64) * 0.99).ceil() as usize).saturating_sub(1).min(count - 1);
-        pauses[idx]
-    } else {
-        0.0
-    };
-
-    let ts = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    let rec = BenchmarkRecord {
-        id: session.run_id.clone(),
-        timestamp: ts,
-        label: session.label.clone(),
-        patched: session.patched,
-        patched_classes: session.patched_classes,
-        gc_mode: session.gc_mode.clone(),
-        gc_count: count,
-        avg_pause_ms: avg,
-        p99_pause_ms: p99,
-        max_pause_ms: max,
-        total_pause_ms: total,
-        jfr_file: session.jfr_path.is_file().then(|| session.jfr_path.to_string_lossy().into_owned()),
-    };
-
-    let mut all = load_benchmarks(inst_dir);
-    all.insert(0, rec.clone());
-    all.truncate(30);
-    save_benchmarks(inst_dir, &all);
-    Some(rec)
-}
-
-pub fn render_benchmark_panel(ui: &mut egui::Ui, inst_dir: Option<&Path>, ac: Color32, status_out: &mut String) {
-    egui::Frame::group(ui.style()).corner_radius(CornerRadius::same(10)).show(ui, |ui| {
-        ui.horizontal(|ui| {
-            ui.strong(egui::RichText::new("🔬 A/B Бенчмарк ядра и GC (JFR + -Xlog:gc*)").color(ac));
-            if let Some(dir) = inst_dir {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("📂 core_patch/classes").clicked() {
-                        let d = dir.join("core_patch").join("classes");
-                        let _ = fs::create_dir_all(&d);
-                        let _ = open::that(d);
-                    }
-                    if ui.small_button("🗑 Сброс").clicked() {
-                        let _ = fs::remove_file(dir.join("benchmarks.json"));
-                        *status_out = "История замеров очищена.".to_owned();
-                    }
-                });
-            }
-        });
-
-        let Some(dir) = inst_dir else {
-            ui.label(egui::RichText::new("Выберите активную сборку во вкладке «Играть».").weak());
-            return;
-        };
-        let records = load_benchmarks(dir);
-        if records.is_empty() {
-            ui.label(egui::RichText::new("Замеров нет. Включите «JFR + GC профилирование» в настройках сборки и запустите игру.").small().weak());
-            return;
-        }
-        ui.add_space(4.0);
-        egui::ScrollArea::vertical().max_height(155.0).show(ui, |ui| {
-            for r in &records {
-                egui::Frame::NONE.fill(Color32::from_rgba_unmultiplied(20, 25, 36, 220)).corner_radius(CornerRadius::same(7)).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        let tag = if r.patched {
-                            egui::RichText::new(format!("⚡ PATCH ({} cl)", r.patched_classes)).strong().color(ac)
-                        } else {
-                            egui::RichText::new("📦 VANILLA").strong().color(Color32::from_rgb(175, 190, 210))
-                        };
-                        ui.label(tag);
-                        ui.separator();
-                        ui.label(egui::RichText::new(&r.gc_mode).monospace().small());
-                        ui.separator();
-                        ui.label(egui::RichText::new(format!("GC: {} | Avg: {:.2}ms | P99: {:.2}ms | Max: {:.2}ms", r.gc_count, r.avg_pause_ms, r.p99_pause_ms, r.max_pause_ms)).monospace().small().color(if r.max_pause_ms > 25.0 { Color32::from_rgb(255, 110, 110) } else { Color32::from_rgb(130, 245, 175) }));
-                        if let Some(ref jfr) = r.jfr_file {
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.small_button("📊 JFR Summary").clicked() {
-                                    if let Ok(out) = Command::new("jfr").args(["summary", jfr]).output() {
-                                        let summary_path = Path::new(jfr).with_extension("summary.txt");
-                                        let _ = fs::write(&summary_path, &out.stdout);
-                                        let _ = open::that(&summary_path);
-                                        *status_out = format!("Сводка JFR: {}", summary_path.display());
-                                    } else {
-                                        *status_out = "Утилита jfr не найдена в PATH".to_owned();
-                                    }
-                                }
-                            });
-                        }
-                    });
-                });
-                ui.add_space(3.0);
-            }
-        });
-    });
-}
-
-
-// ==================== FILE: src/profiles.rs ====================
-use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
-use std::fmt;
-use std::fs;
-use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
-
-#[derive(Serialize, Deserialize, Clone)]
-pub struct OfflineProfile {
-    pub id: String,
-    pub nick: String,
-    pub password_enc: String,
-    #[serde(default)]
-    pub favorite_server: Option<String>,
-    #[serde(default)]
-    pub note: String,
-    #[serde(default)]
-    pub created_at: String,
-}
-
-impl fmt::Debug for OfflineProfile {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("OfflineProfile")
-            .field("id", &self.id)
-            .field("nick", &self.nick)
-            .field("password_enc", &"***")
-            .field("favorite_server", &self.favorite_server)
-            .field("note", &self.note)
-            .field("created_at", &self.created_at)
-            .finish()
-    }
+pub struct PathEntry {
+    pub path: String,
+    pub resource_type: String,
+    pub weight: f64,
+    pub last_used_unix: u64,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(default)]
-pub struct ProfileStore {
-    pub profiles: Vec<OfflineProfile>,
+pub struct PathsCache {
+    pub entries: Vec<PathEntry>,
 }
 
-fn keystream(len: usize) -> Vec<u8> {
-    let seed = format!(
-        "madness-vault:{}:{}",
-        std::env::var("USER").or_else(|_| std::env::var("USERNAME")).unwrap_or_else(|_| "local".into()),
-        std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).unwrap_or_else(|_| "root".into())
-    );
-    let mut out = Vec::with_capacity(len);
-    let mut counter = 0u32;
-    while out.len() < len {
-        let mut h = Sha256::new();
-        h.update(seed.as_bytes());
-        h.update(counter.to_le_bytes());
-        out.extend_from_slice(&h.finalize());
-        counter += 1;
-    }
-    out.truncate(len);
-    out
+static GLOBAL_CACHE: OnceLock<Arc<Mutex<PathsCache>>> = OnceLock::new();
+static SCOUT_RUNNING: AtomicBool = AtomicBool::new(false);
+
+fn now_unix() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
-pub fn encode_secret(plain: &str) -> String {
-    if plain.is_empty() { return String::new(); }
-    let bytes = plain.as_bytes();
-    let ks = keystream(bytes.len());
-    bytes.iter().zip(ks.iter()).map(|(b, k)| format!("{:02x}", b ^ k)).collect()
+pub fn cache_file_path() -> PathBuf {
+    crate::config::config_path().with_file_name("paths_cache.json")
 }
 
-pub fn decode_secret(enc: &str) -> String {
-    if enc.len() < 2 || enc.len() % 2 != 0 { return String::new(); }
-    let cipher: Vec<u8> = (0..enc.len())
-        .step_by(2)
-        .filter_map(|i| u8::from_str_radix(&enc[i..i + 2], 16).ok())
-        .collect();
-    let ks = keystream(cipher.len());
-    let plain: Vec<u8> = cipher.iter().zip(ks.iter()).map(|(b, k)| b ^ k).collect();
-    String::from_utf8(plain).unwrap_or_default()
+pub fn shared_cache() -> Arc<Mutex<PathsCache>> {
+    Arc::clone(GLOBAL_CACHE.get_or_init(|| {
+        let mut loaded = PathsCache::load_from_disk();
+        loaded.evaporate_and_prune();
+        let _ = loaded.save_to_disk();
+        Arc::new(Mutex::new(loaded))
+    }))
 }
 
-pub fn profiles_path() -> PathBuf {
-    crate::config::config_path().with_file_name("profiles.json")
-}
-
-fn format_date_now() -> String {
-    let secs = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    let days = secs / 86400;
-    let rem = secs % 86400;
-    let h = rem / 3600;
-    let m = (rem % 3600) / 60;
-    format!("day-{} {:02}:{:02} UTC", days, h, m)
-}
-
-impl ProfileStore {
-    pub fn load() -> Self {
-        let p = profiles_path();
+impl PathsCache {
+    fn load_from_disk() -> Self {
+        let p = cache_file_path();
         if let Ok(raw) = fs::read_to_string(&p) {
-            if let Ok(st) = serde_json::from_str::<ProfileStore>(&raw) {
-                return st;
+            if let Ok(parsed) = serde_json::from_str::<PathsCache>(&raw) {
+                return parsed;
             }
         }
         Self::default()
     }
 
-    pub fn save(&self) -> Result<(), String> {
-        let p = profiles_path();
+    pub fn save_to_disk(&self) -> Result<(), String> {
+        let p = cache_file_path();
         if let Some(par) = p.parent() {
             fs::create_dir_all(par).map_err(|e| e.to_string())?;
         }
         let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
         let tmp = p.with_extension("json.tmp");
         fs::write(&tmp, &json).map_err(|e| e.to_string())?;
-        fs::rename(&tmp, &p).map_err(|e| e.to_string())?;
+        fs::rename(&tmp, &p).map_err(|e| e.to_string())
+    }
+
+    pub fn evaporate_and_prune(&mut self) {
+        let now = now_unix();
+        self.entries.retain_mut(|e| {
+            if !Path::new(&e.path).exists() { return false; }
+            let age_days = (now.saturating_sub(e.last_used_unix)) as f64 / 86400.0;
+            if age_days > 0.01 {
+                e.weight *= (1.0 - EVAPORATION_RATE_PER_DAY).powf(age_days);
+            }
+            e.weight >= MIN_WEIGHT
+        });
+    }
+
+    pub fn query_sorted(&self, resource_type: &str) -> Vec<PathBuf> {
+        let mut matched: Vec<&PathEntry> = self
+            .entries
+            .iter()
+            .filter(|e| e.resource_type == resource_type && Path::new(&e.path).exists())
+            .collect();
+        matched.sort_by(|a, b| b.weight.partial_cmp(&a.weight).unwrap_or(std::cmp::Ordering::Equal));
+        matched.into_iter().map(|e| PathBuf::from(&e.path)).collect()
+    }
+
+    pub fn reinforce(&mut self, path: &Path, resource_type: &str) {
+        let norm = path.to_string_lossy().into_owned();
+        if norm.is_empty() || !path.exists() { return; }
+        let now = now_unix();
+        if let Some(existing) = self.entries.iter_mut().find(|e| e.path == norm && e.resource_type == resource_type) {
+            existing.weight = (existing.weight + REINFORCE_DELTA).min(100.0);
+            existing.last_used_unix = now;
+        } else {
+            self.entries.push(PathEntry {
+                path: norm,
+                resource_type: resource_type.to_owned(),
+                weight: INITIAL_SCOUT_WEIGHT + REINFORCE_DELTA,
+                last_used_unix: now,
+            });
+        }
+    }
+
+    pub fn deposit_scout_trail(&mut self, path: &Path, resource_type: &str) {
+        let norm = path.to_string_lossy().into_owned();
+        if norm.is_empty() || !path.exists() { return; }
+        if !self.entries.iter().any(|e| e.path == norm && e.resource_type == resource_type) {
+            self.entries.push(PathEntry {
+                path: norm,
+                resource_type: resource_type.to_owned(),
+                weight: INITIAL_SCOUT_WEIGHT,
+                last_used_unix: now_unix(),
+            });
+        }
+    }
+}
+
+pub fn fast_resolve(resource_type: &str) -> Option<PathBuf> {
+    let store = shared_cache();
+    let candidates = store.lock().ok()?.query_sorted(resource_type);
+    candidates.into_iter().find(|p| p.exists())
+}
+
+pub fn reinforce_path(path: &Path, resource_type: &str) {
+    let store = shared_cache();
+    if let Ok(mut g) = store.lock() {
+        g.reinforce(path, resource_type);
+        let _ = g.save_to_disk();
+    }
+}
+
+fn detect_java_tag(java_bin: &Path) -> &'static str {
+    if let Ok(out) = Command::new(java_bin).arg("-version").output() {
+        let text = format!("{}{}", String::from_utf8_lossy(&out.stderr), String::from_utf8_lossy(&out.stdout));
+        if text.contains("\"27") || text.contains(" 27.") { return "java_27"; }
+        if text.contains("\"25") || text.contains(" 25.") { return "java_25"; }
+        if text.contains("\"21") || text.contains(" 21.") { return "java_21"; }
+        if text.contains("\"17") || text.contains(" 17.") { return "java_17"; }
+    }
+    "java_other"
+}
+
+fn scout_walk_dir(root: &Path, max_depth: usize, depth: usize, found: &mut Vec<(PathBuf, String)>) {
+    if depth > max_depth || !root.is_dir() { return; }
+    let skip = ["proc", "sys", "dev", "run", "tmp", ".git", "node_modules", "target", "cache"];
+    if let Some(name) = root.file_name().and_then(|s| s.to_str()) {
+        if skip.iter().any(|s| s.eq_ignore_ascii_case(name)) { return; }
+    }
+    thread::sleep(Duration::from_millis(8));
+    let Ok(entries) = fs::read_dir(root) else { return };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let fname = entry.file_name().to_string_lossy().to_lowercase();
+        if p.is_file() && (fname == "java" || fname == "javaw.exe" || fname == "java.exe") {
+            found.push((p.clone(), detect_java_tag(&p).to_owned()));
+        } else if p.is_dir() {
+            if fname == "mods" || fname == "saves" || fname.contains("horizon") {
+                let rtype = if fname == "mods" { "mods" } else if fname == "saves" { "saves" } else { "horizon_client" };
+                found.push((p.clone(), rtype.to_owned()));
+            }
+            scout_walk_dir(&p, max_depth, depth + 1, found);
+        }
+    }
+}
+
+pub fn spawn_background_scouts() {
+    if SCOUT_RUNNING.swap(true, Ordering::SeqCst) { return; }
+    thread::spawn(move || {
+        let mut roots: Vec<(PathBuf, usize)> = vec![(crate::api::base_dir(), 3)];
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o600));
-        }
-        Ok(())
-    }
-
-    pub fn add_or_update(&mut self, id: Option<&str>, nick: &str, plain_pass: &str, fav_srv: &str, note: &str) -> String {
-        let clean_nick: String = nick.trim().chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').take(16).collect();
-        let final_nick = if clean_nick.len() < 3 { "Player".to_owned() } else { clean_nick };
-        let srv = fav_srv.trim();
-        let fav = if srv.is_empty() { None } else { Some(srv.to_owned()) };
-
-        if let Some(existing_id) = id {
-            if let Some(prof) = self.profiles.iter_mut().find(|p| p.id == existing_id) {
-                prof.nick = final_nick;
-                if !plain_pass.is_empty() {
-                    prof.password_enc = encode_secret(plain_pass);
-                }
-                prof.favorite_server = fav;
-                prof.note = note.trim().to_owned();
-                return existing_id.to_owned();
+            roots.push((PathBuf::from("/usr/lib/jvm"), 3));
+            roots.push((PathBuf::from("/usr/lib64/jvm"), 3));
+            roots.push((PathBuf::from("/opt"), 2));
+            if let Ok(h) = std::env::var("HOME") {
+                let hp = PathBuf::from(&h);
+                roots.push((hp.join(".sdkman/candidates/java"), 3));
+                roots.push((hp.join(".jdks"), 3));
+                roots.push((hp.join(".minecraft"), 2));
             }
         }
-        let new_id = format!("prof_{}", SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0));
-        self.profiles.push(OfflineProfile {
-            id: new_id.clone(),
-            nick: final_nick,
-            password_enc: encode_secret(plain_pass),
-            favorite_server: fav,
-            note: note.trim().to_owned(),
-            created_at: format_date_now(),
-        });
-        new_id
-    }
-
-    pub fn remove(&mut self, id: &str) {
-        self.profiles.retain(|p| p.id != id);
-    }
-
-    pub fn get(&self, id: &str) -> Option<&OfflineProfile> {
-        self.profiles.iter().find(|p| p.id == id)
-    }
-}
-
-
-// ==================== FILE: src/qol.rs ====================
-use crate::api::{base_dir, ModLoader};
-use crate::instances::Instance;
-use eframe::egui;
-use std::fs::{self, File};
-use std::io::Write;
-use std::path::PathBuf;
-use zip::write::SimpleFileOptions;
-use zip::ZipWriter;
-
-pub fn fuzzy_score(query: &str, target: &str) -> Option<i32> {
-    let q: Vec<char> = query.trim().to_lowercase().chars().filter(|c| !c.is_whitespace()).collect();
-    if q.is_empty() { return Some(0); }
-    let t: Vec<char> = target.to_lowercase().chars().collect();
-    let (mut qi, mut score, mut streak) = (0, 0i32, 0i32);
-
-    for (ti, &tc) in t.iter().enumerate() {
-        if qi < q.len() && tc == q[qi] {
-            qi += 1;
-            streak += 1;
-            score += 10 + streak * 5;
-            if ti == 0 || !t[ti - 1].is_alphanumeric() { score += 15; }
-        } else {
-            streak = 0;
-        }
-    }
-    if qi == q.len() { Some(score - (t.len() as i32)) } else { None }
-}
-
-pub fn handle_dropped_jars(ctx: &egui::Context, inst: Option<&Instance>, api_host: &str, proxy: &str) -> Option<String> {
-    let dropped = ctx.input(|i| i.raw.dropped_files.clone());
-    if dropped.is_empty() { return None; }
-    let Some(inst) = inst else { return Some("Сначала выберите сборку, чтобы перетащить в неё моды!".to_owned()); };
-
-    let mods_dir = inst.dir().join("mods");
-    let _ = fs::create_dir_all(&mods_dir);
-    let mut added = Vec::new();
-
-    for file in dropped {
-        let path = file.path();
-        if path.extension().and_then(|s| s.to_str()) != Some("jar") { continue; }
-        let fname = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-        if fs::copy(&path, mods_dir.join(&fname)).is_ok() { added.push(fname); }
-    }
-    if added.is_empty() { return None; }
-
-    let conflicts = crate::conflict_solver::analyze_instance_mods(&inst.dir(), &inst.mc_version);
-    let missing_ids: Vec<String> = conflicts.into_iter()
-        .filter(|c| c.kind == crate::conflict_solver::ConflictKind::MissingDependency)
-        .map(|c| c.target_mod_id)
-        .collect();
-
-    if !missing_ids.is_empty() && inst.mod_loader() != ModLoader::Vanilla {
-        let (host, px, gv, ld, dir) = (api_host.to_owned(), proxy.to_owned(), inst.mc_version.clone(), inst.mod_loader(), mods_dir);
-        std::thread::spawn(move || {
-            for dep_slug in missing_ids {
-                if let Ok((hits, _)) = crate::api::search_projects(&host, &dep_slug, "mod", Some(&gv), ld, 0, "downloads", &px) {
-                    if let Some(proj) = hits.into_iter().next() {
-                        let _ = crate::api::install_mod(&host, &proj, Some(&gv), ld, &px, dir.clone());
-                    }
-                }
-            }
-        });
-    }
-    Some(format!("Установлено через Drag & Drop: {} (проверка зависимостей запущена)", added.join(", ")))
-}
-
-pub fn export_crash_bundle(inst: Option<&Instance>, ram_gb: u32, java_path: &str) -> Result<PathBuf, String> {
-    let out_dir = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).map(|h| PathBuf::from(h).join("Downloads")).ok().filter(|d| d.is_dir()).unwrap_or_else(|| base_dir().join("exports"));
-    fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
-    let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    let zip_path = out_dir.join(format!("madness-crash-{}.zip", ts));
-
-    let mut zip = ZipWriter::new(File::create(&zip_path).map_err(|e| e.to_string())?);
-    let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
-
-    if let Ok(b) = fs::read(base_dir().join("logs").join("latest.log")) {
-        let _ = zip.start_file("latest.log", opts);
-        let _ = zip.write_all(&b);
-    }
-    if let Some(inst) = inst {
-        if let Ok(entries) = fs::read_dir(inst.dir().join("crash-reports")) {
-            if let Some(newest) = entries.flatten().max_by_key(|e| e.metadata().and_then(|m| m.modified()).ok()) {
-                if let Ok(b) = fs::read(newest.path()) {
-                    let _ = zip.start_file(newest.file_name().to_string_lossy(), opts);
-                    let _ = zip.write_all(&b);
+        #[cfg(windows)]
+        {
+            for env_k in ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA", "APPDATA"] {
+                if let Ok(val) = std::env::var(env_k) {
+                    let vp = PathBuf::from(val);
+                    roots.push((vp.join("Java"), 3));
+                    roots.push((vp.join("Eclipse Adoptium"), 3));
+                    roots.push((vp.join("Microsoft"), 2));
+                    roots.push((vp.join(".minecraft"), 2));
                 }
             }
         }
-        if let Ok(b) = fs::read(inst.dir().join("mods_manifest.json")) {
-            let _ = zip.start_file("mods_manifest.json", opts);
-            let _ = zip.write_all(&b);
+        let mut discovered = Vec::new();
+        for (r, d) in roots { scout_walk_dir(&r, d, 0, &mut discovered); }
+        if let Ok(mut g) = shared_cache().lock() {
+            g.evaporate_and_prune();
+            for (path, rtype) in discovered { g.deposit_scout_trail(&path, &rtype); }
+            let _ = g.save_to_disk();
         }
-    }
-
-    let mut sys = sysinfo::System::new();
-    sys.refresh_memory();
-    let sys_txt = format!(
-        "OS: {}\nRAM Total: {:.1} GB | Allocated: {} GB\nJava: {}\nInstance: {}\n",
-        std::env::consts::OS,
-        sys.total_memory() as f64 / 1_073_741_824.0,
-        ram_gb,
-        if java_path.is_empty() { "Auto" } else { java_path },
-        inst.map(|i| format!("{} ({} {})", i.name, i.mc_version, i.loader_name)).unwrap_or_else(|| "None".into())
-    );
-    let _ = zip.start_file("system_info.txt", opts);
-    let _ = zip.write_all(sys_txt.as_bytes());
-    zip.finish().map_err(|e| e.to_string())?;
-    Ok(zip_path)
+        SCOUT_RUNNING.store(false, Ordering::SeqCst);
+    });
 }
 
-pub fn apply_turbo_preset(ram_gb: &mut u32, inst: Option<&mut Instance>) -> String {
-    let mut sys = sysinfo::System::new();
-    sys.refresh_memory();
-    let optimal = (((sys.total_memory() / 1_073_741_824) as u32 * 3) / 4).clamp(4, 16);
-    *ram_gb = optimal;
-    if let Some(i) = inst {
-        i.ram_gb = Some(optimal);
-        i.jvm_args = "-XX:+UseG1GC -XX:+ParallelRefProcEnabled -XX:MaxGCPauseMillis=35 -XX:+AlwaysPreTouch".to_owned();
-        let _ = i.save();
-    }
-    format!("Турбо-режим: выделено {} ГБ ОЗУ + агрессивные флаги G1GC.", optimal)
-}
 
-pub fn apply_eco_preset(ram_gb: &mut u32, inst: Option<&mut Instance>) -> String {
-    *ram_gb = 3;
-    if let Some(i) = inst {
-        i.ram_gb = Some(3);
-        i.jvm_args = "-XX:+UseSerialGC -XX:MinHeapFreeRatio=10 -XX:MaxHeapFreeRatio=20".to_owned();
-        let _ = i.save();
-    }
-    "Эконом-режим: 3 ГБ ОЗУ и минимальное потребление фона.".to_owned()
+// ==================== FILE: src/pixel_sunset.rs ====================
+use eframe::egui::{self, Vec2};
+#[derive(Default)]
+pub struct PixelSunsetBg { pub enabled: bool }
+impl PixelSunsetBg {
+    pub fn update_and_paint(&mut self, _: &egui::Context, _: Vec2) {}
 }
 

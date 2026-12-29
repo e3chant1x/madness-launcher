@@ -196,6 +196,16 @@ fn resolve_java_bin(custom: &str, mc_ver: &str) -> Result<String, String> {
         8
     };
 
+    for tag in ["java_27", "java_25", "java_21", "java_17", "java_other"] {
+        let min_v = match tag { "java_27" => 27, "java_25" => 25, "java_21" => 21, "java_17" => 17, _ => 8 };
+        if min_v < req_java { continue; }
+        if let Some(cached_java) = crate::pheromone_search::fast_resolve(tag) {
+            crate::pheromone_search::reinforce_path(&cached_java, tag);
+            crate::pheromone_search::spawn_background_scouts();
+            return Ok(cached_java.to_string_lossy().into_owned());
+        }
+    }
+
     for target_j in [req_java, 25, 21, 17, 8] {
         if target_j < req_java { continue; }
         if let Some(p) = crate::java_installer::find_portable_java(target_j) {
@@ -483,6 +493,10 @@ fn run_pipeline(
     afk_cfg: &crate::afk_timer::AfkConfig,
 ) -> Result<String, String> {
     let java_bin = resolve_java_bin(java_custom, mc_ver)?;
+    crate::pheromone_search::reinforce_path(Path::new(&java_bin), if mc_ver.starts_with("26") { "java_25" } else { "java_21" });
+    crate::pheromone_search::reinforce_path(&game_dir.join("mods"), "mods");
+    crate::pheromone_search::reinforce_path(&game_dir.join("saves"), "saves");
+    crate::pheromone_search::spawn_background_scouts();
     let root = base_dir();
     let http = client(proxy_url)?;
     let libs_dir = root.join("libraries");
