@@ -6,9 +6,9 @@ xdata = pkgtype=pkg
 pkgver = 2.2.0-1
 pkgdesc = Custom high-speed Minecraft & modpack launcher with kinetic glass UI
 url = 
-builddate = 1798466870
+builddate = 1798529533
 packager = Unknown Packager
-size = 26089081
+size = 26176121
 arch = x86_64
 license = MIT
 depend = gtk3

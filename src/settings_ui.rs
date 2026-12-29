@@ -205,18 +205,122 @@ pub fn render_settings_panel(app: &mut MadnessLauncher, ui: &mut egui::Ui) {
                         }
                     });
                     ui_style::card(&mut cols[1], ac, |ui| {
-                        ui_style::card_header(ui, "👤 Оффлайн-профиль");
-                        ui_style::control_row(ui, "Игровой никнейм", None, |ui, w| {
-                            ui.add_sized([w, 28.0], egui::TextEdit::singleline(&mut app.offline_input));
+                        ui_style::card_header(ui, "Мульти-профили (оффлайн-аккаунты)");
+                        if app.profile_store.profiles.is_empty() {
+                            ui.label(egui::RichText::new("Сохранённых оффлайн-профилей пока нет").small().weak());
+                        }
+                        let mut del_id: Option<String> = None;
+                        let prof_list = app.profile_store.profiles.clone();
+                        for pr in &prof_list {
+                            let is_act = app.active_profile_id.as_deref() == Some(pr.id.as_str());
+                            ui_style::sub_card_themed(ui, ac, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(egui::RichText::new(&pr.nick).strong().color(if is_act { ac } else { egui::Color32::WHITE }));
+                                    if let Some(ref srv) = pr.favorite_server { ui_style::badge(ui, srv, ac); }
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        if ui_style::danger_icon_btn(ui, 26.0).on_hover_text("Удалить профиль").clicked() { del_id = Some(pr.id.clone()); }
+                                        if ui_style::glass_btn(ui, "Ред.", ac, 46.0).clicked() {
+                                            app.prof_edit_id = Some(pr.id.clone());
+                                            app.prof_nick_in = pr.nick.clone();
+                                            app.prof_pass_in.clear();
+                                            app.prof_srv_in = pr.favorite_server.clone().unwrap_or_default();
+                                            app.prof_note_in = pr.note.clone();
+                                        }
+                                        if !pr.password_enc.is_empty() && ui_style::glass_btn(ui, "Пароль", ac, 62.0).on_hover_text("Скопировать пароль в буфер").clicked() {
+                                            ui.ctx().copy_text(crate::profiles::decode_secret(&pr.password_enc));
+                                            app.status = format!("Пароль профиля {} скопирован в буфер", pr.nick);
+                                        }
+                                        let sel_lbl = if is_act { "Активен" } else { "Выбрать" };
+                                        if ui_style::pill_btn(ui, sel_lbl, ac, is_act).clicked() {
+                                            app.active_profile_id = Some(pr.id.clone());
+                                            app.account = crate::auth::Account::offline(&pr.nick);
+                                            app.account.save();
+                                            app.vfx.settings_dirty = true;
+                                            app.status = format!("Выбран профиль: {}", pr.nick);
+                                        }
+                                    });
+                                });
+                                if !pr.note.is_empty() || !pr.created_at.is_empty() {
+                                    ui.label(egui::RichText::new(format!("{} • {}", pr.created_at, pr.note)).small().weak());
+                                }
+                            });
+                            ui.add_space(4.0);
+                        }
+                        if let Some(did) = del_id {
+                            app.profile_store.remove(&did);
+                            let _ = app.profile_store.save();
+                            if app.active_profile_id.as_deref() == Some(did.as_str()) { app.active_profile_id = None; app.vfx.settings_dirty = true; }
+                        }
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.add_sized([115.0, 26.0], egui::TextEdit::singleline(&mut app.prof_nick_in).hint_text("Ник"));
+                            ui.add_sized([115.0, 26.0], egui::TextEdit::singleline(&mut app.prof_pass_in).password(true).hint_text("Пароль"));
                         });
-                        ui.add_space(ITEM_GAP);
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.add(egui::Button::new("Применить оффлайн-ник").min_size(egui::vec2(170.0, ROW_HEIGHT))).clicked() {
-                                app.account = Account::offline(&app.offline_input);
-                                app.account.save();
-                                app.status = format!("Активирован профиль {}", app.account.username);
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.add_sized([115.0, 26.0], egui::TextEdit::singleline(&mut app.prof_srv_in).hint_text("Сервер (опц.)"));
+                            ui.add_sized([115.0, 26.0], egui::TextEdit::singleline(&mut app.prof_note_in).hint_text("Заметка"));
+                        });
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            let btn_txt = if app.prof_edit_id.is_some() { "Сохранить профиль" } else { "+ Добавить профиль" };
+                            if ui_style::accent_pill_btn(ui, btn_txt, ac, egui::vec2(150.0, 28.0)).clicked() && !app.prof_nick_in.trim().is_empty() {
+                                let new_id = app.profile_store.add_or_update(app.prof_edit_id.as_deref(), &app.prof_nick_in, &app.prof_pass_in, &app.prof_srv_in, &app.prof_note_in);
+                                let _ = app.profile_store.save();
+                                if app.active_profile_id.is_none() { app.active_profile_id = Some(new_id); app.vfx.settings_dirty = true; }
+                                app.prof_edit_id = None; app.prof_nick_in.clear(); app.prof_pass_in.clear(); app.prof_srv_in.clear(); app.prof_note_in.clear();
+                            }
+                            if app.prof_edit_id.is_some() && ui.button("Отмена").clicked() {
+                                app.prof_edit_id = None; app.prof_nick_in.clear(); app.prof_pass_in.clear(); app.prof_srv_in.clear(); app.prof_note_in.clear();
                             }
                         });
+                    });
+                });
+                ui.add_space(SECTION_GAP);
+                ui.columns(2, |cols| {
+                    ui_style::card(&mut cols[0], ac, |ui| {
+                        ui_style::card_header(ui, "Внешний AFK-таймер (без мода)");
+                        ui_style::toggle_row(ui, &mut app.afk_cfg.enabled, "Включить AFK-таймер при запуске игры", None);
+                        ui.add_space(ITEM_GAP);
+                        ui_style::control_row(ui, "Интервал (сек)", None, |ui, _| {
+                            let mut iv = app.afk_cfg.interval_sec as u32;
+                            ui_style::accent_stepper(ui, &mut iv, 3..=300, "сек", ac);
+                            app.afk_cfg.interval_sec = iv as u64;
+                        });
+                        ui.add_space(ITEM_GAP);
+                        ui_style::control_row(ui, "Таймаут проверки (сек)", None, |ui, _| {
+                            let mut tv = app.afk_cfg.verify_timeout_sec as u32;
+                            ui_style::accent_stepper(ui, &mut tv, 1..=15, "сек", ac);
+                            app.afk_cfg.verify_timeout_sec = tv as u64;
+                        });
+                        ui.add_space(ITEM_GAP);
+                        ui_style::control_row(ui, "Тип действия", None, |ui, _| {
+                            for act in crate::afk_timer::AfkAction::ALL {
+                                if ui_style::subtab_btn(ui, act.label(), app.afk_cfg.action == act, ac).clicked() {
+                                    app.afk_cfg.action = act;
+                                }
+                            }
+                        });
+                        ui.add_space(ITEM_GAP);
+                        ui_style::toggle_row(ui, &mut app.afk_cfg.randomize, "Рандомизация интервала", None);
+                    });
+                    ui_style::card(&mut cols[1], ac, |ui| {
+                        ui_style::card_header(ui, "Мульти-запуск клиентов");
+                        ui_style::control_row(ui, "Максимум клиентов (1..6)", None, |ui, _| {
+                            let mut mc = app.max_concurrent_clients as u32;
+                            ui_style::accent_stepper(ui, &mut mc, 1..=6, "шт", ac);
+                            app.max_concurrent_clients = mc as usize;
+                        });
+                        if app.max_concurrent_clients >= 3 {
+                            ui.colored_label(egui::Color32::from_rgb(255, 195, 75), "Внимание: запуск 3+ клиентов сильно нагружает RAM и GPU.");
+                        }
+                        ui.add_space(ITEM_GAP);
+                        crate::multi_launch::cleanup_dead(&app.running_clients);
+                        let active_list = app.running_clients.lock().map(|l| l.clone()).unwrap_or_default();
+                        ui.label(egui::RichText::new(format!("Запущено сейчас: {} / {}", active_list.len(), app.max_concurrent_clients)).small().strong());
+                        for rc in active_list {
+                            ui.label(egui::RichText::new(format!("• PID {} | {} [{}] ({}с)", rc.pid, rc.instance_name, rc.profile_nick, rc.started_at.elapsed().as_secs())).small().weak());
+                        }
                     });
                 });
                 ui.add_space(SECTION_GAP);

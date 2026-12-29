@@ -37,6 +37,9 @@ pub struct LauncherConfig {
     pub orb_speed: f32,
     pub snow_active: bool,
     pub snow_intensity: usize,
+    pub active_profile_id: Option<String>,
+    pub max_concurrent_clients: usize,
+    pub afk: crate::afk_timer::AfkConfig,
 }
 
 impl Default for LauncherConfig {
@@ -73,6 +76,9 @@ impl Default for LauncherConfig {
             orb_speed: 1.0,
             snow_active: true,
             snow_intensity: 90,
+            active_profile_id: None,
+            max_concurrent_clients: 2,
+            afk: crate::afk_timer::AfkConfig::default(),
         }
     }
 }

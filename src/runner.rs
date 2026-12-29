@@ -405,6 +405,8 @@ pub fn launch_game_async(
     auto_server: Option<String>,
     prog: Arc<Mutex<LaunchProgress>>,
     logs: crate::logs::SharedLogs,
+    running_clients: crate::multi_launch::SharedClients,
+    afk_cfg: crate::afk_timer::AfkConfig,
 ) {
     thread::spawn(move || {
         let mut acc = account;
@@ -414,7 +416,7 @@ pub fn launch_game_async(
                 lg.push_line("Сессия Microsoft автоматически обновлена через refresh_token.".to_owned(), false);
             }
         }
-        let res = run_pipeline(&mc_ver, loader, fabric_ver.as_deref(), &acc, ram_gb, &jvm_args, &proxy_url, &java_custom, &game_dir, auto_server.as_deref(), &prog, &logs);
+        let res = run_pipeline(&mc_ver, loader, fabric_ver.as_deref(), &acc, ram_gb, &jvm_args, &proxy_url, &java_custom, &game_dir, auto_server.as_deref(), &prog, &logs, &running_clients, &afk_cfg);
         if let Ok(mut p) = prog.lock() {
             p.active = false;
             p.message = match res {
@@ -477,6 +479,8 @@ fn run_pipeline(
     auto_server: Option<&str>,
     prog: &Arc<Mutex<LaunchProgress>>,
     logs: &crate::logs::SharedLogs,
+    running_clients: &crate::multi_launch::SharedClients,
+    afk_cfg: &crate::afk_timer::AfkConfig,
 ) -> Result<String, String> {
     let java_bin = resolve_java_bin(java_custom, mc_ver)?;
     let root = base_dir();
@@ -700,6 +704,18 @@ fn run_pipeline(
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("Ошибка запуска ({}): {}", java_bin, e))?;
+    let child_pid = child.id();
+    let afk_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let inst_id_str = game_dir.file_name().and_then(|s| s.to_str()).unwrap_or("instance").to_owned();
+    crate::multi_launch::register_client(running_clients, crate::multi_launch::RunningClient {
+        pid: child_pid,
+        instance_id: inst_id_str.clone(),
+        instance_name: inst_id_str,
+        profile_nick: account.username.clone(),
+        started_at: std::time::Instant::now(),
+        afk_stop: Arc::clone(&afk_stop),
+    });
+    crate::afk_timer::spawn_for_pid(child_pid, afk_cfg.clone(), Arc::clone(&afk_stop), Arc::clone(logs));
 
     if let Ok(mut lg) = logs.lock() {
         lg.clear();
@@ -728,11 +744,15 @@ fn run_pipeline(
     }
     let lg_wait = Arc::clone(logs);
     let gdir_wait = game_dir.to_path_buf();
+    let rc_wait = Arc::clone(running_clients);
+    let stop_wait = Arc::clone(&afk_stop);
     thread::spawn(move || {
         let (code_msg, crashed) = match child.wait() {
             Ok(st) => (format!("=== Процесс игры завершён (код: {}) ===", st), !st.success()),
             Err(e) => (format!("=== Ошибка ожидания процесса игры: {} ===", e), true),
         };
+        stop_wait.store(true, Ordering::Relaxed);
+        crate::multi_launch::unregister_pid(&rc_wait, child_pid);
         let prof_summary = prof_session.as_ref().and_then(|s| crate::profiler::finalize_profile_session(&gdir_wait, s));
         if let Ok(mut lg) = lg_wait.lock() {
             if let Some(rec) = prof_summary {

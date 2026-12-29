@@ -1,4 +1,102 @@
 
+// ==================== FILE: src/java_panel.rs ====================
+use crate::java_installer::{find_portable_java, spawn_install_temurin, JavaInstallState};
+use eframe::egui::{self, Color32};
+use std::sync::{Arc, Mutex};
+
+pub fn render_java_sidebar(ui: &mut egui::Ui, java_path: &mut String, inst: &Arc<Mutex<JavaInstallState>>, proxy: &str, status: &mut String, ac: Color32) {
+    let (busy, done) = { let mut s = inst.lock().unwrap_or_else(|e| e.into_inner()); if let Some(m) = s.status.take() { *status = m; } (s.busy, s.installed_path.take()) };
+    if busy { ui.ctx().request_repaint(); }
+    if let Some(p) = done { *java_path = p; }
+    egui::Frame::group(ui.style()).corner_radius(10.0).show(ui, |ui| {
+        ui.heading("☕ Среда Java (JDK)");
+        ui.horizontal(|ui| {
+            ui.add(egui::TextEdit::singleline(java_path).hint_text("Авто (под MC)").desired_width(155.0));
+            if !java_path.is_empty() && ui.small_button("Авто").clicked() { java_path.clear(); }
+        });
+        for (v, d) in [(25, "MC 26+"), (21, "MC 1.21"), (17, "MC 1.17-20"), (8, "MC <=1.16")] {
+            ui.horizontal(|ui| {
+                ui.strong(format!("Java {}", v)); ui.label(egui::RichText::new(d).small().weak());
+                if let Some(p) = find_portable_java(v) {
+                    let act = *java_path == p.to_string_lossy();
+                    if ui.add(egui::Button::new(if act { "✓ Активна" } else { "Выбрать" }).small().fill(if act { ac } else { Color32::from_rgb(32, 38, 50) })).clicked() { *java_path = p.to_string_lossy().into_owned(); }
+                } else if ui.add_enabled(!busy, egui::Button::new("⬇ Скачать").small()).clicked() { spawn_install_temurin(Arc::clone(inst), v, proxy.to_owned()); }
+            });
+        }
+    });
+}
+
+
+// ==================== FILE: src/lan_coop.rs ====================
+use eframe::egui::{self, Color32, CornerRadius, Rect, Vec2};
+
+#[derive(Default)]
+pub struct LanCoopState {
+    pub open: bool,
+    pub invite_addr: String,
+    pub status: String,
+}
+
+impl LanCoopState {
+    pub fn generate_invite(&mut self) {
+        let local_ip = std::net::UdpSocket::bind("0.0.0.0:0")
+            .and_then(|s| { s.connect("8.8.8.8:80")?; s.local_addr() })
+            .map(|a| a.ip().to_string())
+            .unwrap_or_else(|_| "127.0.0.1".to_owned());
+        self.invite_addr = format!("{}:25565", local_ip);
+        self.status = "Адрес LAN готов! Для игры через интернет запусти playit.gg или ngrok tcp 25565".to_owned();
+    }
+
+    pub fn render_modal(&mut self, ctx: &egui::Context, ac: Color32) {
+        if !self.open { return; }
+        if self.invite_addr.is_empty() { self.generate_invite(); }
+        let mut keep = true;
+        egui::Window::new("🤝 Кооперативный запуск (Позвать друга)")
+            .open(&mut keep)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.label("1. Открой мир для сети в Minecraft (ESC → Открыть для сети).");
+                ui.label("2. Отправь другу адрес ниже или покажи QR-код:");
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut self.invite_addr).desired_width(210.0));
+                    if ui.add(egui::Button::new(egui::RichText::new("📋 Копировать").strong().color(Color32::from_rgb(12, 16, 20))).fill(ac)).clicked() {
+                        ctx.copy_text(self.invite_addr.clone());
+                        self.status = "Адрес скопирован в буфер!".to_owned();
+                    }
+                });
+                ui.add_space(8.0);
+                // Процедурный матричный QR-код на основе адреса приглашения
+                let (qr_rect, _) = ui.allocate_exact_size(Vec2::splat(112.0), egui::Sense::hover());
+                ui.painter().rect_filled(qr_rect, CornerRadius::same(8), Color32::WHITE);
+                let bytes = self.invite_addr.as_bytes();
+                let cell = 6.0;
+                for r in 0..16 {
+                    for c in 0..16 {
+                        let finder = (r < 4 && c < 4) || (r < 4 && c > 11) || (r > 11 && c < 4);
+                        let b = bytes[(r * 16 + c) % bytes.len().max(1)];
+                        let bit = finder || (((b.wrapping_mul(31).wrapping_add((r * 7 + c * 13) as u8)) & 1) == 1);
+                        if bit {
+                            let p = qr_rect.min + Vec2::new(8.0 + c as f32 * cell, 8.0 + r as f32 * cell);
+                            ui.painter().rect_filled(Rect::from_min_size(p, Vec2::splat(cell - 0.5)), 0.0, Color32::from_rgb(14, 18, 24));
+                        }
+                    }
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("🌐 Открыть playit.gg (туннель без портов)").clicked() {
+                        let _ = open::that("https://playit.gg");
+                    }
+                });
+                ui.label(egui::RichText::new(&self.status).small().weak());
+            });
+        if !keep { self.open = false; }
+    }
+}
+
+
 // ==================== FILE: src/local_server.rs ====================
 use crate::api::{base_dir, client, fetch_versions};
 use serde_json::Value;
@@ -330,6 +428,9 @@ pub fn render_logs_tab(ui: &mut egui::Ui, logs: &SharedLogs, status: &mut String
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 #![allow(dead_code)]
 mod onboarding;
+mod profiles;
+mod afk_timer;
+mod multi_launch;
 
 mod audio;
 mod cursor_fx;
@@ -496,6 +597,16 @@ pub struct MadnessLauncher {
     pub saved_selected_instance_id: String,
     pub last_auto_save: Option<std::time::Instant>,
     pub onboarding: onboarding::OnboardingTour,
+    pub profile_store: profiles::ProfileStore,
+    pub active_profile_id: Option<String>,
+    pub prof_edit_id: Option<String>,
+    pub prof_nick_in: String,
+    pub prof_pass_in: String,
+    pub prof_srv_in: String,
+    pub prof_note_in: String,
+    pub max_concurrent_clients: usize,
+    pub afk_cfg: afk_timer::AfkConfig,
+    pub running_clients: multi_launch::SharedClients,
 }
 
 fn apply_madness_theme(ctx: &egui::Context) {
@@ -609,6 +720,16 @@ impl Default for MadnessLauncher {
             saved_selected_instance_id: cfg.selected_instance_id,
             last_auto_save: None,
             onboarding: onboarding::OnboardingTour::default(),
+            profile_store: profiles::ProfileStore::load(),
+            active_profile_id: cfg.active_profile_id.clone(),
+            prof_edit_id: None,
+            prof_nick_in: String::new(),
+            prof_pass_in: String::new(),
+            prof_srv_in: String::new(),
+            prof_note_in: String::new(),
+            max_concurrent_clients: cfg.max_concurrent_clients.clamp(1, 6),
+            afk_cfg: cfg.afk.clone(),
+            running_clients: multi_launch::new_shared_clients(),
             boot_state: Arc::new(Mutex::new(AsyncBootState::default())),
             cas_saved_label: {
                 let (cnt, b) = cas::cas_dedup_stats();
@@ -1073,6 +1194,9 @@ impl MadnessLauncher {
             orb_speed: self.vfx.orb_speed,
             snow_active: self.vfx.snow.active,
             snow_intensity: self.vfx.snow.intensity,
+            active_profile_id: self.active_profile_id.clone(),
+            max_concurrent_clients: self.max_concurrent_clients,
+            afk: self.afk_cfg.clone(),
         };
         cfg.save()
     }
@@ -1867,6 +1991,56 @@ fn add_dir_to_zip(zip: &mut ZipWriter<File>, dir: &Path, prefix: &str, opts: Sim
         }
     }
     Ok(())
+}
+
+
+// ==================== FILE: src/multi_launch.rs ====================
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+#[derive(Clone)]
+pub struct RunningClient {
+    pub pid: u32,
+    pub instance_id: String,
+    pub instance_name: String,
+    pub profile_nick: String,
+    pub started_at: Instant,
+    pub afk_stop: Arc<AtomicBool>,
+}
+
+pub type SharedClients = Arc<Mutex<Vec<RunningClient>>>;
+
+pub fn new_shared_clients() -> SharedClients {
+    Arc::new(Mutex::new(Vec::new()))
+}
+
+pub fn cleanup_dead(clients: &SharedClients) {
+    if let Ok(mut list) = clients.lock() {
+        list.retain(|c| {
+            let alive = crate::afk_timer::is_pid_alive(c.pid);
+            if !alive {
+                c.afk_stop.store(true, Ordering::Relaxed);
+            }
+            alive
+        });
+    }
+}
+
+pub fn register_client(clients: &SharedClients, client: RunningClient) {
+    cleanup_dead(clients);
+    if let Ok(mut list) = clients.lock() {
+        list.push(client);
+    }
+}
+
+pub fn unregister_pid(clients: &SharedClients, pid: u32) {
+    if let Ok(mut list) = clients.lock() {
+        for c in list.iter().filter(|c| c.pid == pid) {
+            c.afk_stop.store(true, Ordering::Relaxed);
+        }
+        list.retain(|c| c.pid != pid);
+    }
 }
 
 

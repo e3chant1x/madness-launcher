@@ -1,4 +1,183 @@
 
+// ==================== FILE: src/deps_resolver.rs ====================
+use crate::api::{client, ModLoader};
+use crate::mod_versions::{load_manifest, record_installed_mod, InstalledModMeta};
+use serde::Deserialize;
+use std::collections::{HashSet, VecDeque};
+use std::path::Path;
+
+const MAX_DEP_DEPTH: usize = 3;
+const MAX_TOTAL_DEPS: usize = 24;
+
+#[derive(Deserialize, Clone, Debug)]
+struct DepItem {
+    project_id: Option<String>,
+    dependency_type: String,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+struct DepFileHashes {
+    sha512: Option<String>,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+struct DepFile {
+    url: String,
+    filename: String,
+    primary: bool,
+    #[serde(default)]
+    hashes: Option<DepFileHashes>,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+struct DepVersion {
+    id: String,
+    project_id: String,
+    version_number: String,
+    files: Vec<DepFile>,
+    #[serde(default)]
+    dependencies: Vec<DepItem>,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+struct ProjectTitle {
+    title: String,
+}
+
+fn collect_existing_constraints(mods_dir: &Path) -> std::collections::HashMap<String, Vec<String>> {
+    let mut map: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+    let Ok(entries) = std::fs::read_dir(mods_dir) else { return map; };
+    for e in entries.flatten() {
+        let p = e.path();
+        if !p.is_file() || !e.file_name().to_string_lossy().ends_with(".jar") { continue; }
+        let Ok(f) = std::fs::File::open(&p) else { continue; };
+        let Ok(mut zip) = zip::ZipArchive::new(f) else { continue; };
+        let Ok(mut entry) = zip.by_name("fabric.mod.json") else { continue; };
+        let mut raw = String::new();
+        if std::io::Read::read_to_string(&mut entry, &mut raw).is_ok() {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if let Some(deps) = val.get("depends").and_then(|v| v.as_object()) {
+                    for (k, v) in deps {
+                        let req = match v {
+                            serde_json::Value::String(s) => s.clone(),
+                            serde_json::Value::Array(arr) => arr.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(" || "),
+                            _ => "*".to_owned(),
+                        };
+                        map.entry(k.clone()).or_default().push(req);
+                    }
+                }
+            }
+        }
+    }
+    map
+}
+
+pub fn resolve_and_install_required_deps(
+    api_host: &str,
+    root_project_id: &str,
+    root_version_id: &str,
+    game_ver: Option<&str>,
+    loader: ModLoader,
+    proxy_url: &str,
+    mods_dir: &Path,
+) -> Vec<String> {
+    let mut installed_names = Vec::new();
+    let base = format!("{}://{}", "https", api_host.trim().trim_start_matches("https://").trim_end_matches('/'));
+    let Ok(http) = client(proxy_url) else { return installed_names; };
+
+    let mut visited: HashSet<String> = HashSet::new();
+    visited.insert(root_project_id.to_owned());
+
+    if let Some(inst_dir) = mods_dir.parent() {
+        for entry in load_manifest(inst_dir).into_values() {
+            visited.insert(entry.project_id);
+        }
+    }
+
+    let mut queue: VecDeque<(String, usize)> = VecDeque::new();
+    if let Ok(resp) = http.get(format!("{}/v2/version/{}", base, root_version_id)).send() {
+        if let Ok(ver) = resp.json::<DepVersion>() {
+            for d in ver.dependencies {
+                if d.dependency_type == "required" {
+                    if let Some(pid) = d.project_id {
+                        if visited.insert(pid.clone()) {
+                            queue.push_back((pid, 1));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut params = Vec::new();
+    if let Some(gv) = game_ver {
+        if !gv.is_empty() {
+            params.push(format!("game_versions=[\"{}\"]", gv));
+        }
+    }
+    if let Some(slug) = loader.slug() {
+        params.push(format!("loaders=[\"{}\"]", slug));
+    }
+    let query_suffix = if params.is_empty() { String::new() } else { format!("?{}", params.join("&")) };
+
+    while let Some((dep_pid, depth)) = queue.pop_front() {
+        if installed_names.len() >= MAX_TOTAL_DEPS {
+            break;
+        }
+        let ver_url = format!("{}/v2/project/{}/version{}", base, dep_pid, query_suffix);
+        let Ok(resp) = http.get(&ver_url).send() else { continue; };
+        let Ok(versions) = resp.json::<Vec<DepVersion>>() else { continue; };
+        let constraints = collect_existing_constraints(mods_dir);
+        let target = versions.iter().find(|v| {
+            constraints.get(&dep_pid).map(|reqs| {
+                reqs.iter().all(|r| crate::conflict_solver::matches_range(&v.version_number, r))
+            }).unwrap_or(true)
+        }).or_else(|| versions.first());
+        let Some(target) = target else { continue; };
+        let Some(file) = target.files.iter().find(|f| f.primary).or(target.files.first()) else { continue; };
+
+        let exp512 = file.hashes.as_ref().and_then(|h| h.sha512.as_deref());
+        if crate::cas::install_mod_via_cas(&file.url, &file.filename, exp512, None, proxy_url, mods_dir).is_ok() {
+            let title = http
+                .get(format!("{}/v2/project/{}", base, dep_pid))
+                .send()
+                .ok()
+                .and_then(|r| r.json::<ProjectTitle>().ok())
+                .map(|p| p.title)
+                .unwrap_or_else(|| dep_pid.clone());
+
+            if let Some(inst_dir) = mods_dir.parent() {
+                record_installed_mod(
+                    inst_dir,
+                    InstalledModMeta {
+                        project_id: target.project_id.clone(),
+                        title: title.clone(),
+                        version_id: target.id.clone(),
+                        version_number: target.version_number.clone(),
+                        filename: file.filename.clone(),
+                    },
+                );
+            }
+            installed_names.push(title);
+
+            if depth < MAX_DEP_DEPTH {
+                for sub in &target.dependencies {
+                    if sub.dependency_type == "required" {
+                        if let Some(ref sub_pid) = sub.project_id {
+                            if visited.insert(sub_pid.clone()) {
+                                queue.push_back((sub_pid.clone(), depth + 1));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    installed_names
+}
+
+
 // ==================== FILE: src/discord_rpc.rs ====================
 use serde_json::json;
 use std::io::{Read, Write};
@@ -1782,103 +1961,5 @@ fn install_temurin_blocking(major: u32, proxy_url: &str) -> Result<PathBuf, Stri
     }
 
     find_portable_java(major).ok_or_else(|| "Не найден исполняемый файл java после распаковки".to_owned())
-}
-
-
-// ==================== FILE: src/java_panel.rs ====================
-use crate::java_installer::{find_portable_java, spawn_install_temurin, JavaInstallState};
-use eframe::egui::{self, Color32};
-use std::sync::{Arc, Mutex};
-
-pub fn render_java_sidebar(ui: &mut egui::Ui, java_path: &mut String, inst: &Arc<Mutex<JavaInstallState>>, proxy: &str, status: &mut String, ac: Color32) {
-    let (busy, done) = { let mut s = inst.lock().unwrap_or_else(|e| e.into_inner()); if let Some(m) = s.status.take() { *status = m; } (s.busy, s.installed_path.take()) };
-    if busy { ui.ctx().request_repaint(); }
-    if let Some(p) = done { *java_path = p; }
-    egui::Frame::group(ui.style()).corner_radius(10.0).show(ui, |ui| {
-        ui.heading("☕ Среда Java (JDK)");
-        ui.horizontal(|ui| {
-            ui.add(egui::TextEdit::singleline(java_path).hint_text("Авто (под MC)").desired_width(155.0));
-            if !java_path.is_empty() && ui.small_button("Авто").clicked() { java_path.clear(); }
-        });
-        for (v, d) in [(25, "MC 26+"), (21, "MC 1.21"), (17, "MC 1.17-20"), (8, "MC <=1.16")] {
-            ui.horizontal(|ui| {
-                ui.strong(format!("Java {}", v)); ui.label(egui::RichText::new(d).small().weak());
-                if let Some(p) = find_portable_java(v) {
-                    let act = *java_path == p.to_string_lossy();
-                    if ui.add(egui::Button::new(if act { "✓ Активна" } else { "Выбрать" }).small().fill(if act { ac } else { Color32::from_rgb(32, 38, 50) })).clicked() { *java_path = p.to_string_lossy().into_owned(); }
-                } else if ui.add_enabled(!busy, egui::Button::new("⬇ Скачать").small()).clicked() { spawn_install_temurin(Arc::clone(inst), v, proxy.to_owned()); }
-            });
-        }
-    });
-}
-
-
-// ==================== FILE: src/lan_coop.rs ====================
-use eframe::egui::{self, Color32, CornerRadius, Rect, Vec2};
-
-#[derive(Default)]
-pub struct LanCoopState {
-    pub open: bool,
-    pub invite_addr: String,
-    pub status: String,
-}
-
-impl LanCoopState {
-    pub fn generate_invite(&mut self) {
-        let local_ip = std::net::UdpSocket::bind("0.0.0.0:0")
-            .and_then(|s| { s.connect("8.8.8.8:80")?; s.local_addr() })
-            .map(|a| a.ip().to_string())
-            .unwrap_or_else(|_| "127.0.0.1".to_owned());
-        self.invite_addr = format!("{}:25565", local_ip);
-        self.status = "Адрес LAN готов! Для игры через интернет запусти playit.gg или ngrok tcp 25565".to_owned();
-    }
-
-    pub fn render_modal(&mut self, ctx: &egui::Context, ac: Color32) {
-        if !self.open { return; }
-        if self.invite_addr.is_empty() { self.generate_invite(); }
-        let mut keep = true;
-        egui::Window::new("🤝 Кооперативный запуск (Позвать друга)")
-            .open(&mut keep)
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-            .show(ctx, |ui| {
-                ui.label("1. Открой мир для сети в Minecraft (ESC → Открыть для сети).");
-                ui.label("2. Отправь другу адрес ниже или покажи QR-код:");
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ui.add(egui::TextEdit::singleline(&mut self.invite_addr).desired_width(210.0));
-                    if ui.add(egui::Button::new(egui::RichText::new("📋 Копировать").strong().color(Color32::from_rgb(12, 16, 20))).fill(ac)).clicked() {
-                        ctx.copy_text(self.invite_addr.clone());
-                        self.status = "Адрес скопирован в буфер!".to_owned();
-                    }
-                });
-                ui.add_space(8.0);
-                // Процедурный матричный QR-код на основе адреса приглашения
-                let (qr_rect, _) = ui.allocate_exact_size(Vec2::splat(112.0), egui::Sense::hover());
-                ui.painter().rect_filled(qr_rect, CornerRadius::same(8), Color32::WHITE);
-                let bytes = self.invite_addr.as_bytes();
-                let cell = 6.0;
-                for r in 0..16 {
-                    for c in 0..16 {
-                        let finder = (r < 4 && c < 4) || (r < 4 && c > 11) || (r > 11 && c < 4);
-                        let b = bytes[(r * 16 + c) % bytes.len().max(1)];
-                        let bit = finder || (((b.wrapping_mul(31).wrapping_add((r * 7 + c * 13) as u8)) & 1) == 1);
-                        if bit {
-                            let p = qr_rect.min + Vec2::new(8.0 + c as f32 * cell, 8.0 + r as f32 * cell);
-                            ui.painter().rect_filled(Rect::from_min_size(p, Vec2::splat(cell - 0.5)), 0.0, Color32::from_rgb(14, 18, 24));
-                        }
-                    }
-                }
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    if ui.button("🌐 Открыть playit.gg (туннель без портов)").clicked() {
-                        let _ = open::that("https://playit.gg");
-                    }
-                });
-                ui.label(egui::RichText::new(&self.status).small().weak());
-            });
-        if !keep { self.open = false; }
-    }
 }
 

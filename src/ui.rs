@@ -15,16 +15,39 @@ impl MadnessLauncher {
     }
 
     pub fn launch_instance_to_server(&mut self, inst: &Instance, prefix: &str, server: Option<String>) {
+        crate::multi_launch::cleanup_dead(&self.running_clients);
+        if let Ok(list) = self.running_clients.lock() {
+            if list.len() >= self.max_concurrent_clients.max(1) {
+                self.status = format!("Лимит одновременных клиентов: {} (измените в Настройках)", self.max_concurrent_clients);
+                return;
+            }
+            if list.iter().any(|c| c.instance_id == inst.id) {
+                self.status = format!("Сборка «{}» уже запущена! Выберите другой профиль/инстанс.", inst.name);
+                return;
+            }
+        }
+        let mut launch_acc = self.account.clone();
+        let mut final_server = server;
+        if !launch_acc.is_microsoft {
+            if let Some(ref pid_id) = self.active_profile_id {
+                if let Some(prof) = self.profile_store.get(pid_id) {
+                    launch_acc = crate::auth::Account::offline(&prof.nick);
+                    if final_server.is_none() {
+                        final_server = prof.favorite_server.clone();
+                    }
+                }
+            }
+        }
         let ram = inst.ram_gb.unwrap_or(self.ram_gb);
         {
             let mut p = self.progress.lock().unwrap_or_else(|e| e.into_inner());
             p.active = true; p.done = 0; p.total = 0;
-            p.message = match &server {
-                Some(srv) => format!("{} «{}» -> {}...", prefix, inst.name, srv),
-                None => format!("{} «{}»...", prefix, inst.name),
+            p.message = match &final_server {
+                Some(srv) => format!("{} «{}» [{}] -> {}...", prefix, inst.name, launch_acc.username, srv),
+                None => format!("{} «{}» [{}]...", prefix, inst.name, launch_acc.username),
             };
         }
-        runner::launch_game_async(inst.mc_version.clone(), inst.mod_loader(), inst.fabric_version.clone(), self.account.clone(), ram, inst.jvm_args.clone(), self.proxy_url.clone(), self.java_path.clone(), inst.dir(), server, Arc::clone(&self.progress), Arc::clone(&self.logs));
+        runner::launch_game_async(inst.mc_version.clone(), inst.mod_loader(), inst.fabric_version.clone(), launch_acc, ram, inst.jvm_args.clone(), self.proxy_url.clone(), self.java_path.clone(), inst.dir(), final_server, Arc::clone(&self.progress), Arc::clone(&self.logs), Arc::clone(&self.running_clients), self.afk_cfg.clone());
     }
 
  pub fn render_play(&mut self, ui: &mut egui::Ui) {

@@ -1,6 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 #![allow(dead_code)]
 mod onboarding;
+mod profiles;
+mod afk_timer;
+mod multi_launch;
 
 mod audio;
 mod cursor_fx;
@@ -167,6 +170,16 @@ pub struct MadnessLauncher {
     pub saved_selected_instance_id: String,
     pub last_auto_save: Option<std::time::Instant>,
     pub onboarding: onboarding::OnboardingTour,
+    pub profile_store: profiles::ProfileStore,
+    pub active_profile_id: Option<String>,
+    pub prof_edit_id: Option<String>,
+    pub prof_nick_in: String,
+    pub prof_pass_in: String,
+    pub prof_srv_in: String,
+    pub prof_note_in: String,
+    pub max_concurrent_clients: usize,
+    pub afk_cfg: afk_timer::AfkConfig,
+    pub running_clients: multi_launch::SharedClients,
 }
 
 fn apply_madness_theme(ctx: &egui::Context) {
@@ -280,6 +293,16 @@ impl Default for MadnessLauncher {
             saved_selected_instance_id: cfg.selected_instance_id,
             last_auto_save: None,
             onboarding: onboarding::OnboardingTour::default(),
+            profile_store: profiles::ProfileStore::load(),
+            active_profile_id: cfg.active_profile_id.clone(),
+            prof_edit_id: None,
+            prof_nick_in: String::new(),
+            prof_pass_in: String::new(),
+            prof_srv_in: String::new(),
+            prof_note_in: String::new(),
+            max_concurrent_clients: cfg.max_concurrent_clients.clamp(1, 6),
+            afk_cfg: cfg.afk.clone(),
+            running_clients: multi_launch::new_shared_clients(),
             boot_state: Arc::new(Mutex::new(AsyncBootState::default())),
             cas_saved_label: {
                 let (cnt, b) = cas::cas_dedup_stats();
@@ -744,6 +767,9 @@ impl MadnessLauncher {
             orb_speed: self.vfx.orb_speed,
             snow_active: self.vfx.snow.active,
             snow_intensity: self.vfx.snow.intensity,
+            active_profile_id: self.active_profile_id.clone(),
+            max_concurrent_clients: self.max_concurrent_clients,
+            afk: self.afk_cfg.clone(),
         };
         cfg.save()
     }
